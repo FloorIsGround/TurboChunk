@@ -17,6 +17,16 @@ pub enum Backend {
     CudaExactF64
     /// Full-rate FP32 CUDA GPU + parallel CPU decorate/heightmaps (experimental fast preview/LOD).
     CudaFastF32
+    /// Certified Speculative FP32 -> Exact FP64 CUDA (100% bit-exact BLAKE3).
+    CudaSpecFp32
+    /// Certified Speculative INT16 (Q15 fixed-point) -> Exact FP64 CUDA (100% bit-exact BLAKE3).
+    CudaSpecInt16
+    /// Certified Speculative FP16 (__half2 SIMD) -> Exact FP64 CUDA (100% bit-exact BLAKE3).
+    CudaSpecFp16
+    /// Certified Speculative INT8 (Q7 fixed-point) -> Exact FP64 CUDA (100% bit-exact BLAKE3).
+    CudaSpecInt8
+    /// Certified Speculative FP8 (e4m3) -> Exact FP64 CUDA (100% bit-exact BLAKE3).
+    CudaSpecFp8
 }
 
 /// CUDA mode constants matching `chunk_turbo_cuda.h`.
@@ -24,6 +34,25 @@ pub const CUDA_MODE_EXACT_F64: i32 = 0i32
 pub const CUDA_MODE_FAST_F32: i32 = 1i32
 pub const CUDA_MODE_EXACT_F64_GPU_ONLY: i32 = 2i32
 pub const CUDA_MODE_FAST_F32_GPU_ONLY: i32 = 3i32
+pub const CUDA_MODE_SPEC_FP32: i32 = 4i32
+pub const CUDA_MODE_SPEC_INT16: i32 = 5i32
+pub const CUDA_MODE_SPEC_FP16: i32 = 6i32
+pub const CUDA_MODE_SPEC_INT8: i32 = 7i32
+pub const CUDA_MODE_SPEC_FP8: i32 = 8i32
+pub const CUDA_MODE_SPEC_FP32_GPU_ONLY: i32 = 9i32
+pub const CUDA_MODE_SPEC_INT16_GPU_ONLY: i32 = 10i32
+pub const CUDA_MODE_SPEC_FP16_GPU_ONLY: i32 = 11i32
+pub const CUDA_MODE_SPEC_INT8_GPU_ONLY: i32 = 12i32
+pub const CUDA_MODE_SPEC_FP8_GPU_ONLY: i32 = 13i32
+
+/// Speculative acceptance / FP64 refinement telemetry returned by `HybridContext.last_spec_stats`.
+@repr(C) @derive(Copy)
+pub struct CtSpecStats {
+    pub density_spec_total: u64
+    pub density_fp64_refined: u64
+    pub carve_spec_total: u64
+    pub carve_fp64_refined: u64
+}
 
 @repr(C) @derive(Copy)
 pub struct CtPerlinDesc {
@@ -224,6 +253,16 @@ pub shareable extern service CudaShim {
         dst_biomes_len: std.ffi.CSize,
         mut out_max_ne: i32,
     ) -> i32 = "ct_shim_unpack_pinned_chunk_slot"
+    fn get_spec_stats(
+        handle: u64,
+        slot: u32,
+        mut out_stats: CtSpecStats,
+    ) -> i32 = "ct_shim_get_spec_stats"
+    fn probe_spec_errors(
+        handle: u64,
+        @ptr mut out_max_err: [f64],
+        @ptr mut out_cert_bound: [f64],
+    ) -> i32 = "ct_shim_probe_spec_errors"
 }
 
 /// Returns true when `libchunk_turbo_cuda.so` loaded AND a CUDA GPU is available.
@@ -729,6 +768,47 @@ pub fn HybridContext.new(move cfg: worldgen.GenConfig, max_batch: u32) -> Hybrid
     }
 }
 
+/// Queries speculative acceptance / FP64 refinement telemetry from the last batch on `slot`.
+pub fn HybridContext.last_spec_stats(ctx: HybridContext, slot: u32) -> CtSpecStats needs { CudaShim } {
+    let st: CtSpecStats = CtSpecStats {
+        density_spec_total: 0u64, density_fp64_refined: 0u64, carve_spec_total: 0u64, carve_fp64_refined: 0u64,
+    }
+    if ctx.cuda_handle != 0u64 {
+        let _ = CudaShim.get_spec_stats(ctx.cuda_handle, slot, mut st)
+    }
+    st
+}
+
+/// Runs the on-device 131,072-point empirical error probe across all 5 speculative tiers
+/// `[FP32, INT16, FP16, INT8, FP8]`, writing `(out_max_err, out_cert_bound)`.
+pub fn HybridContext.probe_spec_errors(
+    ctx: HybridContext,
+    mut out_max_err: [f64; 5],
+    mut out_cert_bound: [f64; 5],
+) -> i32 needs { CudaShim } {
+    if ctx.cuda_handle == 0u64 { return -1i32 }
+    CudaShim.probe_spec_errors(ctx.cuda_handle, mut out_max_err, mut out_cert_bound)
+}
+
+priv fn backend_is_explicit_cuda(b: Backend) -> bool {
+    match b {
+        .CudaExactF64 | .CudaFastF32 | .CudaSpecFp32 | .CudaSpecInt16 | .CudaSpecFp16 | .CudaSpecInt8 | .CudaSpecFp8 => true,
+        _ => false,
+    }
+}
+
+priv fn backend_to_cuda_mode(b: Backend) -> i32 {
+    match b {
+        .CudaFastF32 => CUDA_MODE_FAST_F32,
+        .CudaSpecFp32 => CUDA_MODE_SPEC_FP32,
+        .CudaSpecInt16 => CUDA_MODE_SPEC_INT16,
+        .CudaSpecFp16 => CUDA_MODE_SPEC_FP16,
+        .CudaSpecInt8 => CUDA_MODE_SPEC_INT8,
+        .CudaSpecFp8 => CUDA_MODE_SPEC_FP8,
+        _ => CUDA_MODE_EXACT_F64,
+    }
+}
+
 /// Releases any GPU device and pinned host buffers held by `ctx`.
 pub fn HybridContext.close(mut ctx: HybridContext) needs { CudaShim } {
     if ctx.cuda_handle != 0u64 {
@@ -857,7 +937,7 @@ pub fn HybridContext.generate_batch_full(
         return BatchRunResult { actual_backend: .CpuMulti, error_code: 0i32, results: move res }
     }
 
-    let explicit_cuda: bool = (backend is .CudaExactF64) || (backend is .CudaFastF32)
+    let explicit_cuda: bool = backend_is_explicit_cuda(backend)
     let can_cuda: bool = if explicit_cuda {
         ctx.cuda_handle != 0u64 && n > 0u64 && n <= ctx.max_batch.to_u64()
     } else {
@@ -885,8 +965,8 @@ pub fn HybridContext.generate_batch_full(
         return BatchRunResult { actual_backend: .CpuMulti, error_code: 0i32, results: move res }
     }
 
-    let mode: i32 = if backend is .CudaFastF32 { CUDA_MODE_FAST_F32 } else { CUDA_MODE_EXACT_F64 }
-    let chosen_backend: Backend = if backend is .CudaFastF32 { .CudaFastF32 } else { .CudaExactF64 }
+    let mode: i32 = backend_to_cuda_mode(backend)
+    let chosen_backend: Backend = if explicit_cuda { backend } else { .CudaExactF64 }
     let (rc, packed_layers): (i32, i32) = ctx.run_cuda_terrain_compact(mode, seed, coords)
     if rc != 0i32 {
         if explicit_cuda {
@@ -1078,7 +1158,7 @@ pub fn HybridContext.generate_batches_pipelined(
         }
     }
 
-    let explicit_cuda: bool = (backend is .CudaExactF64) || (backend is .CudaFastF32)
+    let explicit_cuda: bool = backend_is_explicit_cuda(backend)
     let use_cuda: bool = if explicit_cuda {
         ctx.cuda_handle != 0u64 && max_seen <= ctx.max_batch
     } else if backend is .Auto {
@@ -1123,8 +1203,8 @@ pub fn HybridContext.generate_batches_pipelined(
         }
     }
 
-    let mode: i32 = if backend is .CudaFastF32 { CUDA_MODE_FAST_F32 } else { CUDA_MODE_EXACT_F64 }
-    let chosen_backend: Backend = if backend is .CudaFastF32 { .CudaFastF32 } else { .CudaExactF64 }
+    let mode: i32 = backend_to_cuda_mode(backend)
+    let chosen_backend: Backend = if explicit_cuda { backend } else { .CudaExactF64 }
     let cfg: worldgen.GenConfig = ctx.cfg
     let handle: u64 = ctx.cuda_handle
 

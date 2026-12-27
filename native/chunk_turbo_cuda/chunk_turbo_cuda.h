@@ -23,6 +23,25 @@ extern "C" {
 #define CT_CUDA_MODE_FAST_F32           1
 #define CT_CUDA_MODE_EXACT_F64_GPU_ONLY 2
 #define CT_CUDA_MODE_FAST_F32_GPU_ONLY  3
+// Certified speculative mixed-precision -> Exact IEEE-754 FP64 refinement modes
+// (all guarantee 100% bit-exact BLAKE3 parity with stock CPU & Exact FP64!):
+#define CT_CUDA_MODE_SPEC_FP32          4
+#define CT_CUDA_MODE_SPEC_INT16         5
+#define CT_CUDA_MODE_SPEC_FP16          6
+#define CT_CUDA_MODE_SPEC_INT8          7
+#define CT_CUDA_MODE_SPEC_FP8           8
+#define CT_CUDA_MODE_SPEC_FP32_GPU_ONLY  9
+#define CT_CUDA_MODE_SPEC_INT16_GPU_ONLY 10
+#define CT_CUDA_MODE_SPEC_FP16_GPU_ONLY  11
+#define CT_CUDA_MODE_SPEC_INT8_GPU_ONLY  12
+#define CT_CUDA_MODE_SPEC_FP8_GPU_ONLY   13
+
+typedef struct CtSpecStats {
+    uint64_t density_spec_total;
+    uint64_t density_fp64_refined;
+    uint64_t carve_spec_total;
+    uint64_t carve_fp64_refined;
+} CtSpecStats;
 
 // DensityOp tags matching `noise.DensityOp`.
 #define CT_DOP_CONST        0
@@ -193,7 +212,7 @@ int32_t ct_cuda_device_info(uint8_t* name_buf, size_t name_cap, int32_t* out_sm_
 uint64_t ct_cuda_config_create(const CtGenConfigDesc* cfg, uint32_t max_batch_chunks);
 
 // ABI version handshake checked atomically by `cuda_loader.c` before publishing symbols.
-#define CT_CUDA_ABI_VERSION 3
+#define CT_CUDA_ABI_VERSION 4
 
 // Number of concurrent double-buffered CUDA stream/staging slots per `CtCudaContext`.
 #define CT_CUDA_PIPELINE_SLOTS 2
@@ -292,6 +311,21 @@ int32_t ct_cuda_unpack_pinned_chunk_slot(
     uint16_t* dst_biomes,
     size_t dst_biomes_len,
     int32_t* out_max_ne
+);
+
+// Returns speculative acceptance / FP64 refinement telemetry from the last batch on `slot`.
+int32_t ct_cuda_get_spec_stats(
+    uint64_t handle,
+    uint32_t slot,
+    CtSpecStats* out_stats
+);
+
+// Empirical GPU probe over 131,072 random 3D points measuring max(|perlin_f64 - perlin_spec|)
+// for all 5 speculative tiers [FP32, INT16, FP16, INT8, FP8] to certify error bounds on-device.
+int32_t ct_cuda_probe_spec_errors(
+    uint64_t handle,
+    double out_max_err[5],
+    double out_cert_bound[5]
 );
 
 #ifdef __cplusplus

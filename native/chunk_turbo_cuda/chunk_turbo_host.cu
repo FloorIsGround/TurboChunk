@@ -26,6 +26,44 @@ extern "C" void ct_launch_fast_f32(
     cudaStream_t stream
 );
 
+extern "C" void ct_launch_speculative(
+    int32_t spec_kind,
+    const CtGenConfigDesc* d_cfg,
+    uint64_t seed,
+    const int32_t* d_coords_xz,
+    uint32_t count,
+    uint32_t* d_voxels,
+    uint16_t* d_biomes,
+    int32_t* d_max_ne,
+    CtSpecStats* d_stats,
+    cudaStream_t stream
+);
+
+extern "C" void ct_launch_probe_spec_errors(
+    const CtGenConfigDesc* d_cfg,
+    double* d_out_max_err,
+    cudaStream_t stream
+);
+
+extern "C" void ct_get_cert_bounds(double out_bounds[5]);
+
+static inline int32_t ct_mode_to_spec_kind(int32_t mode) {
+    switch (mode) {
+        case CT_CUDA_MODE_SPEC_FP32:  case CT_CUDA_MODE_SPEC_FP32_GPU_ONLY:  return 0;
+        case CT_CUDA_MODE_SPEC_INT16: case CT_CUDA_MODE_SPEC_INT16_GPU_ONLY: return 1;
+        case CT_CUDA_MODE_SPEC_FP16:  case CT_CUDA_MODE_SPEC_FP16_GPU_ONLY:  return 2;
+        case CT_CUDA_MODE_SPEC_INT8:  case CT_CUDA_MODE_SPEC_INT8_GPU_ONLY:  return 3;
+        case CT_CUDA_MODE_SPEC_FP8:   case CT_CUDA_MODE_SPEC_FP8_GPU_ONLY:   return 4;
+        default: return -1;
+    }
+}
+
+static inline bool ct_mode_is_gpu_only(int32_t mode) {
+    return mode == CT_CUDA_MODE_EXACT_F64_GPU_ONLY
+        || mode == CT_CUDA_MODE_FAST_F32_GPU_ONLY
+        || (mode >= CT_CUDA_MODE_SPEC_FP32_GPU_ONLY && mode <= CT_CUDA_MODE_SPEC_FP8_GPU_ONLY);
+}
+
 typedef struct CtCudaSlot {
     int32_t* d_coords_xz;
     uint32_t* d_voxels;
@@ -36,6 +74,7 @@ typedef struct CtCudaSlot {
     uint32_t* d_chunk_layers;
     uint64_t* d_chunk_offsets;
     uint64_t* d_total_packed_bytes;
+    CtSpecStats* d_spec_stats;
 
     int32_t* h_coords_pinned;
     uint32_t* h_voxels_pinned;
@@ -46,6 +85,7 @@ typedef struct CtCudaSlot {
     uint32_t* h_chunk_layers_pinned;
     uint64_t* h_chunk_offsets_pinned;
     uint64_t* h_total_packed_bytes_pinned;
+    CtSpecStats* h_spec_stats_pinned;
 
     cudaStream_t stream;
     uint32_t active_count;
@@ -222,6 +262,7 @@ static void ct_destroy_slot(CtCudaSlot* s) {
     if (s->d_chunk_layers) cudaFree(s->d_chunk_layers);
     if (s->d_chunk_offsets) cudaFree(s->d_chunk_offsets);
     if (s->d_total_packed_bytes) cudaFree(s->d_total_packed_bytes);
+    if (s->d_spec_stats) cudaFree(s->d_spec_stats);
     if (s->h_coords_pinned) cudaFreeHost(s->h_coords_pinned);
     if (s->h_voxels_pinned) cudaFreeHost(s->h_voxels_pinned);
     if (s->h_voxels_u8_pinned) cudaFreeHost(s->h_voxels_u8_pinned);
@@ -231,6 +272,7 @@ static void ct_destroy_slot(CtCudaSlot* s) {
     if (s->h_chunk_layers_pinned) cudaFreeHost(s->h_chunk_layers_pinned);
     if (s->h_chunk_offsets_pinned) cudaFreeHost(s->h_chunk_offsets_pinned);
     if (s->h_total_packed_bytes_pinned) cudaFreeHost(s->h_total_packed_bytes_pinned);
+    if (s->h_spec_stats_pinned) cudaFreeHost(s->h_spec_stats_pinned);
     memset(s, 0, sizeof(CtCudaSlot));
 }
 
@@ -253,6 +295,7 @@ static int ct_init_slot(CtCudaSlot* s, uint32_t max_batch_chunks, int32_t height
     if (cudaMalloc((void**)&s->d_chunk_layers, lay_bytes) != cudaSuccess) return 0;
     if (cudaMalloc((void**)&s->d_chunk_offsets, off_bytes) != cudaSuccess) return 0;
     if (cudaMalloc((void**)&s->d_total_packed_bytes, sizeof(uint64_t)) != cudaSuccess) return 0;
+    if (cudaMalloc((void**)&s->d_spec_stats, sizeof(CtSpecStats)) != cudaSuccess) return 0;
 
     if (cudaMallocHost((void**)&s->h_coords_pinned, crd_bytes) != cudaSuccess) return 0;
     if (alloc_full_voxels_host) {
@@ -265,6 +308,8 @@ static int ct_init_slot(CtCudaSlot* s, uint32_t max_batch_chunks, int32_t height
     if (cudaMallocHost((void**)&s->h_chunk_layers_pinned, lay_bytes) != cudaSuccess) return 0;
     if (cudaMallocHost((void**)&s->h_chunk_offsets_pinned, off_bytes) != cudaSuccess) return 0;
     if (cudaMallocHost((void**)&s->h_total_packed_bytes_pinned, sizeof(uint64_t)) != cudaSuccess) return 0;
+    if (cudaMallocHost((void**)&s->h_spec_stats_pinned, sizeof(CtSpecStats)) != cudaSuccess) return 0;
+    memset(s->h_spec_stats_pinned, 0, sizeof(CtSpecStats));
     s->active_count = 0u;
     return 1;
 }
@@ -306,6 +351,47 @@ extern "C" void ct_cuda_config_destroy(uint64_t handle) {
     free(ctx);
 }
 
+static int32_t ct_dispatch_terrain_kernel(CtCudaContext* ctx, CtCudaSlot* s, int32_t mode, uint64_t seed, uint32_t count) {
+    int32_t spec_kind = ct_mode_to_spec_kind(mode);
+    if (spec_kind >= 0) {
+        if (cudaMemsetAsync(s->d_spec_stats, 0, sizeof(CtSpecStats), s->stream) != cudaSuccess) return -14;
+        ct_launch_speculative(spec_kind, ctx->d_cfg, seed, s->d_coords_xz, count, s->d_voxels, s->d_biomes, s->d_max_ne, s->d_spec_stats, s->stream);
+        if (cudaGetLastError() != cudaSuccess) return -10;
+        if (cudaMemcpyAsync(s->h_spec_stats_pinned, s->d_spec_stats, sizeof(CtSpecStats), cudaMemcpyDeviceToHost, s->stream) != cudaSuccess) return -15;
+        return 0;
+    }
+    if (mode == CT_CUDA_MODE_FAST_F32 || mode == CT_CUDA_MODE_FAST_F32_GPU_ONLY) {
+        ct_launch_fast_f32(ctx->d_cfg, seed, s->d_coords_xz, count, s->d_voxels, s->d_biomes, s->d_max_ne, s->stream);
+    } else {
+        ct_launch_exact_f64(ctx->d_cfg, seed, s->d_coords_xz, count, s->d_voxels, s->d_biomes, s->d_max_ne, s->stream);
+    }
+    if (cudaGetLastError() != cudaSuccess) return -10;
+    return 0;
+}
+
+extern "C" int32_t ct_cuda_get_spec_stats(uint64_t handle, uint32_t slot, CtSpecStats* out_stats) {
+    if (handle == 0ULL || slot >= CT_CUDA_PIPELINE_SLOTS || !out_stats) return -1;
+    CtCudaContext* ctx = (CtCudaContext*)(uintptr_t)handle;
+    *out_stats = *ctx->slots[slot].h_spec_stats_pinned;
+    return 0;
+}
+
+extern "C" int32_t ct_cuda_probe_spec_errors(uint64_t handle, double out_max_err[5], double out_cert_bound[5]) {
+    if (handle == 0ULL || !out_max_err || !out_cert_bound) return -1;
+    CtCudaContext* ctx = (CtCudaContext*)(uintptr_t)handle;
+    CtCudaSlot* s = &ctx->slots[0];
+    double* d_err = NULL;
+    if (cudaMalloc((void**)&d_err, 5 * sizeof(double)) != cudaSuccess) return -2;
+    if (cudaMemsetAsync(d_err, 0, 5 * sizeof(double), s->stream) != cudaSuccess) { cudaFree(d_err); return -3; }
+    ct_launch_probe_spec_errors(ctx->d_cfg, d_err, s->stream);
+    if (cudaGetLastError() != cudaSuccess) { cudaFree(d_err); return -4; }
+    if (cudaMemcpyAsync(out_max_err, d_err, 5 * sizeof(double), cudaMemcpyDeviceToHost, s->stream) != cudaSuccess) { cudaFree(d_err); return -5; }
+    if (cudaStreamSynchronize(s->stream) != cudaSuccess) { cudaFree(d_err); return -6; }
+    cudaFree(d_err);
+    ct_get_cert_bounds(out_cert_bound);
+    return 0;
+}
+
 extern "C" int32_t ct_cuda_generate_batch_compact(
     uint64_t handle,
     int32_t mode,
@@ -330,12 +416,8 @@ extern "C" int32_t ct_cuda_generate_batch_compact(
     if (cudaMemcpyAsync(s->d_coords_xz, s->h_coords_pinned, crd_bytes, cudaMemcpyHostToDevice, s->stream) != cudaSuccess)
         return -3;
 
-    if (mode == CT_CUDA_MODE_FAST_F32 || mode == CT_CUDA_MODE_FAST_F32_GPU_ONLY) {
-        ct_launch_fast_f32(ctx->d_cfg, seed, s->d_coords_xz, count, s->d_voxels, s->d_biomes, s->d_max_ne, s->stream);
-    } else {
-        ct_launch_exact_f64(ctx->d_cfg, seed, s->d_coords_xz, count, s->d_voxels, s->d_biomes, s->d_max_ne, s->stream);
-    }
-    if (cudaGetLastError() != cudaSuccess) return -10;
+    int32_t krc = ct_dispatch_terrain_kernel(ctx, s, mode, seed, count);
+    if (krc != 0) return krc;
 
     k_reduce_batch_max_ne<<<1, 256, 0, s->stream>>>(s->d_max_ne, count, s->d_batch_max_ne);
     if (cudaGetLastError() != cudaSuccess) return -11;
@@ -441,12 +523,8 @@ extern "C" int32_t ct_cuda_submit_batch_ragged(
     if (cudaMemcpyAsync(s->d_coords_xz, s->h_coords_pinned, crd_bytes, cudaMemcpyHostToDevice, s->stream) != cudaSuccess)
         return -3;
 
-    if (mode == CT_CUDA_MODE_FAST_F32 || mode == CT_CUDA_MODE_FAST_F32_GPU_ONLY) {
-        ct_launch_fast_f32(ctx->d_cfg, seed, s->d_coords_xz, count, s->d_voxels, s->d_biomes, s->d_max_ne, s->stream);
-    } else {
-        ct_launch_exact_f64(ctx->d_cfg, seed, s->d_coords_xz, count, s->d_voxels, s->d_biomes, s->d_max_ne, s->stream);
-    }
-    if (cudaGetLastError() != cudaSuccess) return -10;
+    int32_t krc = ct_dispatch_terrain_kernel(ctx, s, mode, seed, count);
+    if (krc != 0) return krc;
 
     k_build_ragged_offsets<<<1, 1, 0, s->stream>>>(
         s->d_max_ne, count, ctx->height, s->d_chunk_layers, s->d_chunk_offsets, s->d_total_packed_bytes
@@ -572,7 +650,7 @@ extern "C" int32_t ct_cuda_generate_batch(
     size_t need_vox = (size_t)count * (size_t)ctx->height * 256ULL;
     size_t need_bio = (size_t)count * (size_t)ctx->layers * 16ULL;
     size_t need_mne = (size_t)count;
-    bool gpu_only = (mode == CT_CUDA_MODE_EXACT_F64_GPU_ONLY || mode == CT_CUDA_MODE_FAST_F32_GPU_ONLY);
+    bool gpu_only = ct_mode_is_gpu_only(mode);
     if (!gpu_only) {
         if (out_voxels && out_voxels_len < need_vox) return -8;
         if (out_biomes && out_biomes_len < need_bio) return -8;
@@ -589,12 +667,8 @@ extern "C" int32_t ct_cuda_generate_batch(
     if (cudaMemcpyAsync(s->d_coords_xz, s->h_coords_pinned, crd_bytes, cudaMemcpyHostToDevice, s->stream) != cudaSuccess)
         return -3;
 
-    if (mode == CT_CUDA_MODE_FAST_F32 || mode == CT_CUDA_MODE_FAST_F32_GPU_ONLY) {
-        ct_launch_fast_f32(ctx->d_cfg, seed, s->d_coords_xz, count, s->d_voxels, s->d_biomes, s->d_max_ne, s->stream);
-    } else {
-        ct_launch_exact_f64(ctx->d_cfg, seed, s->d_coords_xz, count, s->d_voxels, s->d_biomes, s->d_max_ne, s->stream);
-    }
-    if (cudaGetLastError() != cudaSuccess) return -10;
+    int32_t krc = ct_dispatch_terrain_kernel(ctx, s, mode, seed, count);
+    if (krc != 0) return krc;
 
     if (!gpu_only) {
         if (out_voxels) {

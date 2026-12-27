@@ -1,0 +1,253 @@
+namespace chunk_turbo_spec_bench
+
+// Certified Speculative Mixed-Precision -> Exact IEEE-754 FP64 Shootout:
+//   Compares Exact FP64 against Speculative FP32, INT16 (Q15), FP16 (__half2),
+//   INT8 (Q7), and FP8 (e4m3) -> Exact FP64 refinement, plus non-exact Fast FP32 ceiling.
+//   Verifies 100% bit-exact BLAKE3 parity near spawn AND at x = +/- 1,000,000 blocks!
+
+priv fn println(s: str) needs { std.sys.Stdio } {
+    let _ = try { std.sys.Stdio.write_out("${s}\n")?; true } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn digests_eq(a: [u8; 32], b: [u8; 32]) -> bool {
+    let i: u64 = 0u64
+    while i < 32u64 {
+        if a[i] != b[i] { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv fn xor_digests_sink(results: [chunk_turbo_lib.ChunkResultDigest]) -> u64 {
+    let acc: u64 = 0u64
+    let i: u64 = 0u64
+    while i < results.len() {
+        acc = acc ^ results[i].heightmap_checksum ^ results[i].active_height_layers.to_u64()
+        i += 1u64
+    }
+    acc
+}
+
+priv fn pct_accepted(total: u64, refined: u64) -> f64 {
+    if total == 0u64 { return 100.0f64 }
+    let acc: f64 = if refined >= total { 0.0f64 } else { (total - refined).to_f64() }
+    (acc * 100.0f64) / total.to_f64()
+}
+
+priv fn run_tier(
+    label: str,
+    mut ctx: chunk_turbo_gpu.HybridContext,
+    seed: u64,
+    coords: [chunk_turbo_lib.ChunkCoord],
+    batch_sizes: [u32],
+    ref_digests: [[u8; 32]],
+    far_coords: [chunk_turbo_lib.ChunkCoord],
+    far_digests: [[u8; 32]],
+    backend: chunk_turbo_gpu.Backend,
+    gpu_only_mode: i32,
+    check_exact: bool,
+    rounds: u64,
+    base_e2e_us: f64,
+    base_kern_us: f64,
+) -> (f64, f64) needs { std.sys.Stdio, std.tasks.Tasks, chunk_turbo_gpu.CudaShim } {
+    let v_n: u64 = ref_digests.len()
+    let far_n: u64 = far_digests.len()
+
+    // 1. Verify bit-exact BLAKE3 parity on 32 near-spawn chunks + 16 far (+/- 1,000,000 block) chunks!
+    let near_ok: u64 = 0u64
+    let far_ok: u64 = 0u64
+    let v_res: chunk_turbo_gpu.BatchRunResult = ctx.generate_batch_full(seed, coords[0u64..v_n], backend, true)
+    assert v_res.error_code == 0i32 && v_res.actual_backend == backend
+    let i: u64 = 0u64
+    while i < v_n {
+        if digests_eq(ref_digests[i], v_res.results[i].digest) { near_ok += 1u64 }
+        i += 1u64
+    }
+    let f_res: chunk_turbo_gpu.BatchRunResult = ctx.generate_batch_full(seed, far_coords[0u64..far_n], backend, true)
+    assert f_res.error_code == 0i32 && f_res.actual_backend == backend
+    let j: u64 = 0u64
+    while j < far_n {
+        if digests_eq(far_digests[j], f_res.results[j].digest) { far_ok += 1u64 }
+        j += 1u64
+    }
+    if check_exact {
+        assert near_ok == v_n
+        assert far_ok == far_n
+    }
+
+    // 2. Warmup + collect acceptance stats on full 1,024-chunk batch (using single-slot compact stats).
+    let _w: chunk_turbo_gpu.PipelinedRunResult = ctx.generate_batches_pipelined(seed, coords, batch_sizes, backend, false)
+    assert _w.error_code == 0i32
+    let rc_st: i32 = ctx.run_cuda_terrain_stage(gpu_only_mode, seed, coords)
+    assert rc_st == 0i32
+    let st: chunk_turbo_gpu.CtSpecStats = ctx.last_spec_stats(0u32)
+
+    // 3. Timed rounds: GPU Kernel-Only AND Full 2-Stream Ragged E2E!
+    let kern_ns: u64 = 0u64
+    let e2e_ns: u64 = 0u64
+    let sink: u64 = 0u64
+    let r: u64 = 0u64
+    while r < rounds {
+        let tk0: u64 = std.perf.now_ns()
+        let rc: i32 = ctx.run_cuda_terrain_stage(gpu_only_mode, seed, coords)
+        let tk1: u64 = std.perf.now_ns()
+        assert rc == 0i32
+        kern_ns += tk1 - tk0
+
+        let te0: u64 = std.perf.now_ns()
+        let pr: chunk_turbo_gpu.PipelinedRunResult = ctx.generate_batches_pipelined(seed, coords, batch_sizes, backend, false)
+        let te1: u64 = std.perf.now_ns()
+        assert pr.error_code == 0i32
+        e2e_ns += te1 - te0
+        sink = sink ^ xor_digests_sink(pr.results.view_of())
+        r += 1u64
+    }
+    let _ = sink.black_box()
+
+    let denom: f64 = (coords.len() * rounds).to_f64() * 1000.0f64
+    let kern_us: f64 = kern_ns.to_f64() / denom
+    let e2e_us: f64 = e2e_ns.to_f64() / denom
+    let k_spd: f64 = if base_kern_us > 0.0f64 { base_kern_us / kern_us } else { 1.0f64 }
+    let e_spd: f64 = if base_e2e_us > 0.0f64 { base_e2e_us / e2e_us } else { 1.0f64 }
+
+    let is_spec: bool = match backend {
+        .CudaSpecFp32 | .CudaSpecInt16 | .CudaSpecFp16 | .CudaSpecInt8 | .CudaSpecFp8 => true,
+        _ => false,
+    }
+    if is_spec {
+        let d_acc: f64 = pct_accepted(st.density_spec_total, st.density_fp64_refined)
+        let c_acc: f64 = pct_accepted(st.carve_spec_total, st.carve_fp64_refined)
+        println("  ${label} | kernel=${kern_us} us (${k_spd}x) | E2E=${e2e_us} us (${1000000.0f64 / e2e_us} ch/s, ${e_spd}x) | BLAKE3 near=${near_ok}/${v_n} far=${far_ok}/${far_n} | accept dens=${d_acc}% carve=${c_acc}%")
+    } else {
+        println("  ${label} | kernel=${kern_us} us (${k_spd}x) | E2E=${e2e_us} us (${1000000.0f64 / e2e_us} ch/s, ${e_spd}x) | BLAKE3 near=${near_ok}/${v_n} far=${far_ok}/${far_n} | accept=N/A")
+    }
+    (e2e_us, kern_us)
+}
+
+priv fn run_preset_shootout(
+    title: str,
+    cfg_ref: worldgen.GenConfig,
+    move cfg_ctx: worldgen.GenConfig,
+    seed: u64,
+    rounds: u64,
+) needs { std.sys.Stdio, std.tasks.Tasks, chunk_turbo_gpu.CudaShim } {
+    let nx: u32 = 32u32
+    let nz: u32 = 32u32
+    let total: u64 = 1024u64
+    let coords: Vec<chunk_turbo_lib.ChunkCoord> = chunk_turbo_lib.order_chunk_coords_spiral(-16i32, -16i32, nx, nz, 0i32, 0i32)
+    let batch_sizes: [u32; 8] = [128u32, 128u32, 128u32, 128u32, 128u32, 128u32, 128u32, 128u32]
+
+    // 16 extreme far-from-spawn chunks (+/- 1,000,000 blocks!) to prove zero coordinate drift!
+    let far_coords: Vec<chunk_turbo_lib.ChunkCoord> = Vec.with_capacity<chunk_turbo_lib.ChunkCoord>(16u64)
+    let fi: i32 = 0i32
+    while fi < 8i32 {
+        far_coords.push(chunk_turbo_lib.ChunkCoord { cx: 62500i32 + fi, cz: 62500i32 - fi })
+        far_coords.push(chunk_turbo_lib.ChunkCoord { cx: -62500i32 - fi, cz: -62500i32 + fi })
+        fi += 1i32
+    }
+
+    let w_ref: worldgen.ChunkWork = worldgen.ChunkWork.new(cfg_ref.min_y, cfg_ref.height)
+    let ref_digs: Vec<[u8; 32]> = Vec.with_capacity<[u8; 32]>(32u64)
+    let i: u64 = 0u64
+    while i < 32u64 {
+        w_ref.reset(coords[i].cx, coords[i].cz, seed)
+        worldgen.generate_chunk_full(mut w_ref, cfg_ref)
+        ref_digs.push(w_ref.blake3_digest())
+        i += 1u64
+    }
+    let far_digs: Vec<[u8; 32]> = Vec.with_capacity<[u8; 32]>(16u64)
+    let j: u64 = 0u64
+    while j < 16u64 {
+        w_ref.reset(far_coords[j].cx, far_coords[j].cz, seed)
+        worldgen.generate_chunk_full(mut w_ref, cfg_ref)
+        far_digs.push(w_ref.blake3_digest())
+        j += 1u64
+    }
+
+    let ctx: chunk_turbo_gpu.HybridContext = chunk_turbo_gpu.HybridContext.new(move cfg_ctx, total.to_u32())
+    assert ctx.has_cuda()
+    // Keep server-friendly .Half (12/24 threads) on CPU finish!
+    ctx.set_thread_budget(.Half)
+
+    println("=== ${title} (1,024 chunks x ${rounds} rounds, 2-stream ragged, CPU=.Half ${ctx.effective_workers()}T) ===")
+    let (base_e2e, base_kern): (f64, f64) = run_tier(
+        "Exact FP64 (baseline) ", mut ctx, seed, coords.view_of(), batch_sizes,
+        ref_digs.view_of(), far_coords.view_of(), far_digs.view_of(),
+        .CudaExactF64, chunk_turbo_gpu.CUDA_MODE_EXACT_F64_GPU_ONLY, true, rounds, 0.0f64, 0.0f64,
+    )
+    let _ = run_tier(
+        "Spec FP32  -> FP64    ", mut ctx, seed, coords.view_of(), batch_sizes,
+        ref_digs.view_of(), far_coords.view_of(), far_digs.view_of(),
+        .CudaSpecFp32, chunk_turbo_gpu.CUDA_MODE_SPEC_FP32_GPU_ONLY, true, rounds, base_e2e, base_kern,
+    )
+    let _ = run_tier(
+        "Spec INT16 (Q15)->F64 ", mut ctx, seed, coords.view_of(), batch_sizes,
+        ref_digs.view_of(), far_coords.view_of(), far_digs.view_of(),
+        .CudaSpecInt16, chunk_turbo_gpu.CUDA_MODE_SPEC_INT16_GPU_ONLY, true, rounds, base_e2e, base_kern,
+    )
+    let _ = run_tier(
+        "Spec FP16 (__h2)->F64 ", mut ctx, seed, coords.view_of(), batch_sizes,
+        ref_digs.view_of(), far_coords.view_of(), far_digs.view_of(),
+        .CudaSpecFp16, chunk_turbo_gpu.CUDA_MODE_SPEC_FP16_GPU_ONLY, true, rounds, base_e2e, base_kern,
+    )
+    let _ = run_tier(
+        "Spec INT8  (Q7) ->F64 ", mut ctx, seed, coords.view_of(), batch_sizes,
+        ref_digs.view_of(), far_coords.view_of(), far_digs.view_of(),
+        .CudaSpecInt8, chunk_turbo_gpu.CUDA_MODE_SPEC_INT8_GPU_ONLY, true, rounds, base_e2e, base_kern,
+    )
+    let _ = run_tier(
+        "Spec FP8 (e4m3) ->F64 ", mut ctx, seed, coords.view_of(), batch_sizes,
+        ref_digs.view_of(), far_coords.view_of(), far_digs.view_of(),
+        .CudaSpecFp8, chunk_turbo_gpu.CUDA_MODE_SPEC_FP8_GPU_ONLY, true, rounds, base_e2e, base_kern,
+    )
+    let _ = run_tier(
+        "Raw Fast FP32 (approx)", mut ctx, seed, coords.view_of(), batch_sizes,
+        ref_digs.view_of(), far_coords.view_of(), far_digs.view_of(),
+        .CudaFastF32, chunk_turbo_gpu.CUDA_MODE_FAST_F32_GPU_ONLY, false, rounds, base_e2e, base_kern,
+    )
+    ctx.close()
+}
+
+pub fn main() {
+    provide { std.sys.Host, std.tasks.PoolTasks, chunk_turbo_gpu.CudaShim } {
+        if chunk_turbo_gpu.cuda_device_info() is .Some(info) {
+            println("CUDA GPU detected: ${info.name} (${info.sm_count} SMs, ${info.vram_mb} MiB VRAM)")
+        } else {
+            println("No CUDA GPU detected; speculative GPU shootout requires CUDA.")
+            return
+        }
+
+        let seed: u64 = 0x51F02026CAFEBEEFu64
+        // 1. Empirical 131,072-point GPU error bound certification probe (up to +/- 10,000,000 coords!).
+        let cfg_p: worldgen.GenConfig = worldgen.preset_overworld_demo(seed)
+        let ctx_p: chunk_turbo_gpu.HybridContext = chunk_turbo_gpu.HybridContext.new(move cfg_p, 16u32)
+        let max_err: [f64; 5] = [0.0f64; 5]
+        let cert_b: [f64; 5] = [0.0f64; 5]
+        let rc_p: i32 = ctx_p.probe_spec_errors(mut max_err, mut cert_b)
+        assert rc_p == 0i32
+        println("=== Perlin3D Empirical Error Probe (131,072 pts, up to +/- 10M coords) ===")
+        println("  FP32  : max_err=${max_err[0u64]} < cert_bound=${cert_b[0u64]}")
+        println("  INT16 : max_err=${max_err[1u64]} < cert_bound=${cert_b[1u64]}")
+        println("  FP16  : max_err=${max_err[2u64]} < cert_bound=${cert_b[2u64]}")
+        println("  INT8  : max_err=${max_err[3u64]} < cert_bound=${cert_b[3u64]}")
+        println("  FP8   : max_err=${max_err[4u64]} < cert_bound=${cert_b[4u64]}")
+        let pi: u64 = 0u64
+        while pi < 5u64 {
+            assert max_err[pi] < cert_b[pi]
+            pi += 1u64
+        }
+        ctx_p.close()
+
+        // 2. Overworld H=384 (-64..320) shootout
+        let cfg384_r: worldgen.GenConfig = worldgen.preset_overworld_demo(seed)
+        cfg384_r.min_y = -64i16; cfg384_r.height = 384u16
+        let cfg384_c: worldgen.GenConfig = worldgen.preset_overworld_demo(seed)
+        cfg384_c.min_y = -64i16; cfg384_c.height = 384u16
+        run_preset_shootout("Overworld H=384 (-64..320)", cfg384_r, move cfg384_c, seed, 3u64)
+
+        // 3. Floating Isles H=128 shootout (heavy 3D density noise!)
+        let cfg_ir: worldgen.GenConfig = worldgen.preset_floating_isles_demo(seed)
+        let cfg_ic: worldgen.GenConfig = worldgen.preset_floating_isles_demo(seed)
+        run_preset_shootout("Floating Isles H=128", cfg_ir, move cfg_ic, seed, 3u64)
+    }
+}

@@ -5,7 +5,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define CT_EXPECTED_CUDA_ABI_VERSION 3
+#define CT_EXPECTED_CUDA_ABI_VERSION 4
 
 typedef int32_t (*fn_abi_version_t)(void);
 typedef int32_t (*fn_available_t)(void);
@@ -34,6 +34,8 @@ typedef int32_t (*fn_unpack_pinned_chunk_slot_t)(
     uint64_t, uint32_t, uint32_t, uint32_t,
     uint32_t*, size_t, uint16_t*, size_t, int32_t*
 );
+typedef int32_t (*fn_get_spec_stats_t)(uint64_t, uint32_t, void*);
+typedef int32_t (*fn_probe_spec_errors_t)(uint64_t, double*, double*);
 
 static pthread_once_t g_load_once = PTHREAD_ONCE_INIT;
 static void* g_cuda_so = NULL;
@@ -48,6 +50,8 @@ static fn_unpack_pinned_chunk_t g_unpack_pinned_chunk = NULL;
 static fn_submit_batch_ragged_t g_submit_batch_ragged = NULL;
 static fn_finish_batch_ragged_t g_finish_batch_ragged = NULL;
 static fn_unpack_pinned_chunk_slot_t g_unpack_pinned_chunk_slot = NULL;
+static fn_get_spec_stats_t g_get_spec_stats = NULL;
+static fn_probe_spec_errors_t g_probe_spec_errors = NULL;
 
 static void ct_load_impl(void) {
     const char* disable = getenv("CHUNK_TURBO_DISABLE_CUDA");
@@ -81,10 +85,12 @@ static void ct_load_impl(void) {
     fn_submit_batch_ragged_t f_sub_r = (fn_submit_batch_ragged_t)dlsym(g_cuda_so, "ct_cuda_submit_batch_ragged");
     fn_finish_batch_ragged_t f_fin_r = (fn_finish_batch_ragged_t)dlsym(g_cuda_so, "ct_cuda_finish_batch_ragged");
     fn_unpack_pinned_chunk_slot_t f_unp_s = (fn_unpack_pinned_chunk_slot_t)dlsym(g_cuda_so, "ct_cuda_unpack_pinned_chunk_slot");
+    fn_get_spec_stats_t f_stats = (fn_get_spec_stats_t)dlsym(g_cuda_so, "ct_cuda_get_spec_stats");
+    fn_probe_spec_errors_t f_probe = (fn_probe_spec_errors_t)dlsym(g_cuda_so, "ct_cuda_probe_spec_errors");
 
     // Validate the complete ABI atomically before publishing any symbol.
     if (!f_avail || !f_info || !f_create || !f_destroy || !f_gen || !f_gen_c || !f_unpack
-        || !f_sub_r || !f_fin_r || !f_unp_s) {
+        || !f_sub_r || !f_fin_r || !f_unp_s || !f_stats || !f_probe) {
         dlclose(g_cuda_so);
         g_cuda_so = NULL;
         return;
@@ -99,6 +105,8 @@ static void ct_load_impl(void) {
     g_submit_batch_ragged = f_sub_r;
     g_finish_batch_ragged = f_fin_r;
     g_unpack_pinned_chunk_slot = f_unp_s;
+    g_get_spec_stats = f_stats;
+    g_probe_spec_errors = f_probe;
     g_abi_ready = 1;
 }
 
@@ -218,4 +226,14 @@ int32_t ct_shim_unpack_pinned_chunk_slot(
         handle, slot, chunk_idx, prev_dirty_layers,
         dst_voxels, dst_voxels_len, dst_biomes, dst_biomes_len, out_max_ne
     );
+}
+
+int32_t ct_shim_get_spec_stats(uint64_t handle, uint32_t slot, void* out_stats) {
+    if (!g_abi_ready) return -99;
+    return g_get_spec_stats(handle, slot, out_stats);
+}
+
+int32_t ct_shim_probe_spec_errors(uint64_t handle, double* out_max_err, double* out_cert_bound) {
+    if (!g_abi_ready) return -99;
+    return g_probe_spec_errors(handle, out_max_err, out_cert_bound);
 }

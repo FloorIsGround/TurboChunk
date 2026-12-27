@@ -1,0 +1,14 @@
+Package {
+    name: "chunk_turbo_spec_bench"
+    caps: [.Scheduler, .Clock, .Stdio]
+    deps: [
+        Dep { name: "prim", caps: [] },
+        Dep { name: "wire", caps: [] },
+        Dep { name: "math", caps: [] },
+        Dep { name: "noise", caps: [] },
+        Dep { name: "schematic", caps: [] },
+        Dep { name: "worldgen", caps: [] },
+        Dep { name: "chunk_turbo_lib", caps: [] },
+        Dep { name: "chunk_turbo_gpu", caps: [.Scheduler], allow_ffi: true },
+    ]
+}
