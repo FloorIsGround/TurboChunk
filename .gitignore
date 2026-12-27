@@ -1,5 +1,6 @@
 build/
 native/chunk_turbo_cuda/build/
+native/chunk_turbo_vulkan/build/
 *.clot
 *.marrow
 *.o

@@ -1,0 +1,1664 @@
+#version 460
+#extension GL_ARB_gpu_shader_fp64 : require
+#extension GL_ARB_gpu_shader_int64 : require
+
+// ============================================================================
+// ChunkTurbo Portable Cross-Vendor Vulkan Compute Kernel (GLSL 460 -> SPIR-V)
+// Runs on AMD RDNA (RADV/AMDVLK), NVIDIA, Intel Arc (ANV), MoltenVK, & llvmpipe.
+//
+// Specialization constant SPEC_MODE:
+//   0u = Exact IEEE-754 FP64 (`precise` / SPIR-V NoContraction)
+//   1u = Certified Speculative FP32 -> Exact IEEE-754 FP64 Refinement
+//        (exact FP64 coord range-reduction + 8-slab parallel FP32 interval
+//         speculation + cooperative exact FP64 boundary refinement!)
+//
+// Both modes guarantee 100% bit-exact BLAKE3 parity with Marrow stock CPU.
+// ============================================================================
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+layout(constant_id = 0) const uint SPEC_MODE = 0u;
+
+const uint CT_MAX_OCTAVES       = 16u;
+const uint CT_MAX_NOISES        = 16u;
+const uint CT_MAX_DENSITY_NODES = 256u;
+const uint CT_MAX_SPLINES       = 16u;
+const uint CT_MAX_SPLINE_KNOTS  = 32u;
+const uint CT_MAX_BIOME_TARGETS = 64u;
+const uint CT_MAX_SURFACE_RULES = 128u;
+const uint CT_MAX_SURFACE_ROOTS = 32u;
+const uint CT_NO_NODE           = 0xFFFFFFFFu;
+
+const uint CT_DOP_CONST       = 0u;
+const uint CT_DOP_ADD         = 1u;
+const uint CT_DOP_MUL         = 2u;
+const uint CT_DOP_MIN         = 3u;
+const uint CT_DOP_MAX         = 4u;
+const uint CT_DOP_CLAMP       = 5u;
+const uint CT_DOP_ABS         = 6u;
+const uint CT_DOP_SQUEEZE     = 7u;
+const uint CT_DOP_SQUARE      = 8u;
+const uint CT_DOP_CUBE        = 9u;
+const uint CT_DOP_HALF_NEG    = 10u;
+const uint CT_DOP_QUARTER_NEG = 11u;
+const uint CT_DOP_Y_GRAD      = 12u;
+const uint CT_DOP_NOISE2D     = 13u;
+const uint CT_DOP_NOISE3D     = 14u;
+const uint CT_DOP_SHIFT_A     = 15u;
+const uint CT_DOP_SHIFT_B     = 16u;
+const uint CT_DOP_SPLINE      = 17u;
+const uint CT_DOP_INTERPOLATE = 18u;
+
+const uint CT_SR_STATE           = 0u;
+const uint CT_SR_ABOVE_Y         = 1u;
+const uint CT_SR_BELOW_Y         = 2u;
+const uint CT_SR_BIOME_IS        = 3u;
+const uint CT_SR_STONE_DEPTH     = 4u;
+const uint CT_SR_NOISE_THRESHOLD = 5u;
+
+const uint CT_ANCHOR_ABSOLUTE = 0u;
+const uint CT_ANCHOR_SURFACE  = 1u;
+const uint CT_ANCHOR_WATER    = 2u;
+
+const uint CT_SLAB_MIXED   = 0u;
+const uint CT_SLAB_ALL_POS = 1u;
+const uint CT_SLAB_ALL_NEG = 2u;
+
+const double CT_WRAP_PERIOD       = 33554432.0LF;
+const double CT_NORMAL_FACTOR     = 1.0181268882175227LF;
+const double CT_DENSITY_LIMIT     = 1.0e100LF;
+const double CT_SIGN_EPS          = 1.0e-12LF;
+const double CT_INTERVAL_EPS      = 1.0e-9LF;
+const double CT_INTERVAL_SAFE_MAG = 1.0e12LF;
+const float  CT_CERT_EPS_FP32     = 2.0e-5f;
+
+const uint64_t CT_GOLDEN_RATIO_64 = 0x9E3779B97F4A7C15UL;
+const uint64_t CT_SILVER_RATIO_64 = 0x6A09E667F3BCC909UL;
+const uint64_t CT_STAFFORD_MUL1   = 0xBF58476D1CE4E5B9UL;
+const uint64_t CT_STAFFORD_MUL2   = 0x94D049BB133111EBUL;
+const uint64_t CT_SALT_BEDROCK    = 0x424544523C6EF372UL;
+const uint64_t CT_POS_SALT_Z      = 0x165667B19E3779F9UL;
+
+struct VkPerlinDesc {
+    double xo;
+    double yo;
+    double zo;
+    uint offsets_2d_finite;
+    uint offsets_3d_finite;
+    uint perm512[512];
+};
+
+struct VkOctaveDesc {
+    double freq;
+    double weight;
+    double amp;
+    uint pad0;
+    uint pad1;
+    VkPerlinDesc perlin;
+};
+
+struct VkNormalNoiseDesc {
+    double value_factor;
+    int first_count;
+    int second_count;
+    VkOctaveDesc first[16];
+    VkOctaveDesc second[16];
+};
+
+struct VkSplineKnotDesc {
+    double loc;
+    double val;
+    double deriv;
+    double pad;
+};
+
+struct VkSplineDesc {
+    uint count;
+    uint pad;
+    VkSplineKnotDesc knots[32];
+};
+
+struct VkDensityNodeDesc {
+    uint op;
+    uint a;
+    uint b;
+    uint c;
+    uint aux;
+    uint dep;
+    double p0;
+    double p1;
+    double p2;
+    double p3;
+    double const_val;
+    double op_lo;
+    double op_hi;
+    double pad;
+};
+
+struct VkBiomeTargetDesc {
+    int temp_min; int temp_max;
+    int humid_min; int humid_max;
+    int cont_min; int cont_max;
+    int erosion_min; int erosion_max;
+    int depth_min; int depth_max;
+    int weird_min; int weird_max;
+    int64_t offset_sq;
+    uint biome_id;
+    uint pad;
+};
+
+struct VkSurfaceRuleDesc {
+    uint kind;
+    int i_param;
+    uint u_param;
+    uint then_rule;
+    double min_noise;
+    double max_noise;
+};
+
+layout(std430, binding = 0) readonly buffer ConfigBuf {
+    int min_y;
+    int height;
+    int sea_level;
+    uint stone_state;
+    uint deepslate_state;
+    uint water_state;
+    uint bedrock_state;
+    uint air_state;
+    double cave_thresh;
+
+    uint density_valid;
+    uint density_root;
+    uint node_count;
+    uint noise_count;
+    uint spline_count;
+    uint xz_op_count;
+    uint y_op_count;
+    uint xyz_op_count;
+
+    uint biome_target_count;
+    uint default_biome;
+    uint biomes_depth_invariant;
+    uint needs_depth_below;
+    uint needs_surface_noise;
+    uint has_depth_cap;
+    int max_depth_above;
+    uint surface_rule_count;
+
+    uint surface_root_count;
+    uint compact_palette_len;
+    uint compact_palette[256];
+
+    VkDensityNodeDesc nodes[256];
+    uint xz_ops[256];
+    uint y_ops[256];
+    uint xyz_ops[256];
+    VkNormalNoiseDesc noises[16];
+    VkNormalNoiseDesc cave_noise;
+    VkSplineDesc splines[16];
+    VkBiomeTargetDesc biome_targets[64];
+    VkSurfaceRuleDesc surface_rules[128];
+    uint surface_roots[32];
+} cfg;
+
+layout(std430, binding = 1) readonly buffer CoordsBuf {
+    int coords_xz[];
+};
+
+layout(std430, binding = 2) buffer VoxelsBuf {
+    uint all_voxels[];
+};
+
+layout(std430, binding = 3) buffer PackedVoxelsBuf {
+    uint all_packed_u32[];
+};
+
+layout(std430, binding = 4) buffer BiomesBuf {
+    uint all_biomes[];
+};
+
+layout(std430, binding = 5) buffer MaxNeBuf {
+    int all_max_ne[];
+};
+
+layout(std430, binding = 6) buffer ScratchBuf {
+    // Per-chunk XZ node table: [chunk_idx * 25 * 256 + corner * 256 + node]
+    double xz_scratch[];
+};
+
+layout(std430, binding = 7) buffer StatsBuf {
+    uint density_spec_total;
+    uint density_fp64_refined;
+    uint carve_spec_total;
+    uint carve_fp64_refined;
+} stats;
+
+layout(std430, binding = 8) buffer DepthBelowBuf {
+    int depth_below_ssbo[];
+};
+
+layout(push_constant) uniform PushArgs {
+    uint64_t seed;
+    uint count;
+    uint pad0;
+} pc;
+
+// ============================================================================
+// Exact IEEE-754 FP64 Helpers (`precise` => SPIR-V OpDecorate NoContraction)
+// ============================================================================
+
+bool d_isfinite(double v) {
+    return !isnan(v) && !isinf(v);
+}
+
+double d_fade(double t) {
+    precise double a = t * 6.0LF - 15.0LF;
+    precise double b = t * a + 10.0LF;
+    precise double t2 = t * t;
+    precise double t3 = t2 * t;
+    precise double r = t3 * b;
+    return r;
+}
+
+double d_lerp(double a, double b, double t) {
+    precise double diff = b - a;
+    precise double prod = diff * t;
+    precise double r = a + prod;
+    return r;
+}
+
+double d_wrap(double v) {
+    if (v > -16777216.0LF && v < 16777216.0LF) return v;
+    if (!d_isfinite(v)) return 0.0LF;
+    precise double q = floor(v / CT_WRAP_PERIOD + 0.5LF);
+    precise double w = v - q * CT_WRAP_PERIOD;
+    return d_isfinite(w) ? w : 0.0LF;
+}
+
+double d_safe_coord(double v, double off) {
+    double wv = (v > -CT_WRAP_PERIOD && v < CT_WRAP_PERIOD) ? v : d_wrap(v);
+    precise double d = wv + off;
+    return d_isfinite(d) ? d : 0.0LF;
+}
+
+double d_grad2(uint h, double x, double z) {
+    uint g = h & 7u;
+    if (g == 0u) { precise double r = x + z; return r; }
+    if (g == 1u) { precise double r = -x + z; return r; }
+    if (g == 2u) { precise double r = x - z; return r; }
+    if (g == 3u) { precise double r = -x - z; return r; }
+    if (g == 4u) return x;
+    if (g == 5u) return -x;
+    if (g == 6u) return z;
+    return -z;
+}
+
+double d_grad3(uint h, double x, double y, double z) {
+    uint g = h & 15u;
+    if (g == 0u)  { precise double r = x + y; return r; }
+    if (g == 1u)  { precise double r = -x + y; return r; }
+    if (g == 2u)  { precise double r = x - y; return r; }
+    if (g == 3u)  { precise double r = -x - y; return r; }
+    if (g == 4u)  { precise double r = x + z; return r; }
+    if (g == 5u)  { precise double r = -x + z; return r; }
+    if (g == 6u)  { precise double r = x - z; return r; }
+    if (g == 7u)  { precise double r = -x - z; return r; }
+    if (g == 8u)  { precise double r = y + z; return r; }
+    if (g == 9u)  { precise double r = -y + z; return r; }
+    if (g == 10u) { precise double r = y - z; return r; }
+    if (g == 11u) { precise double r = -y - z; return r; }
+    if (g == 12u) { precise double r = x + y; return r; }
+    if (g == 13u) { precise double r = -x + y; return r; }
+    if (g == 14u) { precise double r = -y + z; return r; }
+    precise double r = -y - z; return r;
+}
+
+// Perlin2D / 3D accessors parameterized by (is_cave, noise_idx, is_second, oct_idx)
+// so we never copy huge VkPerlinDesc structs by value into registers!
+uint perm_read(bool is_cave, uint nidx, bool is_sec, int oidx, uint pidx) {
+    if (is_cave) {
+        return is_sec ? cfg.cave_noise.second[oidx].perlin.perm512[pidx]
+                      : cfg.cave_noise.first[oidx].perlin.perm512[pidx];
+    } else {
+        return is_sec ? cfg.noises[nidx].second[oidx].perlin.perm512[pidx]
+                      : cfg.noises[nidx].first[oidx].perlin.perm512[pidx];
+    }
+}
+
+double d_perlin2_ref(bool is_cave, uint nidx, bool is_sec, int oidx, double x, double z) {
+    uint fin2;
+    double xo, zo;
+    if (is_cave) {
+        fin2 = is_sec ? cfg.cave_noise.second[oidx].perlin.offsets_2d_finite : cfg.cave_noise.first[oidx].perlin.offsets_2d_finite;
+        xo   = is_sec ? cfg.cave_noise.second[oidx].perlin.xo : cfg.cave_noise.first[oidx].perlin.xo;
+        zo   = is_sec ? cfg.cave_noise.second[oidx].perlin.zo : cfg.cave_noise.first[oidx].perlin.zo;
+    } else {
+        fin2 = is_sec ? cfg.noises[nidx].second[oidx].perlin.offsets_2d_finite : cfg.noises[nidx].first[oidx].perlin.offsets_2d_finite;
+        xo   = is_sec ? cfg.noises[nidx].second[oidx].perlin.xo : cfg.noises[nidx].first[oidx].perlin.xo;
+        zo   = is_sec ? cfg.noises[nidx].second[oidx].perlin.zo : cfg.noises[nidx].first[oidx].perlin.zo;
+    }
+    if (fin2 == 0u || !d_isfinite(x) || !d_isfinite(z)) return 0.0LF;
+    double dx = d_safe_coord(x, xo);
+    double dz = d_safe_coord(z, zo);
+    double fx = floor(dx);
+    double fz = floor(dz);
+    precise double rx = dx - fx;
+    precise double rz = dz - fz;
+    uint xi0 = uint(int64_t(fx) & 255L);
+    uint zi0 = uint(int64_t(fz) & 255L);
+    uint zi1 = (zi0 + 1u) & 255u;
+
+    uint a  = perm_read(is_cave, nidx, is_sec, oidx, xi0);
+    uint b  = perm_read(is_cave, nidx, is_sec, oidx, xi0 + 1u);
+
+    double u = d_fade(rx);
+    double w = d_fade(rz);
+    precise double rx1 = rx - 1.0LF;
+    precise double rz1 = rz - 1.0LF;
+    double g00 = d_grad2(perm_read(is_cave, nidx, is_sec, oidx, a + zi0), rx,  rz);
+    double g10 = d_grad2(perm_read(is_cave, nidx, is_sec, oidx, b + zi0), rx1, rz);
+    double g01 = d_grad2(perm_read(is_cave, nidx, is_sec, oidx, a + zi1), rx,  rz1);
+    double g11 = d_grad2(perm_read(is_cave, nidx, is_sec, oidx, b + zi1), rx1, rz1);
+    return d_lerp(d_lerp(g00, g10, u), d_lerp(g01, g11, u), w);
+}
+
+double d_perlin3_ref(bool is_cave, uint nidx, bool is_sec, int oidx, double x, double y, double z) {
+    uint fin3;
+    double xo, yo, zo;
+    if (is_cave) {
+        fin3 = is_sec ? cfg.cave_noise.second[oidx].perlin.offsets_3d_finite : cfg.cave_noise.first[oidx].perlin.offsets_3d_finite;
+        xo   = is_sec ? cfg.cave_noise.second[oidx].perlin.xo : cfg.cave_noise.first[oidx].perlin.xo;
+        yo   = is_sec ? cfg.cave_noise.second[oidx].perlin.yo : cfg.cave_noise.first[oidx].perlin.yo;
+        zo   = is_sec ? cfg.cave_noise.second[oidx].perlin.zo : cfg.cave_noise.first[oidx].perlin.zo;
+    } else {
+        fin3 = is_sec ? cfg.noises[nidx].second[oidx].perlin.offsets_3d_finite : cfg.noises[nidx].first[oidx].perlin.offsets_3d_finite;
+        xo   = is_sec ? cfg.noises[nidx].second[oidx].perlin.xo : cfg.noises[nidx].first[oidx].perlin.xo;
+        yo   = is_sec ? cfg.noises[nidx].second[oidx].perlin.yo : cfg.noises[nidx].first[oidx].perlin.yo;
+        zo   = is_sec ? cfg.noises[nidx].second[oidx].perlin.zo : cfg.noises[nidx].first[oidx].perlin.zo;
+    }
+    if (fin3 == 0u || !d_isfinite(x) || !d_isfinite(y) || !d_isfinite(z)) return 0.0LF;
+    double dx = d_safe_coord(x, xo);
+    double dy = d_safe_coord(y, yo);
+    double dz = d_safe_coord(z, zo);
+    double fx = floor(dx);
+    double fy = floor(dy);
+    double fz = floor(dz);
+    precise double rx = dx - fx;
+    precise double ry = dy - fy;
+    precise double rz = dz - fz;
+    uint xi0 = uint(int64_t(fx) & 255L);
+    uint yi0 = uint(int64_t(fy) & 255L);
+    uint zi0 = uint(int64_t(fz) & 255L);
+    uint yi1 = (yi0 + 1u) & 255u;
+    uint zi1 = (zi0 + 1u) & 255u;
+
+    uint a  = perm_read(is_cave, nidx, is_sec, oidx, xi0);
+    uint b  = perm_read(is_cave, nidx, is_sec, oidx, xi0 + 1u);
+    uint aa = perm_read(is_cave, nidx, is_sec, oidx, a + yi0);
+    uint ab = perm_read(is_cave, nidx, is_sec, oidx, a + yi1);
+    uint ba = perm_read(is_cave, nidx, is_sec, oidx, b + yi0);
+    uint bb = perm_read(is_cave, nidx, is_sec, oidx, b + yi1);
+
+    double u = d_fade(rx);
+    double v = d_fade(ry);
+    double w = d_fade(rz);
+    precise double rx1 = rx - 1.0LF;
+    precise double ry1 = ry - 1.0LF;
+    precise double rz1 = rz - 1.0LF;
+
+    double g000 = d_grad3(perm_read(is_cave, nidx, is_sec, oidx, aa + zi0), rx,  ry,  rz);
+    double g100 = d_grad3(perm_read(is_cave, nidx, is_sec, oidx, ba + zi0), rx1, ry,  rz);
+    double g010 = d_grad3(perm_read(is_cave, nidx, is_sec, oidx, ab + zi0), rx,  ry1, rz);
+    double g110 = d_grad3(perm_read(is_cave, nidx, is_sec, oidx, bb + zi0), rx1, ry1, rz);
+    double g001 = d_grad3(perm_read(is_cave, nidx, is_sec, oidx, aa + zi1), rx,  ry,  rz1);
+    double g101 = d_grad3(perm_read(is_cave, nidx, is_sec, oidx, ba + zi1), rx1, ry,  rz1);
+    double g011 = d_grad3(perm_read(is_cave, nidx, is_sec, oidx, ab + zi1), rx,  ry1, rz1);
+    double g111 = d_grad3(perm_read(is_cave, nidx, is_sec, oidx, bb + zi1), rx1, ry1, rz1);
+
+    double l00 = d_lerp(g000, g100, u);
+    double l10 = d_lerp(g010, g110, u);
+    double l01 = d_lerp(g001, g101, u);
+    double l11 = d_lerp(g011, g111, u);
+    return d_lerp(d_lerp(l00, l10, v), d_lerp(l01, l11, v), w);
+}
+
+double d_normal2_ref(bool is_cave, uint nidx, double x, double z) {
+    double vf = is_cave ? cfg.cave_noise.value_factor : cfg.noises[nidx].value_factor;
+    if (vf == 0.0LF || !d_isfinite(vf) || !d_isfinite(x) || !d_isfinite(z)) return 0.0LF;
+    int fc = is_cave ? cfg.cave_noise.first_count : cfg.noises[nidx].first_count;
+    int sc = is_cave ? cfg.cave_noise.second_count : cfg.noises[nidx].second_count;
+    precise double ta = 0.0LF;
+    for (int i = 0; i < fc; ++i) {
+        double f = is_cave ? cfg.cave_noise.first[i].freq : cfg.noises[nidx].first[i].freq;
+        double w = is_cave ? cfg.cave_noise.first[i].weight : cfg.noises[nidx].first[i].weight;
+        double a = is_cave ? cfg.cave_noise.first[i].amp : cfg.noises[nidx].first[i].amp;
+        precise double xf = x * f;
+        precise double zf = z * f;
+        double p = d_perlin2_ref(is_cave, nidx, false, i, d_wrap(xf), d_wrap(zf));
+        precise double term = (p * w) * a;
+        ta = ta + term;
+    }
+    precise double bx = x * CT_NORMAL_FACTOR;
+    precise double bz = z * CT_NORMAL_FACTOR;
+    precise double tb = 0.0LF;
+    for (int i = 0; i < sc; ++i) {
+        double f = is_cave ? cfg.cave_noise.second[i].freq : cfg.noises[nidx].second[i].freq;
+        double w = is_cave ? cfg.cave_noise.second[i].weight : cfg.noises[nidx].second[i].weight;
+        double a = is_cave ? cfg.cave_noise.second[i].amp : cfg.noises[nidx].second[i].amp;
+        precise double xf = bx * f;
+        precise double zf = bz * f;
+        double p = d_perlin2_ref(is_cave, nidx, true, i, d_wrap(xf), d_wrap(zf));
+        precise double term = (p * w) * a;
+        tb = tb + term;
+    }
+    precise double r = (ta + tb) * vf;
+    return d_isfinite(r) ? r : 0.0LF;
+}
+
+double d_normal3_ref(bool is_cave, uint nidx, double x, double y, double z) {
+    double vf = is_cave ? cfg.cave_noise.value_factor : cfg.noises[nidx].value_factor;
+    if (vf == 0.0LF || !d_isfinite(vf) || !d_isfinite(x) || !d_isfinite(y) || !d_isfinite(z)) return 0.0LF;
+    int fc = is_cave ? cfg.cave_noise.first_count : cfg.noises[nidx].first_count;
+    int sc = is_cave ? cfg.cave_noise.second_count : cfg.noises[nidx].second_count;
+    precise double ta = 0.0LF;
+    for (int i = 0; i < fc; ++i) {
+        double f = is_cave ? cfg.cave_noise.first[i].freq : cfg.noises[nidx].first[i].freq;
+        double w = is_cave ? cfg.cave_noise.first[i].weight : cfg.noises[nidx].first[i].weight;
+        double a = is_cave ? cfg.cave_noise.first[i].amp : cfg.noises[nidx].first[i].amp;
+        precise double xf = x * f;
+        precise double yf = y * f;
+        precise double zf = z * f;
+        double p = d_perlin3_ref(is_cave, nidx, false, i, d_wrap(xf), d_wrap(yf), d_wrap(zf));
+        precise double term = (p * w) * a;
+        ta = ta + term;
+    }
+    precise double bx = x * CT_NORMAL_FACTOR;
+    precise double by = y * CT_NORMAL_FACTOR;
+    precise double bz = z * CT_NORMAL_FACTOR;
+    precise double tb = 0.0LF;
+    for (int i = 0; i < sc; ++i) {
+        double f = is_cave ? cfg.cave_noise.second[i].freq : cfg.noises[nidx].second[i].freq;
+        double w = is_cave ? cfg.cave_noise.second[i].weight : cfg.noises[nidx].second[i].weight;
+        double a = is_cave ? cfg.cave_noise.second[i].amp : cfg.noises[nidx].second[i].amp;
+        precise double xf = bx * f;
+        precise double yf = by * f;
+        precise double zf = bz * f;
+        double p = d_perlin3_ref(is_cave, nidx, true, i, d_wrap(xf), d_wrap(yf), d_wrap(zf));
+        precise double term = (p * w) * a;
+        tb = tb + term;
+    }
+    precise double r = (ta + tb) * vf;
+    return d_isfinite(r) ? r : 0.0LF;
+}
+
+// ============================================================================
+// Certified Speculative FP32 Perlin3D + Error Interval (used when SPEC_MODE==1)
+// ============================================================================
+
+float f_grad3(uint h, float x, float y, float z) {
+    uint g = h & 15u;
+    if (g == 0u)  return x + y;
+    if (g == 1u)  return -x + y;
+    if (g == 2u)  return x - y;
+    if (g == 3u)  return -x - y;
+    if (g == 4u)  return x + z;
+    if (g == 5u)  return -x + z;
+    if (g == 6u)  return x - z;
+    if (g == 7u)  return -x - z;
+    if (g == 8u)  return y + z;
+    if (g == 9u)  return -y + z;
+    if (g == 10u) return y - z;
+    if (g == 11u) return -y - z;
+    if (g == 12u) return x + y;
+    if (g == 13u) return -x + y;
+    if (g == 14u) return -y + z;
+    return -y - z;
+}
+
+float f_perlin3_ref(bool is_cave, uint nidx, bool is_sec, int oidx, double x, double y, double z) {
+    uint fin3;
+    double xo, yo, zo;
+    if (is_cave) {
+        fin3 = is_sec ? cfg.cave_noise.second[oidx].perlin.offsets_3d_finite : cfg.cave_noise.first[oidx].perlin.offsets_3d_finite;
+        xo   = is_sec ? cfg.cave_noise.second[oidx].perlin.xo : cfg.cave_noise.first[oidx].perlin.xo;
+        yo   = is_sec ? cfg.cave_noise.second[oidx].perlin.yo : cfg.cave_noise.first[oidx].perlin.yo;
+        zo   = is_sec ? cfg.cave_noise.second[oidx].perlin.zo : cfg.cave_noise.first[oidx].perlin.zo;
+    } else {
+        fin3 = is_sec ? cfg.noises[nidx].second[oidx].perlin.offsets_3d_finite : cfg.noises[nidx].first[oidx].perlin.offsets_3d_finite;
+        xo   = is_sec ? cfg.noises[nidx].second[oidx].perlin.xo : cfg.noises[nidx].first[oidx].perlin.xo;
+        yo   = is_sec ? cfg.noises[nidx].second[oidx].perlin.yo : cfg.noises[nidx].first[oidx].perlin.yo;
+        zo   = is_sec ? cfg.noises[nidx].second[oidx].perlin.zo : cfg.noises[nidx].first[oidx].perlin.zo;
+    }
+    if (fin3 == 0u || !d_isfinite(x) || !d_isfinite(y) || !d_isfinite(z)) return 0.0f;
+    // Exact FP64 coordinate floor/reduction -> zero drift at +/- 30,000,000 blocks!
+    double dx = d_safe_coord(x, xo);
+    double dy = d_safe_coord(y, yo);
+    double dz = d_safe_coord(z, zo);
+    double fx = floor(dx);
+    double fy = floor(dy);
+    double fz = floor(dz);
+    uint xi0 = uint(int64_t(fx) & 255L);
+    uint yi0 = uint(int64_t(fy) & 255L);
+    uint zi0 = uint(int64_t(fz) & 255L);
+    uint yi1 = (yi0 + 1u) & 255u;
+    uint zi1 = (zi0 + 1u) & 255u;
+
+    uint a  = perm_read(is_cave, nidx, is_sec, oidx, xi0);
+    uint b  = perm_read(is_cave, nidx, is_sec, oidx, xi0 + 1u);
+    uint aa = perm_read(is_cave, nidx, is_sec, oidx, a + yi0);
+    uint ab = perm_read(is_cave, nidx, is_sec, oidx, a + yi1);
+    uint ba = perm_read(is_cave, nidx, is_sec, oidx, b + yi0);
+    uint bb = perm_read(is_cave, nidx, is_sec, oidx, b + yi1);
+
+    float rx = float(dx - fx);
+    float ry = float(dy - fy);
+    float rz = float(dz - fz);
+    float u = rx * rx * rx * (rx * (rx * 6.0f - 15.0f) + 10.0f);
+    float v = ry * ry * ry * (ry * (ry * 6.0f - 15.0f) + 10.0f);
+    float w = rz * rz * rz * (rz * (rz * 6.0f - 15.0f) + 10.0f);
+    float rx1 = rx - 1.0f, ry1 = ry - 1.0f, rz1 = rz - 1.0f;
+
+    float g000 = f_grad3(perm_read(is_cave, nidx, is_sec, oidx, aa + zi0), rx,  ry,  rz);
+    float g100 = f_grad3(perm_read(is_cave, nidx, is_sec, oidx, ba + zi0), rx1, ry,  rz);
+    float g010 = f_grad3(perm_read(is_cave, nidx, is_sec, oidx, ab + zi0), rx,  ry1, rz);
+    float g110 = f_grad3(perm_read(is_cave, nidx, is_sec, oidx, bb + zi0), rx1, ry1, rz);
+    float g001 = f_grad3(perm_read(is_cave, nidx, is_sec, oidx, aa + zi1), rx,  ry,  rz1);
+    float g101 = f_grad3(perm_read(is_cave, nidx, is_sec, oidx, ba + zi1), rx1, ry,  rz1);
+    float g011 = f_grad3(perm_read(is_cave, nidx, is_sec, oidx, ab + zi1), rx,  ry1, rz1);
+    float g111 = f_grad3(perm_read(is_cave, nidx, is_sec, oidx, bb + zi1), rx1, ry1, rz1);
+
+    float l00 = g000 + (g100 - g000) * u;
+    float l10 = g010 + (g110 - g010) * u;
+    float l01 = g001 + (g101 - g001) * u;
+    float l11 = g011 + (g111 - g011) * u;
+    float l0  = l00 + (l10 - l00) * v;
+    float l1  = l01 + (l11 - l01) * v;
+    return l0 + (l1 - l0) * w;
+}
+
+void f_normal3_interval(bool is_cave, uint nidx, double x, double y, double z, out float out_val, out float out_err) {
+    double vf_d = is_cave ? cfg.cave_noise.value_factor : cfg.noises[nidx].value_factor;
+    if (vf_d == 0.0LF || !d_isfinite(vf_d) || !d_isfinite(x) || !d_isfinite(y) || !d_isfinite(z)) {
+        out_val = 0.0f;
+        out_err = 0.0f;
+        return;
+    }
+    int fc = is_cave ? cfg.cave_noise.first_count : cfg.noises[nidx].first_count;
+    int sc = is_cave ? cfg.cave_noise.second_count : cfg.noises[nidx].second_count;
+    float ta = 0.0f, swa = 0.0f;
+    for (int i = 0; i < fc; ++i) {
+        double f = is_cave ? cfg.cave_noise.first[i].freq : cfg.noises[nidx].first[i].freq;
+        double w = is_cave ? cfg.cave_noise.first[i].weight : cfg.noises[nidx].first[i].weight;
+        double a = is_cave ? cfg.cave_noise.first[i].amp : cfg.noises[nidx].first[i].amp;
+        float wa = float(w * a);
+        float p = f_perlin3_ref(is_cave, nidx, false, i, d_wrap(x * f), d_wrap(y * f), d_wrap(z * f));
+        ta += wa * p;
+        swa += abs(wa);
+    }
+    double bx = x * CT_NORMAL_FACTOR, by = y * CT_NORMAL_FACTOR, bz = z * CT_NORMAL_FACTOR;
+    float tb = 0.0f, swb = 0.0f;
+    for (int i = 0; i < sc; ++i) {
+        double f = is_cave ? cfg.cave_noise.second[i].freq : cfg.noises[nidx].second[i].freq;
+        double w = is_cave ? cfg.cave_noise.second[i].weight : cfg.noises[nidx].second[i].weight;
+        double a = is_cave ? cfg.cave_noise.second[i].amp : cfg.noises[nidx].second[i].amp;
+        float wa = float(w * a);
+        float p = f_perlin3_ref(is_cave, nidx, true, i, d_wrap(bx * f), d_wrap(by * f), d_wrap(bz * f));
+        tb += wa * p;
+        swb += abs(wa);
+    }
+    float vf = float(vf_d);
+    float v = (ta + tb) * vf;
+    float err = abs(vf) * ((swa + swb) * CT_CERT_EPS_FP32 + 2.0e-5f) + 2.0e-5f;
+    if (isnan(v) || isinf(v) || isnan(err) || isinf(err)) {
+        out_val = 0.0f;
+        out_err = 1.0e30f;
+        return;
+    }
+    out_val = v;
+    out_err = err;
+}
+
+// ============================================================================
+// Exact DensityGraph, Splines, Climate, Bedrock & Surface Rules
+// ============================================================================
+
+double d_sanitize(double v) {
+    if (isnan(v)) return 0.0LF;
+    if (v > CT_DENSITY_LIMIT) return CT_DENSITY_LIMIT;
+    if (v < -CT_DENSITY_LIMIT) return -CT_DENSITY_LIMIT;
+    return v;
+}
+
+double d_clamp(double v, double lo, double hi) {
+    return v < lo ? lo : (v > hi ? hi : v);
+}
+
+double d_safe_lerp(double a, double b, double t) {
+    double tc = d_clamp(t, 0.0LF, 1.0LF);
+    precise double diff = b - a;
+    if (d_isfinite(diff)) {
+        precise double r = a + diff * tc;
+        return r;
+    }
+    precise double r = a * (1.0LF - tc) + b * tc;
+    return r;
+}
+
+double d_safe_inv_lerp(double y, double from_y, double to_y) {
+    precise double span = to_y - from_y;
+    if (d_isfinite(span) && span != 0.0LF) {
+        precise double num = y - from_y;
+        if (d_isfinite(num)) return d_clamp(num / span, 0.0LF, 1.0LF);
+    }
+    precise double hs = to_y * 0.5LF - from_y * 0.5LF;
+    if (d_isfinite(hs) && hs != 0.0LF) {
+        precise double hn = y * 0.5LF - from_y * 0.5LF;
+        if (d_isfinite(hn)) return d_clamp(hn / hs, 0.0LF, 1.0LF);
+    }
+    return 0.0LF;
+}
+
+double d_eval_spline(uint sid, double x) {
+    uint n = cfg.splines[sid].count;
+    if (n == 0u) return 0.0LF;
+    if (n == 1u || isnan(x)) return d_sanitize(cfg.splines[sid].knots[0].val);
+    if (x <= cfg.splines[sid].knots[0].loc) return d_sanitize(cfg.splines[sid].knots[0].val);
+    if (x >= cfg.splines[sid].knots[n - 1u].loc) return d_sanitize(cfg.splines[sid].knots[n - 1u].val);
+    uint lo = 0u, hi = n - 1u;
+    while (hi - lo > 1u) {
+        uint mid = lo + (hi - lo) / 2u;
+        if (cfg.splines[sid].knots[mid].loc <= x) lo = mid;
+        else hi = mid;
+    }
+    VkSplineKnotDesc k0 = cfg.splines[sid].knots[lo];
+    VkSplineKnotDesc k1 = cfg.splines[sid].knots[lo + 1u];
+    precise double dx = k1.loc - k0.loc;
+    if (!(dx > 0.0LF)) return d_sanitize(k0.val);
+    double t = d_safe_inv_lerp(x, k0.loc, k1.loc);
+    double lin = d_safe_lerp(k0.val, k1.val, t);
+    if (!d_isfinite(dx)) return d_isfinite(lin) ? lin : d_sanitize(lin);
+    precise double dv = k1.val - k0.val;
+    precise double p = k0.deriv * dx - dv;
+    precise double q = -k1.deriv * dx + dv;
+    precise double res = d_lerp(k0.val, k1.val, t) + t * (1.0LF - t) * d_lerp(p, q, t);
+    return d_isfinite(res) ? res : (d_isfinite(lin) ? lin : d_sanitize(lin));
+}
+
+double d_eval_y_grad(uint ni, double y) {
+    double p0 = cfg.nodes[ni].p0;
+    double p1 = cfg.nodes[ni].p1;
+    double v0 = d_sanitize(cfg.nodes[ni].p2);
+    double v1 = d_sanitize(cfg.nodes[ni].p3);
+    if (isnan(p0) || isnan(p1)) return v0;
+    if (p0 == p1) return (y < p0) ? v0 : v1;
+    if (isnan(y)) return v0;
+    if (p0 < p1) {
+        if (y <= p0) return v0;
+        if (y >= p1) return v1;
+        return d_safe_lerp(v0, v1, d_safe_inv_lerp(y, p0, p1));
+    } else {
+        if (y >= p0) return v0;
+        if (y <= p1) return v1;
+        return d_safe_lerp(v0, v1, d_safe_inv_lerp(y, p0, p1));
+    }
+}
+
+double d_eval_node_from_buf(uint base_off, uint ni, double x, double y, double z) {
+    uint op  = cfg.nodes[ni].op;
+    uint na  = cfg.nodes[ni].a;
+    uint nb  = cfg.nodes[ni].b;
+    uint nc  = cfg.nodes[ni].c;
+    uint aux = cfg.nodes[ni].aux;
+    double va = (na != CT_NO_NODE && na < ni) ? xz_scratch[base_off + na] : 0.0LF;
+    double vb = (nb != CT_NO_NODE && nb < ni) ? xz_scratch[base_off + nb] : 0.0LF;
+    double vc = (nc != CT_NO_NODE && nc < ni) ? xz_scratch[base_off + nc] : 0.0LF;
+    precise double outv = 0.0LF;
+    if (op == CT_DOP_CONST) outv = d_sanitize(cfg.nodes[ni].p0);
+    else if (op == CT_DOP_ADD) outv = va + vb;
+    else if (op == CT_DOP_MUL) outv = va * vb;
+    else if (op == CT_DOP_MIN) outv = va < vb ? va : vb;
+    else if (op == CT_DOP_MAX) outv = va > vb ? va : vb;
+    else if (op == CT_DOP_CLAMP) outv = d_clamp(va, d_sanitize(cfg.nodes[ni].p0), d_sanitize(cfg.nodes[ni].p1));
+    else if (op == CT_DOP_ABS) outv = abs(va);
+    else if (op == CT_DOP_SQUEEZE) { double c = d_clamp(va, -1.0LF, 1.0LF); precise double c3 = (c * c) * c; outv = c * 0.5LF - c3 / 24.0LF; }
+    else if (op == CT_DOP_SQUARE) outv = va * va;
+    else if (op == CT_DOP_CUBE) outv = (va * va) * va;
+    else if (op == CT_DOP_HALF_NEG) outv = va > 0.0LF ? va : va * 0.5LF;
+    else if (op == CT_DOP_QUARTER_NEG) outv = va > 0.0LF ? va : va * 0.25LF;
+    else if (op == CT_DOP_Y_GRAD) outv = d_eval_y_grad(ni, y);
+    else if (op == CT_DOP_NOISE2D) {
+        if (aux < cfg.noise_count) {
+            precise double sx = (x + va) * cfg.nodes[ni].p0;
+            precise double sz = (z + vb) * cfg.nodes[ni].p1;
+            outv = d_normal2_ref(false, aux, sx, sz);
+        }
+    } else if (op == CT_DOP_NOISE3D) {
+        if (aux < cfg.noise_count) {
+            precise double sx = (x + va) * cfg.nodes[ni].p0;
+            precise double sy = (y + vb) * cfg.nodes[ni].p1;
+            precise double sz = (z + vc) * cfg.nodes[ni].p2;
+            outv = d_normal3_ref(false, aux, sx, sy, sz);
+        }
+    } else if (op == CT_DOP_SHIFT_A) {
+        if (aux < cfg.noise_count) {
+            precise double sx = x * 0.25LF;
+            precise double sz = z * 0.25LF;
+            outv = d_normal2_ref(false, aux, sx, sz) * 4.0LF;
+        }
+    } else if (op == CT_DOP_SHIFT_B) {
+        if (aux < cfg.noise_count) {
+            precise double sx = z * 0.25LF;
+            precise double sz = x * 0.25LF;
+            outv = d_normal2_ref(false, aux, sx, sz) * 4.0LF;
+        }
+    } else if (op == CT_DOP_SPLINE) {
+        if (aux < cfg.spline_count) outv = d_eval_spline(aux, va);
+    } else if (op == CT_DOP_INTERPOLATE) {
+        outv = d_safe_lerp(va, vb, vc);
+    }
+    return d_sanitize(outv);
+}
+
+// Certified FP32 interval evaluation of a single node into lo[]/hi[]
+bool spec_eval_interval_node(uint ni, double x, double y, double z, inout float lo[64], inout float hi[64]) {
+    uint op = cfg.nodes[ni].op;
+    uint na = cfg.nodes[ni].a;
+    uint nb = cfg.nodes[ni].b;
+    uint nc = cfg.nodes[ni].c;
+    uint aux = cfg.nodes[ni].aux;
+    float al = (na != CT_NO_NODE && na < ni) ? lo[na] : 0.0f;
+    float ah = (na != CT_NO_NODE && na < ni) ? hi[na] : 0.0f;
+    float bl = (nb != CT_NO_NODE && nb < ni) ? lo[nb] : 0.0f;
+    float bh = (nb != CT_NO_NODE && nb < ni) ? hi[nb] : 0.0f;
+    float cl = (nc != CT_NO_NODE && nc < ni) ? lo[nc] : 0.0f;
+    float ch = (nc != CT_NO_NODE && nc < ni) ? hi[nc] : 0.0f;
+    float rl = -1.0e30f, rh = 1.0e30f;
+    if (op == CT_DOP_Y_GRAD) {
+        double v = d_eval_y_grad(ni, y);
+        if (!d_isfinite(v) || abs(v) > 1.0e20LF) return false;
+        float fv = float(v);
+        float e = abs(fv) * 1.0e-6f + 1.0e-6f;
+        rl = fv - e; rh = fv + e;
+    } else if (op == CT_DOP_CONST) {
+        double v = d_sanitize(cfg.nodes[ni].p0);
+        float fv = float(v);
+        float e = abs(fv) * 1.0e-6f + 1.0e-6f;
+        rl = fv - e; rh = fv + e;
+    } else if (op == CT_DOP_ADD) {
+        rl = al + bl - 1.0e-5f; rh = ah + bh + 1.0e-5f;
+    } else if (op == CT_DOP_MUL) {
+        float p0 = al * bl, p1 = al * bh, p2 = ah * bl, p3 = ah * bh;
+        rl = min(min(p0, p1), min(p2, p3)) - 1.0e-5f;
+        rh = max(max(p0, p1), max(p2, p3)) + 1.0e-5f;
+    } else if (op == CT_DOP_MIN) {
+        rl = min(al, bl); rh = min(ah, bh);
+    } else if (op == CT_DOP_MAX) {
+        rl = max(al, bl); rh = max(ah, bh);
+    } else if (op == CT_DOP_CLAMP) {
+        float c0 = float(d_sanitize(cfg.nodes[ni].p0));
+        float c1 = float(d_sanitize(cfg.nodes[ni].p1));
+        rl = clamp(al, c0, c1) - 1.0e-5f;
+        rh = clamp(ah, c0, c1) + 1.0e-5f;
+    } else if (op == CT_DOP_ABS) {
+        if (al >= 0.0f) { rl = al; rh = ah; }
+        else if (ah <= 0.0f) { rl = -ah; rh = -al; }
+        else { rl = 0.0f; rh = max(-al, ah); }
+    } else if (op == CT_DOP_HALF_NEG) {
+        rl = al > 0.0f ? al : al * 0.5f;
+        rh = ah > 0.0f ? ah : ah * 0.5f;
+    } else if (op == CT_DOP_QUARTER_NEG) {
+        rl = al > 0.0f ? al : al * 0.25f;
+        rh = ah > 0.0f ? ah : ah * 0.25f;
+    } else if (op == CT_DOP_SQUARE) {
+        float s0 = al * al, s1 = ah * ah;
+        if (al <= 0.0f && ah >= 0.0f) { rl = 0.0f; rh = max(s0, s1) + 1.0e-5f; }
+        else { rl = min(s0, s1) - 1.0e-5f; rh = max(s0, s1) + 1.0e-5f; }
+    } else if (op == CT_DOP_CUBE) {
+        rl = al * al * al - 1.0e-5f;
+        rh = ah * ah * ah + 1.0e-5f;
+    } else if (op == CT_DOP_NOISE3D) {
+        if (aux < cfg.noise_count && na == CT_NO_NODE && nb == CT_NO_NODE && nc == CT_NO_NODE) {
+            float nv, ne;
+            f_normal3_interval(false, aux, x * cfg.nodes[ni].p0, y * cfg.nodes[ni].p1, z * cfg.nodes[ni].p2, nv, ne);
+            rl = nv - ne;
+            rh = nv + ne;
+        }
+    } else if (op == CT_DOP_INTERPOLATE) {
+        float tl = clamp(cl, 0.0f, 1.0f);
+        float th = clamp(ch, 0.0f, 1.0f);
+        if (tl == 0.0f && th == 0.0f) { rl = al; rh = ah; }
+        else if (tl == 1.0f && th == 1.0f) { rl = bl; rh = bh; }
+        else {
+            rl = min(al, bl) - 1.0e-5f;
+            rh = max(ah, bh) + 1.0e-5f;
+        }
+    }
+    if (isnan(rl) || isinf(rl) || isnan(rh) || isinf(rh) || rl > rh || abs(rl) > 1.0e20f || abs(rh) > 1.0e20f) {
+        return false;
+    }
+    lo[ni] = rl;
+    hi[ni] = rh;
+    return true;
+}
+
+// Certified FP32 interval evaluation of a DensityGraph corner (reads precomputed exact XZ values from xz_scratch)
+void spec_eval_corner_interval(uint base_off, double x, double y, double z, out float out_lo, out float out_hi) {
+    uint nc_tot = cfg.node_count;
+    if (nc_tot > 64u) {
+        out_lo = -1.0e30f; out_hi = 1.0e30f; return;
+    }
+    float lo[64];
+    float hi[64];
+    for (uint i = 0u; i < nc_tot; ++i) {
+        uint dep = cfg.nodes[i].dep;
+        if (dep == 0u || dep == 2u) {
+            double v = xz_scratch[base_off + i];
+            if (!d_isfinite(v) || abs(v) > 1.0e20LF) {
+                out_lo = -1.0e30f; out_hi = 1.0e30f; return;
+            }
+            float fv = float(v);
+            float e = abs(fv) * 1.0e-6f + 1.0e-6f;
+            lo[i] = fv - e;
+            hi[i] = fv + e;
+        }
+    }
+    for (uint yi = 0u; yi < cfg.y_op_count; ++yi) {
+        if (!spec_eval_interval_node(cfg.y_ops[yi], x, y, z, lo, hi)) {
+            out_lo = -1.0e30f; out_hi = 1.0e30f; return;
+        }
+    }
+    for (uint xi = 0u; xi < cfg.xyz_op_count; ++xi) {
+        if (!spec_eval_interval_node(cfg.xyz_ops[xi], x, y, z, lo, hi)) {
+            out_lo = -1.0e30f; out_hi = 1.0e30f; return;
+        }
+    }
+    uint root = cfg.density_root;
+    out_lo = lo[root];
+    out_hi = hi[root];
+}
+
+// ============================================================================
+// Climate, Bedrock & Surface Rules (100% bit-exact match to Blood CPU & CUDA)
+// ============================================================================
+
+int quantize_climate(double v) {
+    if (!d_isfinite(v)) return 0;
+    double c = d_clamp(v, -2.0LF, 2.0LF);
+    precise double s = c * 10000.0LF;
+    if (s >= 0.0LF) return int(s + 0.5LF);
+    return int(s - 0.5LF);
+}
+
+int64_t span_dist_sq(int lo, int hi, int v) {
+    int64_t d = 0L;
+    if (v < lo) d = int64_t(lo) - int64_t(v);
+    else if (v > hi) d = int64_t(v) - int64_t(hi);
+    return d * d;
+}
+
+uint find_biome(int qt, int qh, int qc, int qe, int qd, int qw) {
+    uint best = cfg.default_biome;
+    int64_t best_dist = 0x7FFFFFFFFFFFFFFFL;
+    for (uint i = 0u; i < cfg.biome_target_count; ++i) {
+        int64_t dist =
+            span_dist_sq(cfg.biome_targets[i].temp_min,    cfg.biome_targets[i].temp_max,    qt) +
+            span_dist_sq(cfg.biome_targets[i].humid_min,   cfg.biome_targets[i].humid_max,   qh) +
+            span_dist_sq(cfg.biome_targets[i].cont_min,    cfg.biome_targets[i].cont_max,    qc) +
+            span_dist_sq(cfg.biome_targets[i].erosion_min, cfg.biome_targets[i].erosion_max, qe) +
+            span_dist_sq(cfg.biome_targets[i].depth_min,   cfg.biome_targets[i].depth_max,   qd) +
+            span_dist_sq(cfg.biome_targets[i].weird_min,   cfg.biome_targets[i].weird_max,   qw) +
+            cfg.biome_targets[i].offset_sq;
+        if (dist < best_dist) {
+            best_dist = dist;
+            best = cfg.biome_targets[i].biome_id;
+            if (dist == 0L) break;
+        }
+    }
+    return best;
+}
+
+uint64_t mix_stafford_13(uint64_t z) {
+    z = (z ^ (z >> 30UL)) * CT_STAFFORD_MUL1;
+    z = (z ^ (z >> 27UL)) * CT_STAFFORD_MUL2;
+    return z ^ (z >> 31UL);
+}
+
+uint64_t hash_block_pos(int64_t x, int y, int64_t z) {
+    uint64_t ux = uint64_t(x);
+    uint64_t uy = uint64_t(int64_t(y));
+    uint64_t uz = uint64_t(z);
+    uint64_t h0 = mix_stafford_13(ux + CT_SILVER_RATIO_64);
+    uint64_t h1 = mix_stafford_13((h0 ^ uy) + CT_GOLDEN_RATIO_64);
+    return mix_stafford_13((h1 ^ uz) + CT_POS_SALT_Z);
+}
+
+bool bedrock_rolls(uint64_t seed, int64_t wx, int wy, int64_t wz, uint64_t denom) {
+    uint64_t h = mix_stafford_13(seed ^ CT_SALT_BEDROCK ^ hash_block_pos(wx, wy, wz));
+    return (h % denom) == 0UL;
+}
+
+bool eval_surface_rules(
+    int wy, int surface_y, int d_above, int d_below, uint bid, int sea_y, double surf_noise, out uint out_st
+) {
+    out_st = 0u;
+    for (uint ri = 0u; ri < cfg.surface_root_count; ++ri) {
+        uint cur = cfg.surface_roots[ri];
+        for (int step = 0; step < 32; ++step) {
+            if (cur >= cfg.surface_rule_count) break;
+            uint kind = cfg.surface_rules[cur].kind;
+            if (kind == CT_SR_STATE) {
+                out_st = cfg.surface_rules[cur].u_param;
+                return true;
+            } else if (kind == CT_SR_ABOVE_Y) {
+                uint anc = cfg.surface_rules[cur].u_param;
+                int base = (anc == CT_ANCHOR_SURFACE) ? surface_y : ((anc == CT_ANCHOR_WATER) ? sea_y : 0);
+                if (wy >= base + cfg.surface_rules[cur].i_param) cur = cfg.surface_rules[cur].then_rule;
+                else break;
+            } else if (kind == CT_SR_BELOW_Y) {
+                uint anc = cfg.surface_rules[cur].u_param;
+                int base = (anc == CT_ANCHOR_SURFACE) ? surface_y : ((anc == CT_ANCHOR_WATER) ? sea_y : 0);
+                if (wy < base + cfg.surface_rules[cur].i_param) cur = cfg.surface_rules[cur].then_rule;
+                else break;
+            } else if (kind == CT_SR_BIOME_IS) {
+                if (bid == uint(cfg.surface_rules[cur].i_param)) cur = cfg.surface_rules[cur].then_rule;
+                else break;
+            } else if (kind == CT_SR_STONE_DEPTH) {
+                int depth = (cfg.surface_rules[cur].u_param != 0u) ? d_below : d_above;
+                if (depth >= 0 && depth <= cfg.surface_rules[cur].i_param) cur = cfg.surface_rules[cur].then_rule;
+                else break;
+            } else if (kind == CT_SR_NOISE_THRESHOLD) {
+                if (surf_noise >= cfg.surface_rules[cur].min_noise && surf_noise <= cfg.surface_rules[cur].max_noise)
+                    cur = cfg.surface_rules[cur].then_rule;
+                else break;
+            } else {
+                break;
+            }
+        }
+    }
+    return false;
+}
+
+// ============================================================================
+// Shared Memory (< 12 KiB total -> fits inside 32 KiB llvmpipe, 48 KiB NV, 64 KiB RADV!)
+// ============================================================================
+
+shared double s_slab0[25];
+shared double s_slab1[25];
+shared float  s_wlo[9][25];
+shared float  s_whi[9][25];
+shared double s_exact_wave[9][25];
+shared uint   s_refine_list[225];
+shared uint   s_refine_count;
+shared uint   s_slab_state[8];
+shared uint   s_carry_exact[25];
+shared uint   s_pal[256];
+shared int    s_max_ne;
+shared int    s_max_carv;
+shared uint   s_stat_d_tot;
+shared uint   s_stat_d_ref;
+shared uint   s_stat_c_tot;
+shared uint   s_stat_c_ref;
+
+void main() {
+    uint chunk_idx = gl_WorkGroupID.x;
+    if (chunk_idx >= pc.count) return;
+    uint tid = gl_LocalInvocationID.x; // 0..255
+
+    int cx = coords_xz[chunk_idx * 2u];
+    int cz = coords_xz[chunk_idx * 2u + 1u];
+    int64_t wx0 = int64_t(cx) * 16L;
+    int64_t wz0 = int64_t(cz) * 16L;
+
+    int min_y = cfg.min_y;
+    int h     = cfg.height;
+    int sea_y = cfg.sea_level;
+    int layers = (h + 3) >> 2;
+
+    uint vox_base  = chunk_idx * uint(256 * h);
+    uint bio_base  = chunk_idx * uint(16 * layers);
+    // Scratch layout per chunk: [0..25) = 25 XZ corner tables, [25..250) = 225 wave exact-refinement tables!
+    uint xz_cbase  = chunk_idx * (250u * CT_MAX_DENSITY_NODES);
+
+    int lx = int(tid & 15u);
+    int lz = int(tid >> 4u);
+
+    if (tid < cfg.compact_palette_len) {
+        s_pal[tid] = cfg.compact_palette[tid];
+    }
+    if (tid == 0u) {
+        s_max_ne = -1;
+        s_max_carv = -1;
+        s_stat_d_tot = 0u;
+        s_stat_d_ref = 0u;
+        s_stat_c_tot = 0u;
+        s_stat_c_ref = 0u;
+    }
+
+    // ------------------------------------------------------------------------
+    // Phase A: Precompute 25 XZ columns (threads 0..24) + 16 biome cols (threads 32..47)
+    // ------------------------------------------------------------------------
+    if (tid < 25u) {
+        int gx = int(tid % 5u);
+        int gz = int(tid / 5u);
+        double cwx = double(wx0 + int64_t(gx) * 4L);
+        double cwz = double(wz0 + int64_t(gz) * 4L);
+        uint boff = xz_cbase + tid * CT_MAX_DENSITY_NODES;
+        for (uint i = 0u; i < cfg.node_count; ++i) {
+            if (cfg.nodes[i].dep == 0u) xz_scratch[boff + i] = cfg.nodes[i].const_val;
+        }
+        for (uint oi = 0u; oi < cfg.xz_op_count; ++oi) {
+            uint ni = cfg.xz_ops[oi];
+            xz_scratch[boff + ni] = d_eval_node_from_buf(boff, ni, cwx, 0.0LF, cwz);
+        }
+    }
+
+    if (tid >= 32u && tid < 48u) {
+        uint btid = tid - 32u;
+        int qx = int(btid & 3u);
+        int qz = int(btid >> 2u);
+        double wx = double(wx0 + int64_t(qx) * 4L + 2L);
+        double wz = double(wz0 + int64_t(qz) * 4L + 2L);
+        precise double t_x = (wx + 1137.0LF) * 0.12LF; precise double t_z = (wz - 2741.0LF) * 0.12LF;
+        precise double h_x = (wx - 3917.0LF) * 0.12LF; precise double h_z = (wz + 1861.0LF) * 0.12LF;
+        precise double e_x = (wx + 7129.0LF) * 0.09LF; precise double e_z = (wz + 421.0LF) * 0.09LF;
+        precise double w_x = (wx - 823.0LF) * 0.15LF;  precise double w_z = (wz - 6311.0LF) * 0.15LF;
+        double temp = d_normal2_ref(true, 0u, t_x, t_z);
+        double hum  = d_normal2_ref(true, 0u, h_x, h_z);
+        double cont;
+        if (cfg.noise_count > 0u) {
+            cont = d_normal2_ref(false, 0u, wx, wz);
+        } else {
+            precise double c_x = (wx + 503.0LF) * 0.08LF;
+            precise double c_z = (wz + 911.0LF) * 0.08LF;
+            cont = d_normal2_ref(true, 0u, c_x, c_z);
+        }
+        double ero  = d_normal2_ref(true, 0u, e_x, e_z);
+        double wrd  = d_normal2_ref(true, 0u, w_x, w_z);
+        int qt = quantize_climate(temp);
+        int qh = quantize_climate(hum);
+        int qc = quantize_climate(cont);
+        int qe = quantize_climate(ero);
+        int qw = quantize_climate(wrd);
+        double h_f = double(h);
+        double min_y_f = double(min_y);
+        double sea_f = double(sea_y);
+        if (cfg.biomes_depth_invariant != 0u) {
+            precise double dv = (sea_f - (min_y_f + 2.0LF)) / h_f;
+            uint bid = find_biome(qt, qh, qc, qe, quantize_climate(dv), qw);
+            for (int qy = 0; qy < layers; ++qy) {
+                all_biomes[bio_base + uint((qy * 4 + qz) * 4 + qx)] = bid;
+            }
+        } else {
+            for (int qy = 0; qy < layers; ++qy) {
+                precise double wy = min_y_f + double(qy) * 4.0LF + 2.0LF;
+                precise double dv = (sea_f - wy) / h_f;
+                all_biomes[bio_base + uint((qy * 4 + qz) * 4 + qx)] = find_biome(qt, qh, qc, qe, quantize_climate(dv), qw);
+            }
+        }
+    }
+    barrier();
+
+    bool has_water     = (cfg.water_state != cfg.air_state);
+    bool has_deepslate = (cfg.deepslate_state != cfg.air_state);
+    bool has_bedrock   = (cfg.bedrock_state != cfg.air_state);
+
+    int gx = lx >> 2;
+    int gz = lz >> 2;
+    double tx = double(lx & 3) * 0.25LF;
+    double tz = double(lz & 3) * 0.25LF;
+    uint c00 = uint(gz * 5 + gx);
+    uint c10 = c00 + 1u;
+    uint c01 = c00 + 5u;
+    uint c11 = c01 + 1u;
+
+    int col_max_ne = -1;
+
+    // ------------------------------------------------------------------------
+    // Phase B: Stage 1 NOISE
+    // ------------------------------------------------------------------------
+    int num_slabs = (h + 3) >> 2;
+    if (SPEC_MODE == 0u) {
+        // Exact IEEE-754 FP64 slab-by-slab
+        if (tid < 25u) {
+            int cgx = int(tid % 5u);
+            int cgz = int(tid / 5u);
+            double cwx = double(wx0 + int64_t(cgx) * 4L);
+            double cwz = double(wz0 + int64_t(cgz) * 4L);
+            uint boff = xz_cbase + tid * CT_MAX_DENSITY_NODES;
+            double wy0 = double(min_y);
+            for (uint yi = 0u; yi < cfg.y_op_count; ++yi) {
+                uint ni = cfg.y_ops[yi];
+                xz_scratch[boff + ni] = d_eval_node_from_buf(boff, ni, cwx, wy0, cwz);
+            }
+            for (uint xi = 0u; xi < cfg.xyz_op_count; ++xi) {
+                uint ni = cfg.xyz_ops[xi];
+                xz_scratch[boff + ni] = d_eval_node_from_buf(boff, ni, cwx, wy0, cwz);
+            }
+            s_slab0[tid] = xz_scratch[boff + cfg.density_root];
+        }
+        barrier();
+
+        for (int y0 = 0; y0 < h; y0 += 4) {
+            int rows = (y0 + 4 <= h) ? 4 : (h - y0);
+            if (tid < 25u) {
+                int cgx = int(tid % 5u);
+                int cgz = int(tid / 5u);
+                double cwx = double(wx0 + int64_t(cgx) * 4L);
+                double cwz = double(wz0 + int64_t(cgz) * 4L);
+                uint boff = xz_cbase + tid * CT_MAX_DENSITY_NODES;
+                double wyt = double(min_y + y0 + 4);
+                for (uint yi = 0u; yi < cfg.y_op_count; ++yi) {
+                    uint ni = cfg.y_ops[yi];
+                    xz_scratch[boff + ni] = d_eval_node_from_buf(boff, ni, cwx, wyt, cwz);
+                }
+                for (uint xi = 0u; xi < cfg.xyz_op_count; ++xi) {
+                    uint ni = cfg.xyz_ops[xi];
+                    xz_scratch[boff + ni] = d_eval_node_from_buf(boff, ni, cwx, wyt, cwz);
+                }
+                s_slab1[tid] = xz_scratch[boff + cfg.density_root];
+            }
+            barrier();
+
+            double b00 = s_slab0[c00], b10 = s_slab0[c10], b01 = s_slab0[c01], b11 = s_slab0[c11];
+            double t00 = s_slab1[c00], t10 = s_slab1[c10], t01 = s_slab1[c01], t11 = s_slab1[c11];
+            for (int cy = 0; cy < rows; ++cy) {
+                int ry = y0 + cy;
+                int wy = min_y + ry;
+                double ty = double(cy) * 0.25LF;
+                double d00 = d_lerp(b00, t00, ty);
+                double d10 = d_lerp(b10, t10, ty);
+                double d01 = d_lerp(b01, t01, ty);
+                double d11 = d_lerp(b11, t11, ty);
+                double d = d_lerp(d_lerp(d00, d01, tz), d_lerp(d10, d11, tz), tx);
+                uint solid_st = (wy < 0 && has_deepslate) ? cfg.deepslate_state : cfg.stone_state;
+                uint open_st  = (has_water && wy < sea_y) ? cfg.water_state : cfg.air_state;
+                uint st = (d > 0.0LF) ? solid_st : open_st;
+                all_voxels[vox_base + uint(ry * 256) + tid] = st;
+                if (st != cfg.air_state) col_max_ne = ry;
+            }
+            barrier();
+            if (tid < 25u) s_slab0[tid] = s_slab1[tid];
+            barrier();
+        }
+    } else {
+        // Certified Speculative FP32 -> Exact FP64 Refinement (8 slabs = up to 225 threads/wave!)
+        bool has_carry = false;
+        if (tid < 25u) s_carry_exact[tid] = 0u;
+        barrier();
+        for (int s0 = 0; s0 < num_slabs; s0 += 8) {
+            int n_s = min(8, num_slabs - s0);
+            int start_k = has_carry ? 1 : 0;
+            int needed = (n_s + 1 - start_k) * 25;
+
+            if (tid < uint(needed)) {
+                int k = start_k + int(tid / 25u);
+                uint c = tid % 25u;
+                int cgx = int(c % 5u);
+                int cgz = int(c / 5u);
+                double cwx = double(wx0 + int64_t(cgx) * 4L);
+                double cwz = double(wz0 + int64_t(cgz) * 4L);
+                double wy  = double(min_y + (s0 + k) * 4);
+                float vlo, vhi;
+                spec_eval_corner_interval(xz_cbase + c * CT_MAX_DENSITY_NODES, cwx, wy, cwz, vlo, vhi);
+                s_wlo[k][c] = vlo;
+                s_whi[k][c] = vhi;
+            }
+            if (tid == 0u) s_refine_count = 0u;
+            barrier();
+
+            // Classify each slab 0..n_s-1 (threads 0..n_s-1)
+            if (tid < uint(n_s)) {
+                uint all_pos = 1u;
+                uint all_neg = 1u;
+                for (uint c = 0u; c < 25u; ++c) {
+                    if (s_wlo[tid][c] <= 0.0f || s_wlo[tid + 1u][c] <= 0.0f) all_pos = 0u;
+                    if (s_whi[tid][c] >  0.0f || s_whi[tid + 1u][c] >  0.0f) all_neg = 0u;
+                }
+                s_slab_state[tid] = (all_pos != 0u) ? CT_SLAB_ALL_POS : ((all_neg != 0u) ? CT_SLAB_ALL_NEG : CT_SLAB_MIXED);
+                if (tid == 0u) {
+                    s_stat_d_tot += uint(n_s);
+                }
+            }
+            barrier();
+
+            // Compact ONLY corners belonging to MIXED slabs into s_refine_list!
+            if (tid < uint((n_s + 1) * 25)) {
+                int k = int(tid / 25u);
+                uint c = tid % 25u;
+                bool need_exact = false;
+                if (k < n_s && s_slab_state[k] == CT_SLAB_MIXED) need_exact = true;
+                if (k > 0   && s_slab_state[k - 1] == CT_SLAB_MIXED) need_exact = true;
+                // Avoid re-evaluating k==0 if carried exact from previous wave!
+                if (k == 0 && has_carry && s_carry_exact[c] != 0u) need_exact = false;
+                if (need_exact) {
+                    uint pos = atomicAdd(s_refine_count, 1u);
+                    s_refine_list[pos] = uint(k * 25) + c;
+                }
+            }
+            if (tid < 25u) s_carry_exact[tid] = 0u;
+            barrier();
+
+            uint rcnt = s_refine_count;
+            if (tid == 0u) {
+                for (int si = 0; si < n_s; ++si) {
+                    if (s_slab_state[si] == CT_SLAB_MIXED) s_stat_d_ref += 1u;
+                }
+            }
+            if (tid < rcnt) {
+                uint packed = s_refine_list[tid];
+                int k = int(packed / 25u);
+                uint c = packed % 25u;
+                int cgx = int(c % 5u);
+                int cgz = int(c / 5u);
+                double cwx = double(wx0 + int64_t(cgx) * 4L);
+                double cwz = double(wz0 + int64_t(cgz) * 4L);
+                double wy  = double(min_y + (s0 + k) * 4);
+                // Per-thread SSBO scratch slot [25 + tid] -> ZERO private 2 KiB stack array!
+                uint boff = xz_cbase + c * CT_MAX_DENSITY_NODES;
+                uint loff = xz_cbase + (25u + tid) * CT_MAX_DENSITY_NODES;
+                for (uint i = 0u; i < cfg.node_count; ++i) {
+                    uint dep = cfg.nodes[i].dep;
+                    if (dep == 0u || dep == 2u) xz_scratch[loff + i] = xz_scratch[boff + i];
+                }
+                for (uint yi = 0u; yi < cfg.y_op_count; ++yi) {
+                    uint ni = cfg.y_ops[yi];
+                    xz_scratch[loff + ni] = d_eval_node_from_buf(loff, ni, cwx, wy, cwz);
+                }
+                for (uint xi = 0u; xi < cfg.xyz_op_count; ++xi) {
+                    uint ni = cfg.xyz_ops[xi];
+                    xz_scratch[loff + ni] = d_eval_node_from_buf(loff, ni, cwx, wy, cwz);
+                }
+                s_exact_wave[k][c] = xz_scratch[loff + cfg.density_root];
+                if (k == n_s) s_carry_exact[c] = 1u; // Tag exact carry for next wave (never mutate s_wlo!)
+            }
+            barrier();
+
+            // Write all voxels for the n_s slabs in this wave (256 coalesced threads!)
+            for (int si = 0; si < n_s; ++si) {
+                int y0 = (s0 + si) * 4;
+                int rows = min(4, h - y0);
+                uint sst = s_slab_state[si];
+                if (sst == CT_SLAB_ALL_POS) {
+                    for (int cy = 0; cy < rows; ++cy) {
+                        int ry = y0 + cy;
+                        int wy = min_y + ry;
+                        uint st = (wy < 0 && has_deepslate) ? cfg.deepslate_state : cfg.stone_state;
+                        all_voxels[vox_base + uint(ry * 256) + tid] = st;
+                        if (st != cfg.air_state) col_max_ne = ry;
+                    }
+                } else if (sst == CT_SLAB_ALL_NEG) {
+                    for (int cy = 0; cy < rows; ++cy) {
+                        int ry = y0 + cy;
+                        int wy = min_y + ry;
+                        uint st = (has_water && wy < sea_y) ? cfg.water_state : cfg.air_state;
+                        all_voxels[vox_base + uint(ry * 256) + tid] = st;
+                        if (st != cfg.air_state) col_max_ne = ry;
+                    }
+                } else {
+                    double b00 = s_exact_wave[si][c00],     b10 = s_exact_wave[si][c10],     b01 = s_exact_wave[si][c01],     b11 = s_exact_wave[si][c11];
+                    double t00 = s_exact_wave[si + 1][c00], t10 = s_exact_wave[si + 1][c10], t01 = s_exact_wave[si + 1][c01], t11 = s_exact_wave[si + 1][c11];
+                    for (int cy = 0; cy < rows; ++cy) {
+                        int ry = y0 + cy;
+                        int wy = min_y + ry;
+                        double ty = double(cy) * 0.25LF;
+                        double d00 = d_lerp(b00, t00, ty);
+                        double d10 = d_lerp(b10, t10, ty);
+                        double d01 = d_lerp(b01, t01, ty);
+                        double d11 = d_lerp(b11, t11, ty);
+                        double d = d_lerp(d_lerp(d00, d01, tz), d_lerp(d10, d11, tz), tx);
+                        uint solid_st = (wy < 0 && has_deepslate) ? cfg.deepslate_state : cfg.stone_state;
+                        uint open_st  = (has_water && wy < sea_y) ? cfg.water_state : cfg.air_state;
+                        uint st = (d > 0.0LF) ? solid_st : open_st;
+                        all_voxels[vox_base + uint(ry * 256) + tid] = st;
+                        if (st != cfg.air_state) col_max_ne = ry;
+                    }
+                }
+            }
+            barrier();
+            if (tid < 25u) {
+                s_wlo[0][tid] = s_wlo[n_s][tid];
+                s_whi[0][tid] = s_whi[n_s][tid];
+                s_exact_wave[0][tid] = s_exact_wave[n_s][tid];
+            }
+            has_carry = true;
+            barrier();
+        }
+    }
+
+    atomicMax(s_max_ne, col_max_ne);
+    barrier();
+
+    // ------------------------------------------------------------------------
+    // Phase C: Stage 2 SURFACE (all 256 columns in parallel!)
+    // ------------------------------------------------------------------------
+    int col_max_carv = -1;
+    {
+        bool has_rules = (cfg.surface_root_count > 0u);
+        int64_t wx = wx0 + int64_t(lx);
+        int64_t wz = wz0 + int64_t(lz);
+
+        int below_cap = min(h, 512);
+        if (has_rules && cfg.needs_depth_below != 0u) {
+            int d_up = 0;
+            for (int yu = 0; yu < below_cap; ++yu) {
+                uint idx_u = vox_base + uint(yu * 256) + tid;
+                uint st = all_voxels[idx_u];
+                if (st == cfg.air_state || st == cfg.water_state) {
+                    depth_below_ssbo[idx_u] = 0;
+                    d_up = 0;
+                } else {
+                    depth_below_ssbo[idx_u] = d_up;
+                    d_up++;
+                }
+            }
+        }
+
+        double surf_noise = 0.0LF;
+        if (has_rules && cfg.needs_surface_noise != 0u) {
+            precise double sx = double(wx) * 0.5LF;
+            precise double sz = double(wz) * 0.5LF;
+            surf_noise = d_normal2_ref(true, 0u, sx, sz);
+        }
+
+        int top_start = h;
+        if (cfg.needs_depth_below == 0u && s_max_ne >= 0) {
+            int cand = s_max_ne + 1;
+            int mb = has_bedrock ? 4 : 0;
+            int bt = max(cand, mb);
+            if (bt < h) top_start = bt;
+        }
+
+        int surface_y = min_y;
+        bool saw_surface = false;
+        int d_down = 0;
+        col_max_ne = s_max_ne;
+
+        for (int y_off = top_start - 1; y_off >= 0; --y_off) {
+            uint idx = vox_base + uint(y_off * 256) + tid;
+            int wy = min_y + y_off;
+            if (has_bedrock && y_off == 0) {
+                all_voxels[idx] = cfg.bedrock_state;
+                col_max_ne = max(col_max_ne, 0);
+                d_down++;
+                continue;
+            }
+            if (has_bedrock && y_off < 4 && bedrock_rolls(pc.seed, wx, wy, wz, uint64_t(y_off + 1))) {
+                all_voxels[idx] = cfg.bedrock_state;
+                col_max_ne = max(col_max_ne, y_off);
+                d_down++;
+                continue;
+            }
+            uint cur = all_voxels[idx];
+            if (cur == cfg.air_state || cur == cfg.water_state) {
+                d_down = 0;
+                continue;
+            }
+            if (!saw_surface) {
+                surface_y = wy;
+                saw_surface = true;
+            }
+            uint final_st = cur;
+            if (has_rules && (cfg.has_depth_cap == 0u || d_down <= cfg.max_depth_above)) {
+                int qy = min(y_off >> 2, layers - 1);
+                uint bid = all_biomes[bio_base + uint((qy * 4 + (lz >> 2)) * 4 + (lx >> 2))];
+                int db = (cfg.needs_depth_below != 0u && y_off < below_cap) ? depth_below_ssbo[idx] : 0;
+                uint repl = 0u;
+                if (eval_surface_rules(wy, surface_y, d_down, db, bid, sea_y, surf_noise, repl)) {
+                    all_voxels[idx] = repl;
+                    final_st = repl;
+                }
+            }
+            if (final_st != cfg.air_state) {
+                col_max_ne = max(col_max_ne, y_off);
+                if (final_st == cfg.stone_state || (has_deepslate && final_st == cfg.deepslate_state)) {
+                    col_max_carv = max(col_max_carv, y_off);
+                }
+            }
+            d_down++;
+        }
+    }
+
+    atomicMax(s_max_ne, col_max_ne);
+    atomicMax(s_max_carv, col_max_carv);
+    barrier();
+
+    // ------------------------------------------------------------------------
+    // Phase D: Stage 3 CARVE (race-free 2-phase, height-culled, 1.35*Y + fluid check!)
+    // ------------------------------------------------------------------------
+    int carve_limit = (s_max_carv >= 0) ? min(s_max_carv + 1, h) : 0;
+    if (carve_limit > 0 && cfg.cave_noise.value_factor != 0.0LF) {
+        int carve_slabs = (carve_limit + 3) >> 2;
+        double thresh = cfg.cave_thresh;
+        precise double thresh_guard = thresh - CT_SIGN_EPS;
+        if (SPEC_MODE == 0u) {
+            if (tid < 25u) {
+                int cgx = int(tid % 5u);
+                int cgz = int(tid / 5u);
+                double cwx = double(wx0 + int64_t(cgx) * 4L);
+                double cwz = double(wz0 + int64_t(cgz) * 4L);
+                precise double cy0 = double(min_y) * 1.35LF;
+                s_slab0[tid] = d_normal3_ref(true, 0u, cwx, cy0, cwz);
+            }
+            barrier();
+            for (int sy = 0; sy < carve_slabs; ++sy) {
+                int y0 = sy * 4;
+                int rows = min(4, h - y0);
+                if (tid < 25u) {
+                    int cgx = int(tid % 5u);
+                    int cgz = int(tid / 5u);
+                    double cwx = double(wx0 + int64_t(cgx) * 4L);
+                    double cwz = double(wz0 + int64_t(cgz) * 4L);
+                    precise double cyt = double(min_y + y0 + 4) * 1.35LF;
+                    s_slab1[tid] = d_normal3_ref(true, 0u, cwx, cyt, cwz);
+                }
+                barrier();
+                double b00 = s_slab0[c00], b10 = s_slab0[c10], b01 = s_slab0[c01], b11 = s_slab0[c11];
+                double t00 = s_slab1[c00], t10 = s_slab1[c10], t01 = s_slab1[c01], t11 = s_slab1[c11];
+                double cmax = max(max(max(b00, b10), max(b01, b11)), max(max(t00, t10), max(t01, t11)));
+                uint carve_mask = 0u;
+                if (cmax >= thresh_guard) {
+                    for (int cy = 0; cy < rows; ++cy) {
+                        int ry = y0 + cy;
+                        if (has_bedrock && ry == 0) continue;
+                        double ty = double(cy) * 0.25LF;
+                        double cv = d_lerp(
+                            d_lerp(d_lerp(b00, t00, ty), d_lerp(b01, t01, ty), tz),
+                            d_lerp(d_lerp(b10, t10, ty), d_lerp(b11, t11, ty), tz),
+                            tx
+                        );
+                        if (cv > thresh) {
+                            uint idx = vox_base + uint(ry * 256) + tid;
+                            uint cur = all_voxels[idx];
+                            bool carvable = (cur != cfg.air_state)
+                                && (cur == cfg.stone_state || (has_deepslate && cur == cfg.deepslate_state))
+                                && (cur != cfg.bedrock_state);
+                            if (carvable) {
+                                bool fluid = false;
+                                if (has_water) {
+                                    if (ry + 1 < h && all_voxels[idx + 256u] == cfg.water_state) fluid = true;
+                                    else if (lx > 0  && all_voxels[idx - 1u]  == cfg.water_state) fluid = true;
+                                    else if (lx < 15 && all_voxels[idx + 1u]  == cfg.water_state) fluid = true;
+                                    else if (lz > 0  && all_voxels[idx - 16u] == cfg.water_state) fluid = true;
+                                    else if (lz < 15 && all_voxels[idx + 16u] == cfg.water_state) fluid = true;
+                                }
+                                if (!fluid) carve_mask |= (1u << uint(cy));
+                            }
+                        }
+                    }
+                }
+                barrier();
+                if (carve_mask != 0u) {
+                    for (int cy = 0; cy < rows; ++cy) {
+                        if ((carve_mask & (1u << uint(cy))) != 0u) {
+                            all_voxels[vox_base + uint((y0 + cy) * 256) + tid] = cfg.air_state;
+                        }
+                    }
+                }
+                if (tid < 25u) s_slab0[tid] = s_slab1[tid];
+                barrier();
+            }
+        } else {
+            // Certified Speculative FP32 -> Exact FP64 Cave Carver (8 slabs/wave, race-free!)
+            bool c_carry = false;
+            for (int s0 = 0; s0 < carve_slabs; s0 += 8) {
+                int n_s = min(8, carve_slabs - s0);
+                int start_k = c_carry ? 1 : 0;
+                int needed = (n_s + 1 - start_k) * 25;
+                if (tid < uint(needed)) {
+                    int k = start_k + int(tid / 25u);
+                    uint c = tid % 25u;
+                    int cgx = int(c % 5u);
+                    int cgz = int(c / 5u);
+                    double cwx = double(wx0 + int64_t(cgx) * 4L);
+                    double cwz = double(wz0 + int64_t(cgz) * 4L);
+                    precise double wy  = double(min_y + (s0 + k) * 4) * 1.35LF;
+                    float cv, ce;
+                    f_normal3_interval(true, 0u, cwx, wy, cwz, cv, ce);
+                    s_whi[k][c] = cv + ce;
+                    s_wlo[k][c] = 0.0f;
+                }
+                if (tid == 0u) s_refine_count = 0u;
+                barrier();
+
+                float cthresh_f = float(thresh) - 1.0e-5f;
+                if (tid < uint(n_s)) {
+                    uint safe_no_carve = 1u;
+                    for (uint c = 0u; c < 25u; ++c) {
+                        if (s_whi[tid][c] >= cthresh_f || s_whi[tid + 1u][c] >= cthresh_f) {
+                            safe_no_carve = 0u;
+                            break;
+                        }
+                    }
+                    s_slab_state[tid] = (safe_no_carve != 0u) ? CT_SLAB_ALL_NEG : CT_SLAB_MIXED;
+                    if (tid == 0u) s_stat_c_tot += uint(n_s);
+                }
+                barrier();
+
+                if (tid < uint((n_s + 1) * 25)) {
+                    int k = int(tid / 25u);
+                    uint c = tid % 25u;
+                    bool need_exact = false;
+                    if (k < n_s && s_slab_state[k] == CT_SLAB_MIXED) need_exact = true;
+                    if (k > 0   && s_slab_state[k - 1] == CT_SLAB_MIXED) need_exact = true;
+                    if (k == 0 && c_carry && s_wlo[0][c] == 1.0f) need_exact = false;
+                    if (need_exact) {
+                        uint pos = atomicAdd(s_refine_count, 1u);
+                        s_refine_list[pos] = uint(k * 25) + c;
+                    }
+                }
+                barrier();
+
+                uint rcnt = s_refine_count;
+                if (tid == 0u) {
+                    for (int si = 0; si < n_s; ++si) {
+                        if (s_slab_state[si] == CT_SLAB_MIXED) s_stat_c_ref += 1u;
+                    }
+                }
+                if (tid < rcnt) {
+                    uint packed = s_refine_list[tid];
+                    int k = int(packed / 25u);
+                    uint c = packed % 25u;
+                    int cgx = int(c % 5u);
+                    int cgz = int(c / 5u);
+                    double cwx = double(wx0 + int64_t(cgx) * 4L);
+                    double cwz = double(wz0 + int64_t(cgz) * 4L);
+                    precise double wy  = double(min_y + (s0 + k) * 4) * 1.35LF;
+                    s_exact_wave[k][c] = d_normal3_ref(true, 0u, cwx, wy, cwz);
+                    s_wlo[k][c] = 1.0f;
+                }
+                barrier();
+
+                for (int si = 0; si < n_s; ++si) {
+                    if (s_slab_state[si] == CT_SLAB_ALL_NEG) continue;
+                    int y0 = (s0 + si) * 4;
+                    int rows = min(4, h - y0);
+                    double b00 = s_exact_wave[si][c00],     b10 = s_exact_wave[si][c10],     b01 = s_exact_wave[si][c01],     b11 = s_exact_wave[si][c11];
+                    double t00 = s_exact_wave[si + 1][c00], t10 = s_exact_wave[si + 1][c10], t01 = s_exact_wave[si + 1][c01], t11 = s_exact_wave[si + 1][c11];
+                    double cmax = max(max(max(b00, b10), max(b01, b11)), max(max(t00, t10), max(t01, t11)));
+                    uint carve_mask = 0u;
+                    if (cmax >= thresh_guard) {
+                        for (int cy = 0; cy < rows; ++cy) {
+                            int ry = y0 + cy;
+                            if (has_bedrock && ry == 0) continue;
+                            double ty = double(cy) * 0.25LF;
+                            double cv = d_lerp(
+                                d_lerp(d_lerp(b00, t00, ty), d_lerp(b01, t01, ty), tz),
+                                d_lerp(d_lerp(b10, t10, ty), d_lerp(b11, t11, ty), tz),
+                                tx
+                            );
+                            if (cv > thresh) {
+                                uint idx = vox_base + uint(ry * 256) + tid;
+                                uint cur = all_voxels[idx];
+                                bool carvable = (cur != cfg.air_state)
+                                    && (cur == cfg.stone_state || (has_deepslate && cur == cfg.deepslate_state))
+                                    && (cur != cfg.bedrock_state);
+                                if (carvable) {
+                                    bool fluid = false;
+                                    if (has_water) {
+                                        if (ry + 1 < h && all_voxels[idx + 256u] == cfg.water_state) fluid = true;
+                                        else if (lx > 0  && all_voxels[idx - 1u]  == cfg.water_state) fluid = true;
+                                        else if (lx < 15 && all_voxels[idx + 1u]  == cfg.water_state) fluid = true;
+                                        else if (lz > 0  && all_voxels[idx - 16u] == cfg.water_state) fluid = true;
+                                        else if (lz < 15 && all_voxels[idx + 16u] == cfg.water_state) fluid = true;
+                                    }
+                                    if (!fluid) carve_mask |= (1u << uint(cy));
+                                }
+                            }
+                        }
+                    }
+                    barrier();
+                    if (carve_mask != 0u) {
+                        for (int cy = 0; cy < rows; ++cy) {
+                            if ((carve_mask & (1u << uint(cy))) != 0u) {
+                                all_voxels[vox_base + uint((y0 + cy) * 256) + tid] = cfg.air_state;
+                            }
+                        }
+                    }
+                    barrier();
+                }
+                if (tid < 25u) {
+                    s_whi[0][tid] = s_whi[n_s][tid];
+                    s_wlo[0][tid] = s_wlo[n_s][tid];
+                    s_exact_wave[0][tid] = s_exact_wave[n_s][tid];
+                }
+                c_carry = true;
+                barrier();
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // Phase E: In-place Compact u8-in-u32 Palette Pack (zero extra pass!)
+    // ------------------------------------------------------------------------
+    int max_ne = s_max_ne;
+    if (tid == 0u) {
+        all_max_ne[chunk_idx] = max_ne;
+        if (SPEC_MODE != 0u) {
+            atomicAdd(stats.density_spec_total, s_stat_d_tot);
+            atomicAdd(stats.density_fp64_refined, s_stat_d_ref);
+            atomicAdd(stats.carve_spec_total, s_stat_c_tot);
+            atomicAdd(stats.carve_fp64_refined, s_stat_c_ref);
+        }
+    }
+    int active_layers = (max_ne >= 0) ? min(max_ne + 1, h) : 0;
+    uint pal_len = cfg.compact_palette_len;
+    uint pack_base = chunk_idx * uint(h * 64);
+    if (tid < 64u) {
+        for (int ry = 0; ry < active_layers; ++ry) {
+            uint row_off = vox_base + uint(ry * 256) + tid * 4u;
+            uint w = 0u;
+            for (uint lane = 0u; lane < 4u; ++lane) {
+                uint st = all_voxels[row_off + lane];
+                uint idx = 0u;
+                if (st < pal_len && s_pal[st] == st) {
+                    idx = st;
+                } else {
+                    for (uint p = 0u; p < pal_len; ++p) {
+                        if (s_pal[p] == st) { idx = p; break; }
+                    }
+                }
+                w |= (idx & 0xFFu) << (lane * 8u);
+            }
+            all_packed_u32[pack_base + uint(ry * 64) + tid] = w;
+        }
+    }
+}

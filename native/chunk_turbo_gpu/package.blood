@@ -13,6 +13,15 @@ Package {
             "ct_shim_submit_batch_ragged",
             "ct_shim_finish_batch_ragged",
             "ct_shim_unpack_pinned_chunk_slot",
+            "ct_shim_get_spec_stats",
+            "ct_shim_probe_spec_errors",
+            "ct_vk_shim_available",
+            "ct_vk_shim_device_info",
+            "ct_vk_shim_config_create",
+            "ct_vk_shim_config_destroy",
+            "ct_vk_shim_generate_batch_compact",
+            "ct_vk_shim_unpack_pinned_chunk",
+            "ct_vk_shim_get_spec_stats",
         ]
         linux: Link {
             c_sources: ["cuda_loader.c"]

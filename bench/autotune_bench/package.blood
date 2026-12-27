@@ -1,0 +1,10 @@
+Package {
+    name: "chunk_turbo_autotune_bench"
+    caps: [.Stdio, .Clock, .Scheduler]
+    deps: [
+        Dep { name: "prim", caps: [] },
+        Dep { name: "worldgen", caps: [] },
+        Dep { name: "chunk_turbo_lib", caps: [] },
+        Dep { name: "chunk_turbo_gpu", caps: [.Scheduler], allow_ffi: true },
+    ]
+}

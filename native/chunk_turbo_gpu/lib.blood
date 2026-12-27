@@ -7,8 +7,10 @@ namespace chunk_turbo_gpu
 /// Execution backend selection for `HybridEngine`.
 @derive(Copy, Eq)
 pub enum Backend {
-    /// Automatically picks CUDA Exact FP64 when GPU is present and `count >= 16`, else CPU Multi-Core.
+    /// Automatically picks CUDA -> Vulkan -> CPU Multi-Core based on availability.
     Auto
+    /// Uses the winning bit-exact backend empirically selected by `HybridContext.autotune`.
+    AutoTune
     /// Single-threaded pure-Blood SIMD/interval-culled CPU engine.
     CpuSingle
     /// Multi-core pure-Blood `PoolTasks` CPU engine.
@@ -17,6 +19,33 @@ pub enum Backend {
     CudaExactF64
     /// Full-rate FP32 CUDA GPU + parallel CPU decorate/heightmaps (experimental fast preview/LOD).
     CudaFastF32
+    /// Certified Speculative FP32 -> Exact FP64 CUDA (100% bit-exact BLAKE3).
+    CudaSpecFp32
+    /// Certified Speculative INT16 (Q15 fixed-point) -> Exact FP64 CUDA (100% bit-exact BLAKE3).
+    CudaSpecInt16
+    /// Certified Speculative FP16 (__half2 SIMD) -> Exact FP64 CUDA (100% bit-exact BLAKE3).
+    CudaSpecFp16
+    /// Cross-vendor Vulkan 1.2 Compute Exact IEEE-754 FP64 (AMD/NVIDIA/Intel/MoltenVK/llvmpipe).
+    VulkanExactF64
+    /// Cross-vendor Vulkan 1.2 Compute Certified Speculative FP32 -> Exact FP64 (100% bit-exact BLAKE3).
+    VulkanSpecFp32
+}
+
+/// Human-readable display label for a `Backend`.
+pub fn backend_name(b: Backend) -> str {
+    match b {
+        .Auto => "Auto",
+        .AutoTune => "AutoTune",
+        .CpuSingle => "CPU Single (SIMD)",
+        .CpuMulti => "CPU Multi-Core",
+        .CudaExactF64 => "CUDA Exact FP64",
+        .CudaFastF32 => "CUDA Fast FP32 (approx)",
+        .CudaSpecFp32 => "CUDA Spec FP32->F64",
+        .CudaSpecInt16 => "CUDA Spec INT16->F64",
+        .CudaSpecFp16 => "CUDA Spec FP16->F64",
+        .VulkanExactF64 => "Vulkan Exact FP64",
+        .VulkanSpecFp32 => "Vulkan Spec FP32->F64",
+    }
 }
 
 /// CUDA mode constants matching `chunk_turbo_cuda.h`.
@@ -24,6 +53,25 @@ pub const CUDA_MODE_EXACT_F64: i32 = 0i32
 pub const CUDA_MODE_FAST_F32: i32 = 1i32
 pub const CUDA_MODE_EXACT_F64_GPU_ONLY: i32 = 2i32
 pub const CUDA_MODE_FAST_F32_GPU_ONLY: i32 = 3i32
+pub const CUDA_MODE_SPEC_FP32: i32 = 4i32
+pub const CUDA_MODE_SPEC_INT16: i32 = 5i32
+pub const CUDA_MODE_SPEC_FP16: i32 = 6i32
+pub const CUDA_MODE_SPEC_FP32_GPU_ONLY: i32 = 7i32
+pub const CUDA_MODE_SPEC_INT16_GPU_ONLY: i32 = 8i32
+pub const CUDA_MODE_SPEC_FP16_GPU_ONLY: i32 = 9i32
+
+/// Vulkan mode constants matching `chunk_turbo_vulkan.h`.
+pub const VK_MODE_EXACT_F64: i32 = 0i32
+pub const VK_MODE_SPEC_FP32: i32 = 1i32
+
+/// Speculative acceptance / FP64 refinement telemetry returned by `HybridContext.last_spec_stats`.
+@repr(C) @derive(Copy)
+pub struct CtSpecStats {
+    pub density_spec_total: u64
+    pub density_fp64_refined: u64
+    pub carve_spec_total: u64
+    pub carve_fp64_refined: u64
+}
 
 @repr(C) @derive(Copy)
 pub struct CtPerlinDesc {
@@ -224,11 +272,92 @@ pub shareable extern service CudaShim {
         dst_biomes_len: std.ffi.CSize,
         mut out_max_ne: i32,
     ) -> i32 = "ct_shim_unpack_pinned_chunk_slot"
+    fn get_spec_stats(
+        handle: u64,
+        slot: u32,
+        mut out_stats: CtSpecStats,
+    ) -> i32 = "ct_shim_get_spec_stats"
+    fn probe_spec_errors(
+        handle: u64,
+        @ptr mut out_max_err: [f64],
+        @ptr mut out_cert_bound: [f64],
+    ) -> i32 = "ct_shim_probe_spec_errors"
+    fn vk_available() -> i32 = "ct_vk_shim_available"
+    fn vk_device_info(
+        @ptr mut name_buf: [u8],
+        name_cap: std.ffi.CSize,
+        mut out_vendor_id: u32,
+        mut out_device_type: u32,
+        mut out_vram_mb: i32,
+        mut out_has_f64: i32,
+    ) -> i32 = "ct_vk_shim_device_info"
+    fn vk_config_create(cfg: CtGenConfigDesc, max_batch: u32) -> u64 = "ct_vk_shim_config_create"
+    fn vk_config_destroy(handle: u64) = "ct_vk_shim_config_destroy"
+    fn vk_generate_batch_compact(
+        handle: u64,
+        mode: i32,
+        seed: u64,
+        @ptr coords_xz: [i32],
+        count: u32,
+        mut out_packed_layers: i32,
+    ) -> i32 = "ct_vk_shim_generate_batch_compact"
+    fn vk_unpack_pinned_chunk(
+        handle: u64,
+        chunk_idx: u32,
+        packed_layers: u32,
+        prev_dirty_layers: u32,
+        @ptr mut dst_voxels: [u32],
+        dst_voxels_len: std.ffi.CSize,
+        @ptr mut dst_biomes: [u16],
+        dst_biomes_len: std.ffi.CSize,
+        mut out_max_ne: i32,
+    ) -> i32 = "ct_vk_shim_unpack_pinned_chunk"
+    fn vk_get_spec_stats(
+        handle: u64,
+        mut out_stats: CtSpecStats,
+    ) -> i32 = "ct_vk_shim_get_spec_stats"
 }
 
 /// Returns true when `libchunk_turbo_cuda.so` loaded AND a CUDA GPU is available.
 pub fn cuda_available() -> bool needs { CudaShim } {
     CudaShim.available() != 0i32
+}
+
+/// Returns true when `libchunk_turbo_vulkan.so` loaded AND a FP64-capable Vulkan GPU is available.
+pub fn vulkan_available() -> bool needs { CudaShim } {
+    CudaShim.vk_available() != 0i32
+}
+
+/// Vulkan device description returned by `vulkan_device_info`.
+pub struct VulkanDeviceInfo {
+    /// Device name (e.g. `"AMD Radeon ..."` or `"NVIDIA GeForce ..."`).
+    pub name: str
+    /// PCI vendor ID (`0x1002` AMD, `0x10DE` NVIDIA, `0x8086` Intel, `0x10005` Mesa llvmpipe).
+    pub vendor_id: u32
+    /// Vulkan `VkPhysicalDeviceType` (`1`=integrated, `2`=discrete, `3`=virtual, `4`=cpu).
+    pub device_type: u32
+    /// Device-local VRAM in MiB.
+    pub vram_mb: i32
+    /// `true` when IEEE-754 FP64 (`shaderFloat64`) is supported.
+    pub has_f64: bool
+}
+
+/// Queries the selected Vulkan Compute device info, or `.None` if unavailable.
+pub fn vulkan_device_info() -> Option<VulkanDeviceInfo> needs { CudaShim } {
+    let buf: [u8; 256] = [0u8; 256]
+    let vid: u32 = 0u32
+    let dtype: u32 = 0u32
+    let vram: i32 = 0i32
+    let hf64: i32 = 0i32
+    let ok: i32 = CudaShim.vk_device_info(mut buf, std.ffi.CSize.from_u64(256u64), mut vid, mut dtype, mut vram, mut hf64)
+    if ok == 0i32 { return .None }
+    let len: u64 = 0u64
+    while len < 256u64 && buf[len] != 0u8 { len += 1u64 }
+    let v: Vec<u8> = Vec.with_capacity<u8>(len)
+    let bi: u64 = 0u64
+    while bi < len { v.push(buf[bi]); bi += 1u64 }
+    let name: str = try { str.from_utf8(v)? } catch { _ => "Vulkan GPU", }
+    .Some(VulkanDeviceInfo { name: name, vendor_id: vid, device_type: dtype, vram_mb: vram, has_f64: hf64 != 0i32 })
 }
 
 /// GPU device description returned by `cuda_device_info`.
@@ -621,6 +750,10 @@ pub struct HybridContext {
     priv compiled: chunk_turbo_lib.CompiledGenConfig
     /// Opaque CUDA handle (`0` when running on CPU-only host or config exceeded GPU limits).
     priv cuda_handle: u64
+    /// Opaque Vulkan Compute handle (`0` when Vulkan is unavailable or disabled).
+    priv vk_handle: u64
+    /// Winning bit-exact backend selected by `autotune` (defaults to `.Auto`).
+    priv tuned_backend: Backend
     /// Maximum batch size allocated on GPU.
     priv max_batch: u32
     /// Chunk voxel volume (`256 * height`).
@@ -642,6 +775,16 @@ pub struct HybridContext {
 /// Returns `true` when this context has an active CUDA GPU descriptor uploaded.
 pub fn HybridContext.has_cuda(ctx: HybridContext) -> bool {
     ctx.cuda_handle != 0u64
+}
+
+/// Returns `true` when this context has an active Vulkan Compute descriptor uploaded.
+pub fn HybridContext.has_vulkan(ctx: HybridContext) -> bool {
+    ctx.vk_handle != 0u64
+}
+
+/// Returns the winning backend cached by the last `autotune()` run (`.Auto` before tuning).
+pub fn HybridContext.tuned_backend(ctx: HybridContext) -> Backend {
+    ctx.tuned_backend
 }
 
 /// Returns the currently configured dynamic CPU thread budget.
@@ -702,30 +845,106 @@ pub fn HybridContext.new_scratch(ctx: HybridContext) -> chunk_turbo_lib.ChunkScr
     chunk_turbo_lib.ChunkScratch.new(ctx.compiled)
 }
 
-/// Creates a `HybridContext` for `cfg`, automatically uploading to CUDA if available.
+/// Creates a `HybridContext` for `cfg`, automatically uploading to CUDA and/or Vulkan if available.
 pub fn HybridContext.new(move cfg: worldgen.GenConfig, max_batch: u32) -> HybridContext needs { CudaShim } {
     let compiled: chunk_turbo_lib.CompiledGenConfig = chunk_turbo_lib.CompiledGenConfig.compile(cfg)
     let cv: u64 = worldgen.CHUNK_COLUMNS * cfg.height.to_u64()
     let cb: u64 = worldgen.QUARTS_PER_LAYER * worldgen.quart_layers_for(cfg.height)
-    let handle: u64 = 0u64
-    if cuda_available() && max_batch > 0u32 {
+    let cuda_h: u64 = 0u64
+    let vk_h: u64 = 0u64
+    let want_cuda: bool = cuda_available()
+    let want_vk: bool = vulkan_available()
+    if (want_cuda || want_vk) && max_batch > 0u32 {
         if pack_config_desc(cfg, compiled) is .Some(desc) {
-            handle = CudaShim.config_create(desc, max_batch)
+            if want_cuda {
+                cuda_h = CudaShim.config_create(desc, max_batch)
+            }
+            if want_vk {
+                vk_h = CudaShim.vk_config_create(desc, max_batch)
+            }
         }
     }
-    let alloc_b: u64 = if handle != 0u64 { max_batch.to_u64() } else { 0u64 }
+    let has_any_gpu: bool = cuda_h != 0u64 || vk_h != 0u64
+    let alloc_b: u64 = if cuda_h != 0u64 { max_batch.to_u64() } else { 0u64 }
+    let coord_b: u64 = if has_any_gpu { max_batch.to_u64() } else { 0u64 }
     HybridContext {
         cfg: move cfg,
         compiled: move compiled,
-        cuda_handle: handle,
+        cuda_handle: cuda_h,
+        vk_handle: vk_h,
+        tuned_backend: .Auto,
         max_batch: max_batch,
         chunk_voxels: cv,
         chunk_biomes: cb,
         host_voxels: Vec.filled<u32>(alloc_b * cv, 0u32),
         host_biomes: Vec.filled<u16>(alloc_b * cb, 0u16),
         host_max_ne: Vec.filled<i32>(alloc_b, -1i32),
-        host_coords: Vec.filled<i32>(alloc_b * 2u64, 0i32),
+        host_coords: Vec.filled<i32>(coord_b * 2u64, 0i32),
         thread_budget: .Half,
+    }
+}
+
+/// Queries speculative acceptance / FP64 refinement telemetry from the last CUDA batch on `slot`.
+pub fn HybridContext.last_spec_stats(ctx: HybridContext, slot: u32) -> CtSpecStats needs { CudaShim } {
+    let st: CtSpecStats = CtSpecStats {
+        density_spec_total: 0u64, density_fp64_refined: 0u64, carve_spec_total: 0u64, carve_fp64_refined: 0u64,
+    }
+    if ctx.cuda_handle != 0u64 {
+        let _ = CudaShim.get_spec_stats(ctx.cuda_handle, slot, mut st)
+    }
+    st
+}
+
+/// Queries speculative acceptance / FP64 refinement telemetry from the last Vulkan batch.
+pub fn HybridContext.last_vulkan_spec_stats(ctx: HybridContext) -> CtSpecStats needs { CudaShim } {
+    let st: CtSpecStats = CtSpecStats {
+        density_spec_total: 0u64, density_fp64_refined: 0u64, carve_spec_total: 0u64, carve_fp64_refined: 0u64,
+    }
+    if ctx.vk_handle != 0u64 {
+        let _ = CudaShim.vk_get_spec_stats(ctx.vk_handle, mut st)
+    }
+    st
+}
+
+/// Runs the on-device 131,072-point empirical error probe across the 3 winning speculative tiers
+/// `[FP32, INT16, FP16]`, writing `(out_max_err, out_cert_bound)`.
+pub fn HybridContext.probe_spec_errors(
+    ctx: HybridContext,
+    mut out_max_err: [f64; 3],
+    mut out_cert_bound: [f64; 3],
+) -> i32 needs { CudaShim } {
+    if ctx.cuda_handle == 0u64 { return -1i32 }
+    CudaShim.probe_spec_errors(ctx.cuda_handle, mut out_max_err, mut out_cert_bound)
+}
+
+priv fn backend_is_explicit_cuda(b: Backend) -> bool {
+    match b {
+        .CudaExactF64 | .CudaFastF32 | .CudaSpecFp32 | .CudaSpecInt16 | .CudaSpecFp16 => true,
+        _ => false,
+    }
+}
+
+priv fn backend_is_explicit_vulkan(b: Backend) -> bool {
+    match b {
+        .VulkanExactF64 | .VulkanSpecFp32 => true,
+        _ => false,
+    }
+}
+
+priv fn backend_to_cuda_mode(b: Backend) -> i32 {
+    match b {
+        .CudaFastF32 => CUDA_MODE_FAST_F32,
+        .CudaSpecFp32 => CUDA_MODE_SPEC_FP32,
+        .CudaSpecInt16 => CUDA_MODE_SPEC_INT16,
+        .CudaSpecFp16 => CUDA_MODE_SPEC_FP16,
+        _ => CUDA_MODE_EXACT_F64,
+    }
+}
+
+priv fn backend_to_vk_mode(b: Backend) -> i32 {
+    match b {
+        .VulkanSpecFp32 => VK_MODE_SPEC_FP32,
+        _ => VK_MODE_EXACT_F64,
     }
 }
 
@@ -734,6 +953,10 @@ pub fn HybridContext.close(mut ctx: HybridContext) needs { CudaShim } {
     if ctx.cuda_handle != 0u64 {
         CudaShim.config_destroy(ctx.cuda_handle)
         ctx.cuda_handle = 0u64
+    }
+    if ctx.vk_handle != 0u64 {
+        CudaShim.vk_config_destroy(ctx.vk_handle)
+        ctx.vk_handle = 0u64
     }
 }
 
@@ -803,6 +1026,152 @@ pub fn HybridContext.run_cuda_terrain_compact(
     (rc, packed_layers)
 }
 
+/// Executes compact height-trimmed palette-packed Noise + Biomes + Surface + Carve via Vulkan Compute.
+pub fn HybridContext.run_vulkan_terrain_compact(
+    mut ctx: HybridContext,
+    mode: i32,
+    seed: u64,
+    coords: [chunk_turbo_lib.ChunkCoord],
+) -> (i32, i32) needs { CudaShim } {
+    if ctx.vk_handle == 0u64 || coords.len() == 0u64 || coords.len() > ctx.max_batch.to_u64() {
+        return (-1i32, 0i32)
+    }
+    let n: u64 = coords.len()
+    let i: u64 = 0u64
+    while i < n {
+        ctx.host_coords[i * 2u64] = coords[i].cx
+        ctx.host_coords[i * 2u64 + 1u64] = coords[i].cz
+        i += 1u64
+    }
+    let packed_layers: i32 = 0i32
+    let rc: i32 = CudaShim.vk_generate_batch_compact(
+        ctx.vk_handle,
+        mode,
+        seed,
+        ctx.host_coords.view_of(),
+        n.to_u32(),
+        mut packed_layers,
+    )
+    (rc, packed_layers)
+}
+
+priv fn HybridContext.generate_batch_vulkan_full(
+    mut ctx: HybridContext,
+    seed: u64,
+    coords: [chunk_turbo_lib.ChunkCoord],
+    chosen_backend: Backend,
+    explicit_vk: bool,
+    compute_digest: bool,
+) -> BatchRunResult needs { std.tasks.Tasks, CudaShim } {
+    let n: u64 = coords.len()
+    let cfg: worldgen.GenConfig = ctx.cfg
+    let mode: i32 = backend_to_vk_mode(chosen_backend)
+    let (rc, packed_layers): (i32, i32) = ctx.run_vulkan_terrain_compact(mode, seed, coords)
+    if rc != 0i32 {
+        if explicit_vk {
+            return BatchRunResult {
+                actual_backend: chosen_backend,
+                error_code: rc,
+                results: Vec.new<chunk_turbo_lib.ChunkResultDigest>(),
+            }
+        }
+        let res: Vec<chunk_turbo_lib.ChunkResultDigest> = chunk_turbo_lib.generate_batch_par_budgeted(
+            cfg, ctx.compiled, seed, coords, compute_digest, ctx.thread_budget,
+        )
+        return BatchRunResult { actual_backend: .CpuMulti, error_code: 0i32, results: move res }
+    }
+
+    let empty_digest: [u8; 32] = [0u8; 32]
+    let results: Vec<chunk_turbo_lib.ChunkResultDigest> = Vec.filled<chunk_turbo_lib.ChunkResultDigest>(
+        n,
+        chunk_turbo_lib.ChunkResultDigest {
+            cx: 0i32, cz: 0i32, digest: empty_digest, active_height_layers: 0u32, heightmap_checksum: 0u64,
+        },
+    )
+    let width: u64 = std.tasks.Tasks.width()
+    let chunk_len: u64 = chunk_turbo_lib.compute_chunk_len_for_budget(n, ctx.thread_budget, width)
+    let handle: u64 = ctx.vk_handle
+    let pl_u32: u32 = if packed_layers > 0i32 { packed_layers.to_u32() } else { 0u32 }
+    let init_dirty: u32 = if cfg.air_state != 0u32 { cfg.height.to_u32() } else { 0u32 }
+    let unpack_err_shared: std.sync.Shared<std.sync.Mutex<i32>> = std.sync.Shared.new_mutex<i32>(0i32)
+
+    std.tasks.par_for_chunks_mut<chunk_turbo_lib.ChunkResultDigest>(
+        mut results.view_of_mut(),
+        chunk_len,
+        |chunk_idx: u64, mut out_slice: [chunk_turbo_lib.ChunkResultDigest]| {
+            let start: u64 = chunk_idx * chunk_len
+            let work: worldgen.ChunkWork = worldgen.ChunkWork.new(cfg.min_y, cfg.height)
+            let scratch: chunk_turbo_lib.ChunkScratch = chunk_turbo_lib.ChunkScratch.new(ctx.compiled)
+            let prev_dirty: u32 = init_dirty
+            let i: u64 = 0u64
+            while i < out_slice.len() {
+                let gi: u64 = start + i
+                let c: chunk_turbo_lib.ChunkCoord = coords[gi]
+                work.cx = c.cx
+                work.cz = c.cz
+                work.seed = seed
+                work.dim_hash = cfg.dim_hash
+                work.sea_level = cfg.sea_level
+                work.flags = worldgen.CHUNK_FLAG_OWNS_GEN | worldgen.CHUNK_FLAG_DIRTY_VOXELS | worldgen.CHUNK_FLAG_DIRTY_BIOMES
+                work.overflow.clear()
+                work.spawn_stamps.clear()
+                work.block_entities.clear()
+
+                let max_ne: i32 = -1i32
+                let v_len: u64 = work.voxels.len()
+                let b_len: u64 = work.biomes.len()
+                let u_rc: i32 = CudaShim.vk_unpack_pinned_chunk(
+                    handle,
+                    gi.to_u32(),
+                    pl_u32,
+                    prev_dirty,
+                    mut work.voxels.view_of_mut(),
+                    std.ffi.CSize.from_u64(v_len),
+                    mut work.biomes.view_of_mut(),
+                    std.ffi.CSize.from_u64(b_len),
+                    mut max_ne,
+                )
+                if u_rc != 0i32 {
+                    record_unpack_err(unpack_err_shared, u_rc)
+                    i += 1u64
+                    continue
+                }
+                scratch.max_non_empty_ry = max_ne
+                chunk_turbo_lib.stage_decorate_fast(mut work, cfg, mut scratch)
+                chunk_turbo_lib.recompute_heightmaps_fast(mut work, cfg, ctx.compiled, scratch.max_non_empty_ry)
+                prev_dirty = if scratch.max_non_empty_ry >= 0i32 {
+                    (scratch.max_non_empty_ry + 1i32).to_u32()
+                } else {
+                    0u32
+                }
+                let dig: [u8; 32] = if compute_digest { work.blake3_digest() } else { [0u8; 32] }
+                let hcs: u64 = chunk_turbo_lib.compute_heightmap_checksum(work)
+                out_slice[i] = chunk_turbo_lib.ChunkResultDigest {
+                    cx: c.cx, cz: c.cz, digest: dig, active_height_layers: prev_dirty, heightmap_checksum: hcs,
+                }
+                i += 1u64
+            }
+        },
+    )
+
+    let final_err: i32 = std.sync.Shared.with_mutex<i32, i32>(unpack_err_shared, |mut e: i32| -> i32 { e })
+    std.sync.Shared.release_mutex<i32>(move unpack_err_shared)
+    if final_err != 0i32 {
+        if !explicit_vk {
+            let res: Vec<chunk_turbo_lib.ChunkResultDigest> = chunk_turbo_lib.generate_batch_par_budgeted(
+                cfg, ctx.compiled, seed, coords, compute_digest, ctx.thread_budget,
+            )
+            return BatchRunResult { actual_backend: .CpuMulti, error_code: 0i32, results: move res }
+        }
+        return BatchRunResult {
+            actual_backend: chosen_backend,
+            error_code: final_err,
+            results: Vec.new<chunk_turbo_lib.ChunkResultDigest>(),
+        }
+    }
+    BatchRunResult { actual_backend: chosen_backend, error_code: 0i32, results: move results }
+}
+
 priv fn record_unpack_err(shared: std.sync.Shared<std.sync.Mutex<i32>>, rc: i32) {
     std.sync.Shared.with_mutex<i32, ()>(shared, |mut e: i32| {
         if e == 0i32 { e = rc }
@@ -820,9 +1189,10 @@ pub fn HybridContext.generate_batch_full(
     mut ctx: HybridContext,
     seed: u64,
     coords: [chunk_turbo_lib.ChunkCoord],
-    backend: Backend,
+    req_backend: Backend,
     compute_digest: bool,
 ) -> BatchRunResult needs { std.tasks.Tasks, CudaShim } {
+    let backend: Backend = if req_backend is .AutoTune { ctx.tuned_backend } else { req_backend }
     let n: u64 = coords.len()
     let cfg: worldgen.GenConfig = ctx.cfg
 
@@ -857,7 +1227,18 @@ pub fn HybridContext.generate_batch_full(
         return BatchRunResult { actual_backend: .CpuMulti, error_code: 0i32, results: move res }
     }
 
-    let explicit_cuda: bool = (backend is .CudaExactF64) || (backend is .CudaFastF32)
+    let explicit_vk: bool = backend_is_explicit_vulkan(backend)
+    if explicit_vk {
+        if n == 0u64 {
+            return BatchRunResult { actual_backend: backend, error_code: 0i32, results: Vec.new<chunk_turbo_lib.ChunkResultDigest>() }
+        }
+        if ctx.vk_handle == 0u64 || n > ctx.max_batch.to_u64() {
+            return BatchRunResult { actual_backend: backend, error_code: -1i32, results: Vec.new<chunk_turbo_lib.ChunkResultDigest>() }
+        }
+        return ctx.generate_batch_vulkan_full(seed, coords, backend, true, compute_digest)
+    }
+
+    let explicit_cuda: bool = backend_is_explicit_cuda(backend)
     let can_cuda: bool = if explicit_cuda {
         ctx.cuda_handle != 0u64 && n > 0u64 && n <= ctx.max_batch.to_u64()
     } else {
@@ -879,14 +1260,18 @@ pub fn HybridContext.generate_batch_full(
                 results: Vec.new<chunk_turbo_lib.ChunkResultDigest>(),
             }
         }
+        // `.Auto` fallback order: CUDA -> Vulkan Spec FP32 -> CPU Multi-Core!
+        if ctx.vk_handle != 0u64 && n >= 16u64 && n <= ctx.max_batch.to_u64() {
+            return ctx.generate_batch_vulkan_full(seed, coords, .VulkanSpecFp32, false, compute_digest)
+        }
         let res: Vec<chunk_turbo_lib.ChunkResultDigest> = chunk_turbo_lib.generate_batch_par_budgeted(
             cfg, ctx.compiled, seed, coords, compute_digest, ctx.thread_budget,
         )
         return BatchRunResult { actual_backend: .CpuMulti, error_code: 0i32, results: move res }
     }
 
-    let mode: i32 = if backend is .CudaFastF32 { CUDA_MODE_FAST_F32 } else { CUDA_MODE_EXACT_F64 }
-    let chosen_backend: Backend = if backend is .CudaFastF32 { .CudaFastF32 } else { .CudaExactF64 }
+    let mode: i32 = backend_to_cuda_mode(backend)
+    let chosen_backend: Backend = if explicit_cuda { backend } else { .CudaExactF64 }
     let (rc, packed_layers): (i32, i32) = ctx.run_cuda_terrain_compact(mode, seed, coords)
     if rc != 0i32 {
         if explicit_cuda {
@@ -1034,9 +1419,10 @@ pub fn HybridContext.generate_batches_pipelined(
     seed: u64,
     coords: [chunk_turbo_lib.ChunkCoord],
     batch_sizes: [u32],
-    backend: Backend,
+    req_backend: Backend,
     compute_digest: bool,
 ) -> PipelinedRunResult needs { std.tasks.Tasks, CudaShim } {
+    let backend: Backend = if req_backend is .AutoTune { ctx.tuned_backend } else { req_backend }
     let n_batches: u64 = batch_sizes.len()
     let total_chunks: u64 = coords.len()
     if n_batches == 0u64 || total_chunks == 0u64 {
@@ -1078,7 +1464,7 @@ pub fn HybridContext.generate_batches_pipelined(
         }
     }
 
-    let explicit_cuda: bool = (backend is .CudaExactF64) || (backend is .CudaFastF32)
+    let explicit_cuda: bool = backend_is_explicit_cuda(backend)
     let use_cuda: bool = if explicit_cuda {
         ctx.cuda_handle != 0u64 && max_seen <= ctx.max_batch
     } else if backend is .Auto {
@@ -1097,14 +1483,33 @@ pub fn HybridContext.generate_batches_pipelined(
                 results: Vec.new<chunk_turbo_lib.ChunkResultDigest>(),
             }
         }
-        let cpu_be: Backend = if backend is .CpuSingle { .CpuSingle } else { .CpuMulti }
+        let fallback_be: Backend = if backend_is_explicit_vulkan(backend) {
+            backend
+        } else if backend is .CpuSingle {
+            .CpuSingle
+        } else if (backend is .Auto) && ctx.vk_handle != 0u64 && max_seen <= ctx.max_batch && total_chunks >= 16u64 {
+            .VulkanSpecFp32
+        } else {
+            .CpuMulti
+        }
         let all_res: Vec<chunk_turbo_lib.ChunkResultDigest> = Vec.with_capacity<chunk_turbo_lib.ChunkResultDigest>(total_chunks)
         let comp_ts: Vec<u64> = Vec.with_capacity<u64>(n_batches)
+        let actual_be: Backend = fallback_be
         let off: u64 = 0u64
         let b: u64 = 0u64
         while b < n_batches {
             let sz: u64 = batch_sizes[b].to_u64()
-            let br: BatchRunResult = ctx.generate_batch_full(seed, coords[off..(off + sz)], cpu_be, compute_digest)
+            let br: BatchRunResult = ctx.generate_batch_full(seed, coords[off..(off + sz)], fallback_be, compute_digest)
+            if br.error_code != 0i32 {
+                return PipelinedRunResult {
+                    actual_backend: br.actual_backend,
+                    error_code: br.error_code,
+                    total_ragged_bytes: 0u64,
+                    batch_completion_ns: move comp_ts,
+                    results: Vec.new<chunk_turbo_lib.ChunkResultDigest>(),
+                }
+            }
+            actual_be = br.actual_backend
             let k: u64 = 0u64
             while k < br.results.len() {
                 all_res.push(br.results[k])
@@ -1115,7 +1520,7 @@ pub fn HybridContext.generate_batches_pipelined(
             b += 1u64
         }
         return PipelinedRunResult {
-            actual_backend: cpu_be,
+            actual_backend: actual_be,
             error_code: 0i32,
             total_ragged_bytes: 0u64,
             batch_completion_ns: move comp_ts,
@@ -1123,8 +1528,8 @@ pub fn HybridContext.generate_batches_pipelined(
         }
     }
 
-    let mode: i32 = if backend is .CudaFastF32 { CUDA_MODE_FAST_F32 } else { CUDA_MODE_EXACT_F64 }
-    let chosen_backend: Backend = if backend is .CudaFastF32 { .CudaFastF32 } else { .CudaExactF64 }
+    let mode: i32 = backend_to_cuda_mode(backend)
+    let chosen_backend: Backend = if explicit_cuda { backend } else { .CudaExactF64 }
     let cfg: worldgen.GenConfig = ctx.cfg
     let handle: u64 = ctx.cuda_handle
 
@@ -1332,5 +1737,264 @@ pub fn HybridContext.generate_batches_pipelined(
         total_ragged_bytes: total_ragged,
         batch_completion_ns: move comp_ts,
         results: move all_res,
+    }
+}
+
+// ============================================================================
+// Startup Hardware Auto-Tuner with Mandatory Live BLAKE3 Parity Gate
+// ============================================================================
+
+/// Verdict for one candidate backend evaluated during `HybridContext.autotune`.
+@derive(Copy, Eq)
+pub enum AutoTuneStatus {
+    /// Fastest bit-exact candidate — selected and cached on `HybridContext`.
+    Selected
+    /// Passed `100%` near + far (`±1M`) `BLAKE3` parity, but slower than `winner`.
+    Verified
+    /// Disqualified: disagreed with stock CPU `worldgen.generate_chunk_full` by >= 1 bit!
+    DisqualifiedMismatch
+    /// Hardware/driver backend not available on this host.
+    Unavailable
+    /// Runtime error during probe.
+    Error
+}
+
+/// Human-readable status string for logging `AutoTuneReport`.
+pub fn autotune_status_name(s: AutoTuneStatus) -> str {
+    match s {
+        .Selected => "SELECTED",
+        .Verified => "verified",
+        .DisqualifiedMismatch => "DISQUALIFIED(BLAKE3 mismatch!)",
+        .Unavailable => "unavailable",
+        .Error => "error",
+    }
+}
+
+/// Per-candidate result emitted by `HybridContext.autotune`.
+@derive(Copy)
+pub struct AutoTuneCandidate {
+    pub backend: Backend
+    pub status: AutoTuneStatus
+    pub us_per_chunk: f64
+    pub chunks_per_sec: f64
+    pub canary_matched: u32
+    pub canary_total: u32
+}
+
+/// Full report returned by `HybridContext.autotune`.
+pub struct AutoTuneReport {
+    pub winner: Backend
+    pub winner_us_per_chunk: f64
+    pub tune_elapsed_ms: f64
+    pub candidates: Vec<AutoTuneCandidate>
+}
+
+priv fn digests_eq_32(a: [u8; 32], b: [u8; 32]) -> bool {
+    let i: u64 = 0u64
+    while i < 32u64 {
+        if a[i] != b[i] { return false }
+        i += 1u64
+    }
+    true
+}
+
+/// Automatically probes every available bit-exact backend on the host for `ctx`'s
+/// bound dimension (`CpuMulti`, CUDA `ExactF64`/`SpecFp32`/`SpecInt16`/`SpecFp16`,
+/// and cross-vendor Vulkan `ExactF64`/`SpecFp32`), enforces a mandatory live `8/8`
+/// `BLAKE3` canary check (4 near-spawn + 4 far at `x = +/- 1,000,000` blocks!)
+/// against stock `worldgen.generate_chunk_full`, times equal-population E2E batches
+/// under `ctx.thread_budget`, and locks the fastest verified winner onto `ctx`.
+pub fn HybridContext.autotune(
+    mut ctx: HybridContext,
+    seed: u64,
+    probe_chunks: u32,
+) -> AutoTuneReport needs { std.tasks.Tasks, CudaShim } {
+    let t_start: u64 = std.perf.now_ns()
+
+    // 1. Build 8-chunk canary (4 near-spawn + 4 far at +/- 1,000,000 blocks!) and
+    //    compute exact ground-truth BLAKE3 digests via stock `worldgen.generate_chunk_full`.
+    let canary_coords: [chunk_turbo_lib.ChunkCoord; 8] = [
+        chunk_turbo_lib.ChunkCoord { cx: 0i32, cz: 0i32 },
+        chunk_turbo_lib.ChunkCoord { cx: -3i32, cz: 5i32 },
+        chunk_turbo_lib.ChunkCoord { cx: 11i32, cz: -7i32 },
+        chunk_turbo_lib.ChunkCoord { cx: -14i32, cz: -9i32 },
+        chunk_turbo_lib.ChunkCoord { cx: 62500i32, cz: 62500i32 },
+        chunk_turbo_lib.ChunkCoord { cx: -62500i32, cz: 62500i32 },
+        chunk_turbo_lib.ChunkCoord { cx: 62500i32, cz: -62500i32 },
+        chunk_turbo_lib.ChunkCoord { cx: -62500i32, cz: -62500i32 },
+    ]
+    let ref_digs: Vec<[u8; 32]> = Vec.with_capacity< [u8; 32] >(8u64)
+    let work_ref: worldgen.ChunkWork = worldgen.ChunkWork.new(ctx.cfg.min_y, ctx.cfg.height)
+    let ci: u64 = 0u64
+    while ci < 8u64 {
+        let cc: chunk_turbo_lib.ChunkCoord = canary_coords[ci]
+        work_ref.reset(cc.cx, cc.cz, seed)
+        worldgen.generate_chunk_full(mut work_ref, ctx.cfg)
+        ref_digs.push(work_ref.blake3_digest())
+        ci += 1u64
+    }
+
+    // 2. Build timed probe grid (`probe_n` chunks clamped to `[32, ctx.max_batch]`, or `32` if CPU-only).
+    let probe_n: u32 = if probe_chunks < 32u32 { 32u32 } else { probe_chunks }
+    if ctx.max_batch > 0u32 && probe_n > ctx.max_batch {
+        probe_n = ctx.max_batch
+    }
+    let probe_coords: Vec<chunk_turbo_lib.ChunkCoord> = Vec.with_capacity<chunk_turbo_lib.ChunkCoord>(probe_n.to_u64())
+    let pi: u32 = 0u32
+    while pi < probe_n {
+        let gx: i32 = (pi % 16u32).to_i32() - 8i32
+        let gz: i32 = (pi / 16u32).to_i32() - 4i32
+        probe_coords.push(chunk_turbo_lib.ChunkCoord { cx: gx, cz: gz })
+        pi += 1u32
+    }
+
+    // For pipelined 2-stream CUDA modes, evaluate two equal-size micro-batches (`2 * probe_n` total)
+    // so steady-state stream overlap is accurately reflected during auto-tuning!
+    let pipe_coords: Vec<chunk_turbo_lib.ChunkCoord> = Vec.with_capacity<chunk_turbo_lib.ChunkCoord>((probe_n * 2u32).to_u64())
+    let ki: u32 = 0u32
+    while ki < probe_n * 2u32 {
+        let gx: i32 = (ki % 16u32).to_i32() - 8i32
+        let gz: i32 = (ki / 16u32).to_i32() - 8i32
+        pipe_coords.push(chunk_turbo_lib.ChunkCoord { cx: gx, cz: gz })
+        ki += 1u32
+    }
+    let pipe_bs: [u32; 2] = [probe_n, probe_n]
+
+    // Candidate list: every bit-exact backend supported by ChunkTurbo.
+    let list: [Backend; 7] = [
+        .CpuMulti,
+        .CudaExactF64,
+        .CudaSpecFp32,
+        .CudaSpecInt16,
+        .CudaSpecFp16,
+        .VulkanExactF64,
+        .VulkanSpecFp32,
+    ]
+
+    let cands: Vec<AutoTuneCandidate> = Vec.with_capacity<AutoTuneCandidate>(7u64)
+    let best_idx: i64 = -1i64
+    let best_us: f64 = 1.0e30f64
+
+    let idx: u64 = 0u64
+    while idx < 7u64 {
+        let be: Backend = list[idx]
+        let avail: bool = match be {
+            .CpuMulti => true,
+            .CudaExactF64 | .CudaSpecFp32 | .CudaSpecInt16 | .CudaSpecFp16 => ctx.cuda_handle != 0u64,
+            .VulkanExactF64 | .VulkanSpecFp32 => ctx.vk_handle != 0u64,
+            _ => false,
+        }
+        if !avail {
+            cands.push(AutoTuneCandidate {
+                backend: be, status: .Unavailable, us_per_chunk: 0.0f64, chunks_per_sec: 0.0f64,
+                canary_matched: 0u32, canary_total: 8u32,
+            })
+            idx += 1u64
+            continue
+        }
+
+        // Step A: Live 8/8 near+far BLAKE3 verification gate!
+        let can_res: BatchRunResult = ctx.generate_batch_full(seed, canary_coords, be, true)
+        if can_res.error_code != 0i32 || can_res.results.len() != 8u64 {
+            cands.push(AutoTuneCandidate {
+                backend: be, status: .Error, us_per_chunk: 0.0f64, chunks_per_sec: 0.0f64,
+                canary_matched: 0u32, canary_total: 8u32,
+            })
+            idx += 1u64
+            continue
+        }
+        let matched: u32 = 0u32
+        let m: u64 = 0u64
+        while m < 8u64 {
+            if digests_eq_32(can_res.results[m].digest, ref_digs[m]) {
+                matched += 1u32
+            }
+            m += 1u64
+        }
+        if matched != 8u32 {
+            cands.push(AutoTuneCandidate {
+                backend: be, status: .DisqualifiedMismatch, us_per_chunk: 0.0f64, chunks_per_sec: 0.0f64,
+                canary_matched: matched, canary_total: 8u32,
+            })
+            idx += 1u64
+            continue
+        }
+
+        // Step B: Warm-up + timed steady-state E2E measurement under `ctx.thread_budget`!
+        let is_cuda: bool = backend_is_explicit_cuda(be)
+        if is_cuda {
+            let _w: PipelinedRunResult = ctx.generate_batches_pipelined(seed, pipe_coords.view_of(), pipe_bs, be, false)
+            let t0: u64 = std.perf.now_ns()
+            let r1: PipelinedRunResult = ctx.generate_batches_pipelined(seed, pipe_coords.view_of(), pipe_bs, be, false)
+            let dt: u64 = std.perf.now_ns() - t0
+            let sink: u64 = 0u64
+            let si: u64 = 0u64
+            while si < r1.results.len() { sink ^= r1.results[si].heightmap_checksum; si += 1u64 }
+            let _ = std.u64.black_box(sink)
+            if r1.error_code != 0i32 {
+                cands.push(AutoTuneCandidate {
+                    backend: be, status: .Error, us_per_chunk: 0.0f64, chunks_per_sec: 0.0f64,
+                    canary_matched: matched, canary_total: 8u32,
+                })
+                idx += 1u64
+                continue
+            }
+            let us: f64 = (dt.to_f64() / 1000.0f64) / (probe_n * 2u32).to_f64()
+            let cps: f64 = 1_000_000.0f64 / us
+            if us < best_us {
+                best_us = us
+                best_idx = cands.len().to_i64()
+            }
+            cands.push(AutoTuneCandidate {
+                backend: be, status: .Verified, us_per_chunk: us, chunks_per_sec: cps,
+                canary_matched: matched, canary_total: 8u32,
+            })
+        } else {
+            let _w: BatchRunResult = ctx.generate_batch_full(seed, probe_coords.view_of(), be, false)
+            let t0: u64 = std.perf.now_ns()
+            let r1: BatchRunResult = ctx.generate_batch_full(seed, probe_coords.view_of(), be, false)
+            let dt: u64 = std.perf.now_ns() - t0
+            let sink: u64 = 0u64
+            let si: u64 = 0u64
+            while si < r1.results.len() { sink ^= r1.results[si].heightmap_checksum; si += 1u64 }
+            let _ = std.u64.black_box(sink)
+            if r1.error_code != 0i32 {
+                cands.push(AutoTuneCandidate {
+                    backend: be, status: .Error, us_per_chunk: 0.0f64, chunks_per_sec: 0.0f64,
+                    canary_matched: matched, canary_total: 8u32,
+                })
+                idx += 1u64
+                continue
+            }
+            let us: f64 = (dt.to_f64() / 1000.0f64) / probe_n.to_f64()
+            let cps: f64 = 1_000_000.0f64 / us
+            if us < best_us {
+                best_us = us
+                best_idx = cands.len().to_i64()
+            }
+            cands.push(AutoTuneCandidate {
+                backend: be, status: .Verified, us_per_chunk: us, chunks_per_sec: cps,
+                canary_matched: matched, canary_total: 8u32,
+            })
+        }
+        idx += 1u64
+    }
+
+    let winner: Backend = .CpuMulti
+    if best_idx >= 0i64 {
+        let bi: u64 = best_idx.to_u64()
+        let sel: AutoTuneCandidate = cands[bi]
+        sel.status = .Selected
+        cands[bi] = sel
+        winner = sel.backend
+    }
+    ctx.tuned_backend = winner
+
+    let elapsed_ms: f64 = (std.perf.now_ns() - t_start).to_f64() / 1_000_000.0f64
+    AutoTuneReport {
+        winner: winner,
+        winner_us_per_chunk: if best_idx >= 0i64 { best_us } else { 0.0f64 },
+        tune_elapsed_ms: elapsed_ms,
+        candidates: move cands,
     }
 }
