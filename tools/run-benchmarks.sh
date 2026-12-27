@@ -35,6 +35,7 @@ cp -R "$HOME/.local/share/marrow/sdk"/* "$WS/"
 cp -R "$ROOT/mods/chunk_turbo_lib" "$WS/mods/chunk_turbo_lib"
 cp -R "$ROOT/native/chunk_turbo_gpu" "$WS/native/chunk_turbo_gpu"
 cp -R "$ROOT/bench/hybrid_bench" "$WS/bench/hybrid_bench"
+cp -R "$ROOT/bench/multiplayer_bench" "$WS/bench/multiplayer_bench"
 sed -i 's|unloaded: \["marrow.blood"\]|unloaded: ["mods/chunk_turbo_lib/marrow.blood"]|' "$WS/mods/chunk_turbo_lib/package.blood"
 python3 - "$WS/workspace.blood" <<'PY'
 import pathlib, sys
@@ -43,17 +44,22 @@ t = p.read_text()
 idx = t.rfind("]")
 before = t[:idx].rstrip()
 if not before.endswith(","): before += ","
-p.write_text(before + '\n        "mods/chunk_turbo_lib",\n        "native/chunk_turbo_gpu",\n        "bench/hybrid_bench"\n    ]\n}\n')
+p.write_text(before + '\n        "mods/chunk_turbo_lib",\n        "native/chunk_turbo_gpu",\n        "bench/hybrid_bench",\n        "bench/multiplayer_bench"\n    ]\n}\n')
 PY
 
-echo "==> Compiling hybrid benchmark (--opt 3 --lto thin)..."
+echo "==> Compiling hybrid & 16-player benchmarks (--opt 3 --lto thin)..."
 (cd "$WS" && blood build chunk_turbo_hybrid_bench.main --opt 3 --lto thin --db "$TMP/db" -o "$TMP/hybrid_bench")
+(cd "$WS" && blood build chunk_turbo_mp_bench.main --opt 3 --lto thin --db "$TMP/db" -o "$TMP/mp_bench")
 
 echo "==> Running full CPU + CUDA interleaved benchmark..."
 if [[ -f "$CUDA_SO" ]]; then
     CHUNK_TURBO_CUDA_LIB="$CUDA_SO" "$TMP/hybrid_bench"
+    echo "==> Running 16-player scattered-world benchmark..."
+    CHUNK_TURBO_CUDA_LIB="$CUDA_SO" "$TMP/mp_bench"
 else
     "$TMP/hybrid_bench"
+    echo "==> Running 16-player scattered-world benchmark..."
+    "$TMP/mp_bench"
 fi
 
 if [[ "${VERIFY_CPU_FALLBACK:-0}" == "1" ]]; then
@@ -61,4 +67,7 @@ if [[ "${VERIFY_CPU_FALLBACK:-0}" == "1" ]]; then
     CHUNK_TURBO_DISABLE_CUDA=1 "$TMP/hybrid_bench" > "$TMP/fallback.log"
     grep -q "graceful CPU fallback active" "$TMP/fallback.log"
     sed -n '1,10p' "$TMP/fallback.log"
+    CHUNK_TURBO_DISABLE_CUDA=1 "$TMP/mp_bench" > "$TMP/mp_fallback.log"
+    grep -q "CPU-only multi-player benchmark" "$TMP/mp_fallback.log"
+    sed -n '1,6p' "$TMP/mp_fallback.log"
 fi

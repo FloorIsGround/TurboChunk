@@ -10,6 +10,9 @@ Package {
             "ct_shim_generate_batch",
             "ct_shim_generate_batch_compact",
             "ct_shim_unpack_pinned_chunk",
+            "ct_shim_submit_batch_ragged",
+            "ct_shim_finish_batch_ragged",
+            "ct_shim_unpack_pinned_chunk_slot",
         ]
         linux: Link {
             c_sources: ["cuda_loader.c"]

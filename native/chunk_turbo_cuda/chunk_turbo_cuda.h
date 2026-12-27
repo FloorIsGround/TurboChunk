@@ -193,7 +193,10 @@ int32_t ct_cuda_device_info(uint8_t* name_buf, size_t name_cap, int32_t* out_sm_
 uint64_t ct_cuda_config_create(const CtGenConfigDesc* cfg, uint32_t max_batch_chunks);
 
 // ABI version handshake checked atomically by `cuda_loader.c` before publishing symbols.
-#define CT_CUDA_ABI_VERSION 2
+#define CT_CUDA_ABI_VERSION 3
+
+// Number of concurrent double-buffered CUDA stream/staging slots per `CtCudaContext`.
+#define CT_CUDA_PIPELINE_SLOTS 2
 
 // Returns the compiled C/CUDA ABI version (`CT_CUDA_ABI_VERSION`).
 int32_t ct_cuda_abi_version(void);
@@ -247,6 +250,42 @@ int32_t ct_cuda_unpack_pinned_chunk(
     uint64_t handle,
     uint32_t chunk_idx,
     uint32_t packed_layers,
+    uint32_t prev_dirty_layers,
+    uint32_t* dst_voxels,
+    size_t dst_voxels_len,
+    uint16_t* dst_biomes,
+    size_t dst_biomes_len,
+    int32_t* out_max_ne
+);
+
+// Non-blocking submit of a per-chunk ragged-packed GPU terrain batch on pipeline `slot`
+// (`0 <= slot < CT_CUDA_PIPELINE_SLOTS`). Each chunk packs ONLY its own `[0..max_ne[i]+1)`
+// active layers into a prefix-summed u8 stream (zero wasted PCIe sky bytes across mixed biomes).
+// Returns 0 immediately after queueing work on `slot`'s CUDA stream, or negative error code.
+int32_t ct_cuda_submit_batch_ragged(
+    uint64_t handle,
+    uint32_t slot,
+    int32_t mode,
+    uint64_t seed,
+    const int32_t* coords_xz,
+    uint32_t count
+);
+
+// Completes metadata sync and ragged u8 PCIe D2H for a batch previously submitted to `slot`.
+// Writes total transferred ragged voxel bytes to `*out_total_packed_bytes` (optional).
+// Returns 0 on success, negative error code on failure.
+int32_t ct_cuda_finish_batch_ragged(
+    uint64_t handle,
+    uint32_t slot,
+    uint64_t* out_total_packed_bytes
+);
+
+// Unpacks one chunk `chunk_idx` from pipeline `slot`'s ragged pinned staging buffers using
+// that chunk's exact per-chunk layer count and byte offset (thread-safe across distinct `chunk_idx`).
+int32_t ct_cuda_unpack_pinned_chunk_slot(
+    uint64_t handle,
+    uint32_t slot,
+    uint32_t chunk_idx,
     uint32_t prev_dirty_layers,
     uint32_t* dst_voxels,
     size_t dst_voxels_len,

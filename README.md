@@ -8,7 +8,7 @@ ChunkTurbo accelerates Marrow's native Blood `worldgen` pipeline (`stage_noise` 
 
 1. **`mods/chunk_turbo_lib/` (`chunk-turbo-lib`, Marrow `Library`, `caps: []`)**
    - Pure-Blood, sandbox-clean (`marrow check --sandbox`: 0 violations), zero steady-state heap allocations (`@budget(max_heap_allocs: 0)` verified on the core generation entrypoints), designed as a bit-exact (`BLAKE3`-identical) drop-in accelerator for supported Marrow `worldgen.GenConfig` pipelines (see Parity & Accuracy below for verified coverage).
-   - Drop-in accelerated stages (`generate_chunk_fast`, `stage_noise_fast`, `stage_surface_fast`, `stage_carve_fast`, `stage_decorate_fast`, `recompute_heightmaps_fast`) plus multi-core (`generate_batch_par`) and shared-border strip (`generate_region_cpu_strip`, `generate_region_par`) schedulers.
+   - Drop-in accelerated stages (`generate_chunk_fast`, `stage_noise_fast`, `stage_surface_fast`, `stage_carve_fast`, `stage_decorate_fast`, `recompute_heightmaps_fast`), multi-core & shared-border strip schedulers (`generate_batch_par`, `generate_region_cpu_strip`, `generate_region_par`), and a **Vessel-complementary multi-player fair compute batch planner** (`plan_multiplayer_dispatch` in `multi_player.blood` — cross-player dedup, stale eviction, velocity lookahead, Deficit Round-Robin fairness, and urgent-CPU vs. bulk micro-batch routing, intentionally avoiding overlap with Vessel `c2me`'s `ChunkStatus` FSM, ticket levels, and halo lock table).
 2. **`mods/chunk_turbo_mod/` (`chunk-turbo`, Marrow `Mod`)**
    - Reference Marrow SDK integration mod hooking `.Init`, `.Shutdown`, `.ServerTick`, `.ChunkGen`, `.ChunkDecorate` (`WorldWrite.write_chunk_sections` streaming all vertical sections with lossless up-to-4096-entry palettes), off-thread `on_terrain_preview` (validated `MTS1` v1 density/biome grids and full multi-section `MCS1` v1 block+biome snapshots), and the `chunk_turbo.gen.v1` IPC service.
    - **Important scope note:** This reference mod targets a managed demo dimension (`DEFAULT_MANAGED_DIM = 2641`) using `worldgen.preset_overworld_demo` (Marrow SDK demo block/biome state IDs). It does **not** directly replace live vanilla Minecraft `26.4.1` Overworld (`dim 0`) generation; doing so requires Marrow to wire `HOOK_CHUNK_NOISE` and bind live server registry block/biome state IDs into `GenConfig`.
@@ -28,12 +28,25 @@ All numbers below are from interleaved **equal-population** batches (**1,024 chu
 | **Overworld `H=384` (`-64..320`)** | 1,732.4 µs (`577/s`) | 161.5 µs (`6,192/s`, **10.73×**) | 15.81 µs (`63,245/s`, **109.6×**) | 14.45 µs (`69,215/s`, **119.9×**) | 7.38 µs (`135,425/s`, **234.6×**) |
 | **Floating Isles `H=128`** | 493.1 µs (`2,028/s`) | 182.7 µs (`5,473/s`, **2.70×**) | 16.98 µs (`58,902/s`, **29.0×**) | 16.09 µs (`62,134/s`, **30.6×**) | 6.50 µs (`153,816/s`, **75.8×**) |
 
+### 16-Player Scattered-World Multi-Stream Benchmark (`Overworld H=384`)
+
+Simulates **16 concurrent players** scattered across distant regions of an `H=384` Overworld (`4` fast elytra flyers enqueued first, `8` scattered/overlapping explorers, `4` stationary builders enqueued last, plus `16` stale teleported requests — `2,336` raw → `16` evicted, `77` deduped → `2,243` unique chunks, planner overhead `~182 µs`), via `bench/multiplayer_bench` in `./tools/run-benchmarks.sh`:
+
+| Strategy (`2,243` unique `H=384` chunks across 16 scattered players) | Throughput | Builder Urgent / p50 / p99 Latency | PCIe D2H Voxels |
+|---|---:|---:|---:|
+| **Naive FIFO CPU 24T** *(no fairness)* | `13.80 µs/chunk` (`72,463/s`) | — / `29.98 ms` / `30.95 ms` | N/A |
+| **Fair DRR + Urgent CPU 24T** | `14.11 µs/chunk` (`70,855/s`) | **`2.33 ms`** / **`5.53 ms`** / **`10.84 ms`** | N/A |
+| **Single-Stream Uniform-Trim CUDA F64** | `23.46 µs/chunk` (`42,629/s`) | — | `75.45 MiB` |
+| **2-Stream Ragged CUDA Exact F64** *(bit-exact)* | **`13.80 µs/chunk`** (`72,470/s`) | **`2.16 ms`** / **`6.82 ms`** / **`12.46 ms`** | **`67.07 MiB`** (`-11.1%` vs uniform, `11.7×` vs raw `u32`) |
+| **2-Stream Ragged CUDA Fast F32** *(experimental)* | **`5.55 µs/chunk`** (`180,079/s`) | **`2.01 ms`** urgent | **`67.07 MiB`** |
+
 ### Parity & Accuracy
 
 - **Verified bit-exact `BLAKE3` parity against stock `worldgen.generate_chunk_full`:**
   - `Turbo CPU 24T` (`generate_batch_par`) and `CUDA Exact F64 (E2E)`: **32/32 chunks per preset** verified in `bench/hybrid_bench` across all three presets (`Overworld H=128`, `Overworld H=384`, `Floating Isles H=128`).
+  - `2-Stream Ragged CUDA Exact F64` (`generate_batches_pipelined`): **32/32 scattered multi-player chunks** + non-zero `air_state = 42` (`8/8`) verified bit-exact `BLAKE3` in `bench/multiplayer_bench`.
   - `Turbo CPU 1T` (`generate_chunk_fast`), `Turbo Strip 1T` (`generate_region_cpu_strip`), and `Turbo RegPar` (`generate_region_par`): **16/16 chunks per preset** verified in `bench/cpu_bench` across all three presets.
-  - **16 unit/integration tests** (`13` in `chunk_turbo_lib` + `3` in `chunk_turbo_mod`, all passing in `./tools/verify-all.sh`) plus CUDA regression checks in `bench/hybrid_bench` covering non-zero `air_state`, floating-point `Interpolate` cancellation, saturated & manually populated non-finite splines, high/low/high strip borders, ores replacing air at `BelowTop(0)`, `StoneDepth { below: true }` (FP64 & FP32), extreme `i32` spiral coordinates, 2D Perlin `NaN` `yo`, lossless `>64`-state section palettes, full `MTS1`/`MCS1` record & section decoding, and strict CUDA error reporting.
+  - **17 unit/integration tests** (`14` in `chunk_turbo_lib` + `3` in `chunk_turbo_mod`, all passing in `./tools/verify-all.sh`) plus CUDA regression checks in `bench/hybrid_bench` and `bench/multiplayer_bench` covering multi-player DRR fairness/dedup/eviction, non-zero `air_state`, floating-point `Interpolate` cancellation, saturated & manually populated non-finite splines, high/low/high strip borders, ores replacing air at `BelowTop(0)`, `StoneDepth { below: true }` (FP64 & FP32), extreme `i32` spiral coordinates, 2D Perlin `NaN` `yo`, lossless `>64`-state section palettes, full `MTS1`/`MCS1` record & section decoding, and strict CUDA error reporting.
 - **CUDA Fast F32 (E2E)** *(experimental)*: **`99.9994%–99.9999%`** exact **pre-decoration terrain** (`stage_noise + stage_surface + stage_carve`) voxel agreement against stock CPU across 32 verified chunks per preset (`Overworld H=128`: `99.9994%`, `Overworld H=384`: `99.9997%`, `Floating Isles H=128`: `99.9999%`).
 - **Hardware & descriptor limits**:
   - On consumer Ada Lovelace GPUs (`RTX 4070 Ti`, 1:64 FP64:FP32 throughput ratio), `CUDA Exact F64` matches or slightly outperforms a 24-thread Ryzen 9 9900X on `1,024`-chunk batches while offloading terrain compute from CPU cores, whereas `CUDA Fast F32` utilizes full-rate FP32 throughput.
@@ -50,12 +63,13 @@ All numbers below are from interleaved **equal-population** batches (**1,024 chu
 - **Fused CUDA GPU Kernels + Compact Palette-Packed Height-Trimmed PCIe D2H (`native/chunk_turbo_cuda/`)**:
   - **Exact FP64 (`--fmad=false`)**: 256-thread block-per-chunk coalesced Noise + Biomes + Surface + Carve with race-free two-phase carving in VRAM.
   - **Fast FP32 (`--use_fast_math`)**: Full-rate FP32 kernel including upward `StoneDepth { below: true }` support and race-free two-phase carving.
-  - **Compact `u8` Palette Packing + Height Trimming + Parallel Pinned Unpack**: Packs active layers `[0 .. max_non_empty_ry]` into 1 byte/voxel before PCIe D2H (shrinking D2H traffic by ~4× from `u32`→`u8` plus ~3× from `H=384` empty-sky trimming, ~12× total on `H=384`) and unpacks directly into per-worker `ChunkWork` buffers across CPU threads.
+  - **Per-Chunk Ragged `u8` Packing + Double-Buffered Async Streams (CUDA ABI v3)**: Prefix-sums each chunk's individual active height `[0 .. max_ne[i]]` on GPU so mixed-elevation players sharing a batch transfer zero wasted sky bytes, while alternating across 2 non-blocking CUDA streams overlaps GPU terrain compute for Batch `k+1` with parallel CPU unpack/decorate/heightmaps for Batch `k`.
+- **Multi-Player Fair Compute Batch Planner (`multi_player.blood`)**: Complements Vessel's `c2me` without duplicating `ChunkStatus` or halo locking — handles stale-ticket eviction, O(N) cross-player deduplication, velocity-predictive priority, Deficit Round-Robin fairness across players, and urgent-CPU vs. bulk-GPU lane splitting.
 
 ## Usage
 
 ```bash
-# 1. Run full Marrow verification (DAG, --sandbox, pack, 16 unit/SimHost/MTS1/MCS1/IPC tests,
+# 1. Run full Marrow verification (DAG, --sandbox, pack, 17 unit/SimHost/MTS1/MCS1/IPC tests,
 #    release .clot fuse, inspect, and 40-run black-box fuzz)
 ./tools/verify-all.sh
 
