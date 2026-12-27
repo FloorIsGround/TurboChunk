@@ -1,0 +1,404 @@
+namespace chunk_turbo_lib
+
+// Multi-Player Fair Compute Batch Planner (`caps: []`, sandbox-clean).
+//
+// Intentionally complementary to scheduler/lock mods like Vessel's `c2me`:
+//   - Does NOT duplicate `ChunkStatus` state machines, ticket levels, or halo locks.
+//   - Sits directly beneath any upstream scheduler (or standalone pre-gen) to turn
+//     multi-player terrain requests into optimal compute batches:
+//       1. Stale-ticket eviction (drops chunks outside every player's active radius).
+//       2. O(1) open-addressed cross-player deduplication (overlapping view circles).
+//       3. Velocity-predictive lookahead priority + unweighted inner urgent radius.
+//       4. Deficit Round-Robin (DRR) fairness across players so fast-flying players
+//          cannot starve stationary/walking players.
+//       5. Heterogeneous lane split: immediate low-latency `urgent_cpu` lane vs.
+//          coalesced cross-player `bulk_batches` (bucketed by `dim` for GPU/multi-core).
+
+/// Active player spatial focus used to score, evict, and fairly batch chunk requests.
+@derive(Copy, Eq)
+pub struct PlayerFocus {
+    /// Unique player identifier (caller-assigned).
+    pub player_id: u32
+    /// Active dimension ID (chunks only match foci in the same dimension).
+    pub dim: i32
+    /// Current player chunk X coordinate.
+    pub cx: i32
+    /// Current player chunk Z coordinate.
+    pub cz: i32
+    /// Player horizontal velocity X in chunks/second (fixed-point * 16 for exact `Eq`/`Copy`).
+    pub vx_q4: i32
+    /// Player horizontal velocity Z in chunks/second (fixed-point * 16).
+    pub vz_q4: i32
+    /// Active Chebyshev view radius in chunks (requests outside all foci are evicted).
+    pub view_radius: u32
+    /// Inner Chebyshev radius routed to the immediate low-latency CPU lane.
+    pub urgent_radius: u32
+}
+
+/// Chunk generation request tagged with dimension, owning player, and computed priority.
+@derive(Copy, Eq)
+pub struct TaggedChunkReq {
+    /// Dimension ID.
+    pub dim: i32
+    /// Chunk X coordinate.
+    pub cx: i32
+    /// Chunk Z coordinate.
+    pub cz: i32
+    /// Player ID credited with highest urgency for this chunk.
+    pub owner_player_id: u32
+    /// Lower is higher priority (velocity-predictive squared distance in Q4 fixed-point).
+    pub priority_score: i64
+    /// True when within at least one player's unweighted `urgent_radius`.
+    pub is_urgent: bool
+}
+
+/// One coalesced single-dimension compute batch ready for `HybridContext` or `PoolTasks`.
+pub struct DimChunkBatch {
+    /// Dimension ID shared by every chunk in this batch.
+    pub dim: i32
+    /// Coalesced chunk requests (DRR-fair across all players in `dim`).
+    pub reqs: Vec<TaggedChunkReq>
+}
+
+/// Output of `plan_multiplayer_dispatch`.
+pub struct DispatchPlan {
+    /// Immediate low-latency chunks within players' `urgent_radius` (round-robin fair).
+    pub urgent_cpu: Vec<TaggedChunkReq>
+    /// Coalesced cross-player bulk micro-batches bucketed by dimension (DRR fair).
+    pub bulk_batches: Vec<DimChunkBatch>
+    /// Duplicate `(dim, cx, cz)` requests collapsed across overlapping players.
+    pub deduped_count: u64
+    /// Out-of-radius stale requests evicted before compute.
+    pub evicted_stale_count: u64
+}
+
+priv fn abs_i64(v: i64) -> u64 {
+    if v < 0i64 { (-v).to_u64() } else { v.to_u64() }
+}
+
+priv fn clamp_i64(v: i64, lo: i64, hi: i64) -> i64 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+priv fn chebyshev_dist(cx1: i32, cz1: i32, cx2: i32, cz2: i32) -> u64 {
+    let dx: u64 = abs_i64(cx1.to_i64() - cx2.to_i64())
+    let dz: u64 = abs_i64(cz1.to_i64() - cz2.to_i64())
+    if dx > dz { dx } else { dz }
+}
+
+/// Velocity-biased priority score (lower = higher priority).
+/// Lookahead shifts the priority center up to 6 chunks ahead along the player's motion vector
+/// (~0.75 s lookahead) without shifting the unweighted `urgent_radius` safety bubble.
+priv fn score_chunk_for_focus(cx: i32, cz: i32, f: PlayerFocus) -> i64 {
+    // Lookahead in Q4 (16 = 1 chunk): clamp(v_q4 * 3 / 4, -96, 96) = +/- 6 chunks max.
+    let lead_x_q4: i64 = clamp_i64((f.vx_q4.to_i64() * 3i64) / 4i64, -96i64, 96i64)
+    let lead_z_q4: i64 = clamp_i64((f.vz_q4.to_i64() * 3i64) / 4i64, -96i64, 96i64)
+    let dx_q4: i64 = (cx.to_i64() - f.cx.to_i64()) * 16i64 - lead_x_q4
+    let dz_q4: i64 = (cz.to_i64() - f.cz.to_i64()) * 16i64 - lead_z_q4
+    // Clamp per-axis magnitude before squaring so score never overflows `i64`.
+    let cdx: i64 = clamp_i64(dx_q4, -1_000_000_000i64, 1_000_000_000i64)
+    let cdz: i64 = clamp_i64(dz_q4, -1_000_000_000i64, 1_000_000_000i64)
+    cdx * cdx + cdz * cdz
+}
+
+@overflow(wrap)
+priv fn hash_dim_chunk(dim: i32, cx: i32, cz: i32) -> u64 {
+    let h: u64 = (dim.to_i64().to_u64() * 0x9E37_79B9_7F4A_7C15u64)
+        ^ (cx.to_i64().to_u64() * 0xBF58_476D_1CE4_E5B9u64)
+        ^ (cz.to_i64().to_u64() * 0x94D0_49BB_1331_11EBu64)
+    h ^ (h >> 30u64)
+}
+
+priv fn req_less(a: TaggedChunkReq, b: TaggedChunkReq) -> bool {
+    if a.priority_score != b.priority_score {
+        return a.priority_score < b.priority_score
+    }
+    if a.cx != b.cx {
+        return a.cx < b.cx
+    }
+    a.cz < b.cz
+}
+
+/// In-place deterministic Shell sort of `items` by `(priority_score, cx, cz)`.
+priv fn sort_reqs_by_priority(mut items: Vec<TaggedChunkReq>) {
+    let n: u64 = items.len()
+    let gap: u64 = n / 2u64
+    while gap > 0u64 {
+        let i: u64 = gap
+        while i < n {
+            let key: TaggedChunkReq = items[i]
+            let j: u64 = i
+            while j >= gap && req_less(key, items[j - gap]) {
+                items[j] = items[j - gap]
+                j -= gap
+            }
+            items[j] = key
+            i += 1u64
+        }
+        gap = gap / 2u64
+    }
+}
+
+/// Generates all candidate `(cx, cz)` coordinates inside `focus.view_radius` for `focus`.
+/// Useful for simulations, benchmarks, and standalone pre-generation.
+pub fn generate_player_window_reqs(focus: PlayerFocus) -> Vec<TaggedChunkReq> {
+    let r: i32 = focus.view_radius.to_i32()
+    let side: u64 = (focus.view_radius.to_u64() * 2u64) + 1u64
+    let out: Vec<TaggedChunkReq> = Vec.with_capacity<TaggedChunkReq>(side * side)
+    let dz: i32 = -r
+    while dz <= r {
+        let dx: i32 = -r
+        while dx <= r {
+            out.push(TaggedChunkReq {
+                dim: focus.dim,
+                cx: focus.cx + dx,
+                cz: focus.cz + dz,
+                owner_player_id: focus.player_id,
+                priority_score: 0i64,
+                is_urgent: false,
+            })
+            dx += 1i32
+        }
+        dz += 1i32
+    }
+    out
+}
+
+/// Plans fair multi-player chunk generation dispatch across arbitrary scattered players
+/// and multiple dimensions:
+///   - Evicts any pending chunk no longer within any active player's `view_radius`.
+///   - Deduplicates overlapping `(dim, cx, cz)` requests in O(N), retaining highest urgency.
+///   - Splits near-player chunks (`<= urgent_radius`) into an immediate round-robin `urgent_cpu` lane.
+///   - Coalesces remaining chunks per dimension into `bulk_batches` (size `<= max_batch`) using
+///     Deficit Round-Robin (`drr_quantum` chunks per player per turn) so fast-flying players
+///     cannot starve stationary or walking players.
+pub fn plan_multiplayer_dispatch(
+    foci: [PlayerFocus],
+    pending: [TaggedChunkReq],
+    max_batch: u32,
+    drr_quantum: u32,
+) -> DispatchPlan {
+    let n_foci: u64 = foci.len()
+    let n_pend: u64 = pending.len()
+    if n_foci == 0u64 || n_pend == 0u64 {
+        return DispatchPlan {
+            urgent_cpu: Vec.new<TaggedChunkReq>(),
+            bulk_batches: Vec.new<DimChunkBatch>(),
+            deduped_count: 0u64,
+            evicted_stale_count: n_pend,
+        }
+    }
+
+    let eff_max_batch: u64 = if max_batch == 0u32 { 256u64 } else { max_batch.to_u64() }
+    let eff_quantum: u64 = if drr_quantum == 0u32 { 4u64 } else { drr_quantum.to_u64() }
+
+    // Open-addressed deduplication table sized to power-of-2 >= 2 * n_pend.
+    let cap: u64 = 16u64
+    while cap < n_pend * 2u64 + 8u64 {
+        cap = cap * 2u64
+    }
+    let mask: u64 = cap - 1u64
+    // Slot stores `idx + 1` into `unique`, or `0` when empty.
+    let table: Vec<u64> = Vec.filled<u64>(cap, 0u64)
+    let unique: Vec<TaggedChunkReq> = Vec.with_capacity<TaggedChunkReq>(n_pend)
+    // Track owning focus index (`0..n_foci`) for each unique request.
+    let unique_owner_idx: Vec<u64> = Vec.with_capacity<u64>(n_pend)
+
+    let deduped: u64 = 0u64
+    let evicted: u64 = 0u64
+
+    let pi: u64 = 0u64
+    while pi < n_pend {
+        let req: TaggedChunkReq = pending[pi]
+        // Evaluate against all active player foci in the same dimension.
+        let best_fi: u64 = n_foci
+        let best_score: i64 = 0x7FFF_FFFF_FFFF_FFFFi64
+        let any_urgent: bool = false
+        let fi: u64 = 0u64
+        while fi < n_foci {
+            let f: PlayerFocus = foci[fi]
+            if f.dim == req.dim {
+                let cdist: u64 = chebyshev_dist(req.cx, req.cz, f.cx, f.cz)
+                if cdist <= f.view_radius.to_u64() {
+                    if cdist <= f.urgent_radius.to_u64() {
+                        any_urgent = true
+                    }
+                    let sc: i64 = score_chunk_for_focus(req.cx, req.cz, f)
+                    if best_fi == n_foci || sc < best_score {
+                        best_fi = fi
+                        best_score = sc
+                    }
+                }
+            }
+            fi += 1u64
+        }
+
+        if best_fi == n_foci {
+            evicted += 1u64
+            pi += 1u64
+            continue
+        }
+
+        let scored: TaggedChunkReq = TaggedChunkReq {
+            dim: req.dim,
+            cx: req.cx,
+            cz: req.cz,
+            owner_player_id: foci[best_fi].player_id,
+            priority_score: best_score,
+            is_urgent: any_urgent,
+        }
+
+        // Probe open-addressed dedup hash table.
+        let slot: u64 = hash_dim_chunk(scored.dim, scored.cx, scored.cz) & mask
+        let inserted: bool = false
+        while !inserted {
+            let cur: u64 = table[slot]
+            if cur == 0u64 {
+                let new_idx: u64 = unique.len()
+                unique.push(scored)
+                unique_owner_idx.push(best_fi)
+                table[slot] = new_idx + 1u64
+                inserted = true
+            } else {
+                let idx: u64 = cur - 1u64
+                let ex: TaggedChunkReq = unique[idx]
+                if ex.dim == scored.dim && ex.cx == scored.cx && ex.cz == scored.cz {
+                    deduped += 1u64
+                    let merged_urgent: bool = ex.is_urgent || scored.is_urgent
+                    if (scored.is_urgent && !ex.is_urgent) || scored.priority_score < ex.priority_score {
+                        unique[idx] = scored
+                        unique_owner_idx[idx] = best_fi
+                    }
+                    unique[idx].is_urgent = merged_urgent
+                    inserted = true
+                } else {
+                    slot = (slot + 1u64) & mask
+                }
+            }
+        }
+        pi += 1u64
+    }
+
+    // Partition surviving unique chunks into per-player urgent and bulk queues.
+    let urgent_queues: Vec<Vec<TaggedChunkReq>> = Vec.with_capacity<Vec<TaggedChunkReq>>(n_foci)
+    let bulk_queues: Vec<Vec<TaggedChunkReq>> = Vec.with_capacity<Vec<TaggedChunkReq>>(n_foci)
+    let q_init: u64 = 0u64
+    while q_init < n_foci {
+        urgent_queues.push(Vec.new<TaggedChunkReq>())
+        bulk_queues.push(Vec.new<TaggedChunkReq>())
+        q_init += 1u64
+    }
+
+    let ui: u64 = 0u64
+    while ui < unique.len() {
+        let item: TaggedChunkReq = unique[ui]
+        let owner_fi: u64 = unique_owner_idx[ui]
+        if item.is_urgent {
+            urgent_queues[owner_fi].push(item)
+        } else {
+            bulk_queues[owner_fi].push(item)
+        }
+        ui += 1u64
+    }
+
+    // Sort each player's urgent & bulk queues by velocity-predictive priority.
+    let s_fi: u64 = 0u64
+    while s_fi < n_foci {
+        sort_reqs_by_priority(mut urgent_queues[s_fi])
+        sort_reqs_by_priority(mut bulk_queues[s_fi])
+        s_fi += 1u64
+    }
+
+    // Build round-robin fair `urgent_cpu` lane (1 urgent chunk per player per pass).
+    let urgent_out: Vec<TaggedChunkReq> = Vec.new<TaggedChunkReq>()
+    let u_cursors: Vec<u64> = Vec.filled<u64>(n_foci, 0u64)
+    let u_progress: bool = true
+    while u_progress {
+        u_progress = false
+        let fi: u64 = 0u64
+        while fi < n_foci {
+            let cur: u64 = u_cursors[fi]
+            if cur < urgent_queues[fi].len() {
+                urgent_out.push(urgent_queues[fi][cur])
+                u_cursors[fi] = cur + 1u64
+                u_progress = true
+            }
+            fi += 1u64
+        }
+    }
+
+    // Collect distinct dimensions present across active foci.
+    let dims: Vec<i32> = Vec.new<i32>()
+    let dfi: u64 = 0u64
+    while dfi < n_foci {
+        let d: i32 = foci[dfi].dim
+        let seen: bool = false
+        let di: u64 = 0u64
+        while di < dims.len() {
+            if dims[di] == d {
+                seen = true
+                break
+            }
+            di += 1u64
+        }
+        if !seen {
+            dims.push(d)
+        }
+        dfi += 1u64
+    }
+
+    // For each dimension, drain bulk queues using Deficit Round-Robin (`eff_quantum` per player/turn)
+    // and slice into single-dimension `DimChunkBatch` micro-batches of size `<= eff_max_batch`.
+    let batches_out: Vec<DimChunkBatch> = Vec.new<DimChunkBatch>()
+    let b_cursors: Vec<u64> = Vec.filled<u64>(n_foci, 0u64)
+    let di: u64 = 0u64
+    while di < dims.len() {
+        let cur_dim: i32 = dims[di]
+        let cur_batch: Vec<TaggedChunkReq> = Vec.with_capacity<TaggedChunkReq>(eff_max_batch)
+        let b_progress: bool = true
+        while b_progress {
+            b_progress = false
+            let fi: u64 = 0u64
+            while fi < n_foci {
+                if foci[fi].dim == cur_dim {
+                    let taken: u64 = 0u64
+                    while taken < eff_quantum && b_cursors[fi] < bulk_queues[fi].len() {
+                        let cur: u64 = b_cursors[fi]
+                        cur_batch.push(bulk_queues[fi][cur])
+                        b_cursors[fi] = cur + 1u64
+                        taken += 1u64
+                        b_progress = true
+                        if cur_batch.len() >= eff_max_batch {
+                            batches_out.push(DimChunkBatch { dim: cur_dim, reqs: move cur_batch })
+                            cur_batch = Vec.with_capacity<TaggedChunkReq>(eff_max_batch)
+                        }
+                    }
+                }
+                fi += 1u64
+            }
+        }
+        if cur_batch.len() > 0u64 {
+            batches_out.push(DimChunkBatch { dim: cur_dim, reqs: move cur_batch })
+        }
+        di += 1u64
+    }
+
+    DispatchPlan {
+        urgent_cpu: move urgent_out,
+        bulk_batches: move batches_out,
+        deduped_count: deduped,
+        evicted_stale_count: evicted,
+    }
+}
+
+/// Extracts plain `ChunkCoord` slices from a `TaggedChunkReq` slice for `HybridContext` / `generate_batch_par`.
+pub fn extract_chunk_coords(reqs: [TaggedChunkReq]) -> Vec<ChunkCoord> {
+    let n: u64 = reqs.len()
+    let out: Vec<ChunkCoord> = Vec.with_capacity<ChunkCoord>(n)
+    let i: u64 = 0u64
+    while i < n {
+        out.push(ChunkCoord { cx: reqs[i].cx, cz: reqs[i].cz })
+        i += 1u64
+    }
+    out
+}

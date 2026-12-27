@@ -375,3 +375,52 @@ test "regression_h1_nonzero_air_state_and_low_perlin_2d_nan_yo_and_extreme_spira
     let ext: Vec<ChunkCoord> = order_chunk_coords_spiral(-2147483640i32, -2147483640i32, 2u32, 2u32, 2147483640i32, 2147483640i32)
     assert ext.len() == 4u64
 }
+
+test "multiplayer_planner_fairness_dedup_eviction_and_urgent_lanes" {
+    // Player 1: fast elytra flyer far east with 200+ pending chunks.
+    // Player 2: stationary builder near origin with 9 pending chunks.
+    // Player 3: walker overlapping Player 2 (tests dedup) + a stale teleported request (tests eviction).
+    let foci: [PlayerFocus; 3] = [
+        PlayerFocus { player_id: 1u32, dim: 0i32, cx: 500i32, cz: 0i32, vx_q4: 128i32, vz_q4: 0i32, view_radius: 6u32, urgent_radius: 1u32 },
+        PlayerFocus { player_id: 2u32, dim: 0i32, cx: 0i32, cz: 0i32, vx_q4: 0i32, vz_q4: 0i32, view_radius: 3u32, urgent_radius: 1u32 },
+        PlayerFocus { player_id: 3u32, dim: 0i32, cx: 2i32, cz: 0i32, vx_q4: 0i32, vz_q4: 0i32, view_radius: 3u32, urgent_radius: 1u32 },
+    ]
+    let pend: Vec<TaggedChunkReq> = Vec.new<TaggedChunkReq>()
+    // Enqueue Player 1's entire window FIRST (would completely starve Player 2 under FIFO!).
+    let w1: Vec<TaggedChunkReq> = generate_player_window_reqs(foci[0u64])
+    let i1: u64 = 0u64
+    while i1 < w1.len() { pend.push(w1[i1]); i1 += 1u64 }
+    let w2: Vec<TaggedChunkReq> = generate_player_window_reqs(foci[1u64])
+    let i2: u64 = 0u64
+    while i2 < w2.len() { pend.push(w2[i2]); i2 += 1u64 }
+    let w3: Vec<TaggedChunkReq> = generate_player_window_reqs(foci[2u64])
+    let i3: u64 = 0u64
+    while i3 < w3.len() { pend.push(w3[i3]); i3 += 1u64 }
+    // Add 2 stale out-of-range chunks (e.g., from a player who teleported away).
+    pend.push(TaggedChunkReq { dim: 0i32, cx: -999i32, cz: -999i32, owner_player_id: 2u32, priority_score: 0i64, is_urgent: false })
+    pend.push(TaggedChunkReq { dim: -1i32, cx: 0i32, cz: 0i32, owner_player_id: 2u32, priority_score: 0i64, is_urgent: false })
+
+    let plan: DispatchPlan = plan_multiplayer_dispatch(foci, pend.view_of(), 64u32, 4u32)
+    assert plan.evicted_stale_count == 2u64
+    // Player 2 ([-3..3]) and Player 3 ([-1..5]) overlap on x in [-1..3] x z in [-3..3] = 5*7 = 35 chunks!
+    assert plan.deduped_count == 35u64
+    // Urgent lane must serve Player 1, Player 2, and Player 3 in strict round-robin!
+    assert plan.urgent_cpu.len() >= 18u64
+    assert plan.urgent_cpu[0u64].owner_player_id == 1u32
+    assert plan.urgent_cpu[1u64].owner_player_id == 2u32
+    assert plan.urgent_cpu[2u64].owner_player_id == 3u32
+    // First bulk batch (size <= 64) must contain chunks from ALL 3 players (no starvation of Player 2/3!).
+    assert plan.bulk_batches.len() >= 2u64
+    let b0: [TaggedChunkReq] = plan.bulk_batches[0u64].reqs.view_of()
+    let has_p1: bool = false
+    let has_p2: bool = false
+    let has_p3: bool = false
+    let k: u64 = 0u64
+    while k < b0.len() {
+        if b0[k].owner_player_id == 1u32 { has_p1 = true }
+        if b0[k].owner_player_id == 2u32 { has_p2 = true }
+        if b0[k].owner_player_id == 3u32 { has_p3 = true }
+        k += 1u64
+    }
+    assert has_p1 && has_p2 && has_p3
+}

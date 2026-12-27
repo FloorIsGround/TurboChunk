@@ -5,7 +5,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define CT_EXPECTED_CUDA_ABI_VERSION 2
+#define CT_EXPECTED_CUDA_ABI_VERSION 3
 
 typedef int32_t (*fn_abi_version_t)(void);
 typedef int32_t (*fn_available_t)(void);
@@ -24,6 +24,16 @@ typedef int32_t (*fn_unpack_pinned_chunk_t)(
     uint64_t, uint32_t, uint32_t, uint32_t,
     uint32_t*, size_t, uint16_t*, size_t, int32_t*
 );
+typedef int32_t (*fn_submit_batch_ragged_t)(
+    uint64_t, uint32_t, int32_t, uint64_t, const int32_t*, uint32_t
+);
+typedef int32_t (*fn_finish_batch_ragged_t)(
+    uint64_t, uint32_t, uint64_t*
+);
+typedef int32_t (*fn_unpack_pinned_chunk_slot_t)(
+    uint64_t, uint32_t, uint32_t, uint32_t,
+    uint32_t*, size_t, uint16_t*, size_t, int32_t*
+);
 
 static pthread_once_t g_load_once = PTHREAD_ONCE_INIT;
 static void* g_cuda_so = NULL;
@@ -35,6 +45,9 @@ static fn_config_destroy_t g_config_destroy = NULL;
 static fn_generate_batch_t g_generate_batch = NULL;
 static fn_generate_batch_compact_t g_generate_batch_compact = NULL;
 static fn_unpack_pinned_chunk_t g_unpack_pinned_chunk = NULL;
+static fn_submit_batch_ragged_t g_submit_batch_ragged = NULL;
+static fn_finish_batch_ragged_t g_finish_batch_ragged = NULL;
+static fn_unpack_pinned_chunk_slot_t g_unpack_pinned_chunk_slot = NULL;
 
 static void ct_load_impl(void) {
     const char* disable = getenv("CHUNK_TURBO_DISABLE_CUDA");
@@ -65,9 +78,13 @@ static void ct_load_impl(void) {
     fn_generate_batch_t f_gen = (fn_generate_batch_t)dlsym(g_cuda_so, "ct_cuda_generate_batch");
     fn_generate_batch_compact_t f_gen_c = (fn_generate_batch_compact_t)dlsym(g_cuda_so, "ct_cuda_generate_batch_compact");
     fn_unpack_pinned_chunk_t f_unpack = (fn_unpack_pinned_chunk_t)dlsym(g_cuda_so, "ct_cuda_unpack_pinned_chunk");
+    fn_submit_batch_ragged_t f_sub_r = (fn_submit_batch_ragged_t)dlsym(g_cuda_so, "ct_cuda_submit_batch_ragged");
+    fn_finish_batch_ragged_t f_fin_r = (fn_finish_batch_ragged_t)dlsym(g_cuda_so, "ct_cuda_finish_batch_ragged");
+    fn_unpack_pinned_chunk_slot_t f_unp_s = (fn_unpack_pinned_chunk_slot_t)dlsym(g_cuda_so, "ct_cuda_unpack_pinned_chunk_slot");
 
     // Validate the complete ABI atomically before publishing any symbol.
-    if (!f_avail || !f_info || !f_create || !f_destroy || !f_gen || !f_gen_c || !f_unpack) {
+    if (!f_avail || !f_info || !f_create || !f_destroy || !f_gen || !f_gen_c || !f_unpack
+        || !f_sub_r || !f_fin_r || !f_unp_s) {
         dlclose(g_cuda_so);
         g_cuda_so = NULL;
         return;
@@ -79,6 +96,9 @@ static void ct_load_impl(void) {
     g_generate_batch = f_gen;
     g_generate_batch_compact = f_gen_c;
     g_unpack_pinned_chunk = f_unpack;
+    g_submit_batch_ragged = f_sub_r;
+    g_finish_batch_ragged = f_fin_r;
+    g_unpack_pinned_chunk_slot = f_unp_s;
     g_abi_ready = 1;
 }
 
@@ -157,6 +177,45 @@ int32_t ct_shim_unpack_pinned_chunk(
     if (!g_abi_ready) return -99;
     return g_unpack_pinned_chunk(
         handle, chunk_idx, packed_layers, prev_dirty_layers,
+        dst_voxels, dst_voxels_len, dst_biomes, dst_biomes_len, out_max_ne
+    );
+}
+
+int32_t ct_shim_submit_batch_ragged(
+    uint64_t handle,
+    uint32_t slot,
+    int32_t mode,
+    uint64_t seed,
+    const int32_t* coords_xz,
+    uint32_t count
+) {
+    if (!g_abi_ready) return -99;
+    return g_submit_batch_ragged(handle, slot, mode, seed, coords_xz, count);
+}
+
+int32_t ct_shim_finish_batch_ragged(
+    uint64_t handle,
+    uint32_t slot,
+    uint64_t* out_total_packed_bytes
+) {
+    if (!g_abi_ready) return -99;
+    return g_finish_batch_ragged(handle, slot, out_total_packed_bytes);
+}
+
+int32_t ct_shim_unpack_pinned_chunk_slot(
+    uint64_t handle,
+    uint32_t slot,
+    uint32_t chunk_idx,
+    uint32_t prev_dirty_layers,
+    uint32_t* dst_voxels,
+    size_t dst_voxels_len,
+    uint16_t* dst_biomes,
+    size_t dst_biomes_len,
+    int32_t* out_max_ne
+) {
+    if (!g_abi_ready) return -99;
+    return g_unpack_pinned_chunk_slot(
+        handle, slot, chunk_idx, prev_dirty_layers,
         dst_voxels, dst_voxels_len, dst_biomes, dst_biomes_len, out_max_ne
     );
 }

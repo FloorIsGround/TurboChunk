@@ -11,8 +11,10 @@ namespace chunk_turbo_lib
 // - `pipeline_fast.blood`: compiled `GenConfig` analysis, sign-homogeneous 4x4x4
 //   trilinear fill, depth-invariant biome quarts, 16-wide cache-line surface and
 //   heightmap sweeps, height-culled carver, and fast decoration.
-// - `batch_scheduler.blood`: shared-border region lattice caching, C2ME-style
-//   focus-ring priority ordering, and `std.tasks` multi-core parallel batches.
+// - `batch_scheduler.blood`: shared-border region lattice caching, focus-ring
+//   priority ordering, and `std.tasks` multi-core parallel batches.
+// - `multi_player.blood`: multi-focus fair DRR compute batch planner, stale
+//   request eviction, cross-player deduplication, and urgent/bulk lane routing.
 
 /// Library contract version.
 pub const CHUNK_TURBO_VERSION: u32 = 1u32

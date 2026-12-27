@@ -1,0 +1,414 @@
+namespace chunk_turbo_mp_bench
+
+// 16-Player Scattered-World Benchmark:
+//   Compares:
+//     1. Naive FIFO Multi-Core CPU (elytra flyers starve stationary builders)
+//     2. Fair DRR + Urgent-Lane Multi-Core CPU (`plan_multiplayer_dispatch`)
+//     3. Single-Stream Uniform-Trim CUDA Exact F64 (`generate_batch_full`)
+//     4. Double-Buffered Async Ragged CUDA Exact F64 (`generate_batches_pipelined`)
+//     5. Double-Buffered Async Ragged CUDA Fast  F32 (`generate_batches_pipelined`)
+//   Measures per-player p50/p99 latency, builder starvation mitigation, exact ragged PCIe
+//   D2H byte savings across mixed-elevation players, total throughput, and BLAKE3 parity.
+
+priv fn println(s: str) needs { std.sys.Stdio } {
+    let _ = try { std.sys.Stdio.write_out("${s}\n")?; true } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn digests_eq(a: [u8; 32], b: [u8; 32]) -> bool {
+    let i: u64 = 0u64
+    while i < 32u64 {
+        if a[i] != b[i] { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv fn sort_u64(mut v: Vec<u64>) {
+    let n: u64 = v.len()
+    let gap: u64 = n / 2u64
+    while gap > 0u64 {
+        let i: u64 = gap
+        while i < n {
+            let key: u64 = v[i]
+            let j: u64 = i
+            while j >= gap && key < v[j - gap] {
+                v[j] = v[j - gap]
+                j -= gap
+            }
+            v[j] = key
+            i += 1u64
+        }
+        gap = gap / 2u64
+    }
+}
+
+priv fn pct_ms(sorted_ns: [u64], pct_num: u64, pct_den: u64) -> f64 {
+    let n: u64 = sorted_ns.len()
+    if n == 0u64 { return 0.0f64 }
+    let idx: u64 = (n * pct_num) / pct_den
+    let clamped: u64 = if idx >= n { n - 1u64 } else { idx }
+    sorted_ns[clamped].to_f64() / 1_000_000.0f64
+}
+
+priv fn xor_digests_sink(results: [chunk_turbo_lib.ChunkResultDigest]) -> u64 {
+    let acc: u64 = 0u64
+    let i: u64 = 0u64
+    while i < results.len() {
+        acc = acc ^ results[i].heightmap_checksum ^ results[i].active_height_layers.to_u64()
+        i += 1u64
+    }
+    acc
+}
+
+/// Builds a realistic 16-player scattered-world request workload on Overworld H=384:
+///   - Players 0..3:  4 fast elytra flyers far apart (`view_radius=8`, enqueued FIRST)
+///   - Players 4..11: 8 scattered explorers (`view_radius=5`, players 10 & 11 overlap for dedup)
+///   - Players 12..15: 4 stationary builders (`view_radius=3`, enqueued LAST — worst case for FIFO!)
+///   - Plus 16 stale out-of-range teleported chunks (evicted before compute).
+priv fn build_16_player_scenario() -> (Vec<chunk_turbo_lib.PlayerFocus>, Vec<chunk_turbo_lib.TaggedChunkReq>) {
+    let foci: Vec<chunk_turbo_lib.PlayerFocus> = Vec.with_capacity<chunk_turbo_lib.PlayerFocus>(16u64)
+
+    // 4 fast elytra flyers in 4 distant quadrants.
+    foci.push(chunk_turbo_lib.PlayerFocus { player_id: 0u32, dim: 0i32, cx: 400i32, cz: 400i32, vx_q4: 128i32, vz_q4: 32i32, view_radius: 8u32, urgent_radius: 1u32 })
+    foci.push(chunk_turbo_lib.PlayerFocus { player_id: 1u32, dim: 0i32, cx: -400i32, cz: 400i32, vx_q4: -128i32, vz_q4: 0i32, view_radius: 8u32, urgent_radius: 1u32 })
+    foci.push(chunk_turbo_lib.PlayerFocus { player_id: 2u32, dim: 0i32, cx: 400i32, cz: -400i32, vx_q4: 0i32, vz_q4: -128i32, view_radius: 8u32, urgent_radius: 1u32 })
+    foci.push(chunk_turbo_lib.PlayerFocus { player_id: 3u32, dim: 0i32, cx: -400i32, cz: -400i32, vx_q4: -96i32, vz_q4: -96i32, view_radius: 8u32, urgent_radius: 1u32 })
+
+    // 8 explorers scattered widely (players 10 & 11 overlap by 3 chunks to exercise dedup).
+    foci.push(chunk_turbo_lib.PlayerFocus { player_id: 4u32, dim: 0i32, cx: 120i32, cz: -80i32, vx_q4: 32i32, vz_q4: 16i32, view_radius: 5u32, urgent_radius: 1u32 })
+    foci.push(chunk_turbo_lib.PlayerFocus { player_id: 5u32, dim: 0i32, cx: -150i32, cz: 90i32, vx_q4: -24i32, vz_q4: 24i32, view_radius: 5u32, urgent_radius: 1u32 })
+    foci.push(chunk_turbo_lib.PlayerFocus { player_id: 6u32, dim: 0i32, cx: 210i32, cz: 190i32, vx_q4: 16i32, vz_q4: -32i32, view_radius: 5u32, urgent_radius: 1u32 })
+    foci.push(chunk_turbo_lib.PlayerFocus { player_id: 7u32, dim: 0i32, cx: -220i32, cz: -170i32, vx_q4: 0i32, vz_q4: 32i32, view_radius: 5u32, urgent_radius: 1u32 })
+    foci.push(chunk_turbo_lib.PlayerFocus { player_id: 8u32, dim: 0i32, cx: 310i32, cz: 10i32, vx_q4: 24i32, vz_q4: 0i32, view_radius: 5u32, urgent_radius: 1u32 })
+    foci.push(chunk_turbo_lib.PlayerFocus { player_id: 9u32, dim: 0i32, cx: -310i32, cz: 20i32, vx_q4: -16i32, vz_q4: -16i32, view_radius: 5u32, urgent_radius: 1u32 })
+    foci.push(chunk_turbo_lib.PlayerFocus { player_id: 10u32, dim: 0i32, cx: 60i32, cz: 60i32, vx_q4: 16i32, vz_q4: 0i32, view_radius: 5u32, urgent_radius: 1u32 })
+    foci.push(chunk_turbo_lib.PlayerFocus { player_id: 11u32, dim: 0i32, cx: 64i32, cz: 60i32, vx_q4: -16i32, vz_q4: 0i32, view_radius: 5u32, urgent_radius: 1u32 })
+
+    // 4 stationary builders (enqueued LAST — classic starvation victims under FIFO!).
+    foci.push(chunk_turbo_lib.PlayerFocus { player_id: 12u32, dim: 0i32, cx: 0i32, cz: 0i32, vx_q4: 0i32, vz_q4: 0i32, view_radius: 3u32, urgent_radius: 1u32 })
+    foci.push(chunk_turbo_lib.PlayerFocus { player_id: 13u32, dim: 0i32, cx: -50i32, cz: -50i32, vx_q4: 0i32, vz_q4: 0i32, view_radius: 3u32, urgent_radius: 1u32 })
+    foci.push(chunk_turbo_lib.PlayerFocus { player_id: 14u32, dim: 0i32, cx: 50i32, cz: -50i32, vx_q4: 0i32, vz_q4: 0i32, view_radius: 3u32, urgent_radius: 1u32 })
+    foci.push(chunk_turbo_lib.PlayerFocus { player_id: 15u32, dim: 0i32, cx: -50i32, cz: 50i32, vx_q4: 0i32, vz_q4: 0i32, view_radius: 3u32, urgent_radius: 1u32 })
+
+    let pend: Vec<chunk_turbo_lib.TaggedChunkReq> = Vec.with_capacity<chunk_turbo_lib.TaggedChunkReq>(2600u64)
+    let p: u64 = 0u64
+    while p < foci.len() {
+        let w: Vec<chunk_turbo_lib.TaggedChunkReq> = chunk_turbo_lib.generate_player_window_reqs(foci[p])
+        let k: u64 = 0u64
+        while k < w.len() {
+            pend.push(w[k])
+            k += 1u64
+        }
+        p += 1u64
+    }
+    // Append 16 stale teleported requests.
+    let st: i32 = 0i32
+    while st < 16i32 {
+        pend.push(chunk_turbo_lib.TaggedChunkReq {
+            dim: 0i32, cx: 5000i32 + st, cz: -5000i32, owner_player_id: 0u32, priority_score: 0i64, is_urgent: false,
+        })
+        st += 1i32
+    }
+    (move foci, move pend)
+}
+
+pub fn main() {
+    provide { std.sys.Host, std.tasks.PoolTasks, chunk_turbo_gpu.CudaShim } {
+        if chunk_turbo_gpu.cuda_device_info() is .Some(info) {
+            println("CUDA GPU detected: ${info.name} (${info.sm_count} SMs, ${info.vram_mb} MiB VRAM)")
+        } else {
+            println("No CUDA GPU detected; running CPU-only multi-player benchmark.")
+        }
+
+        let seed: u64 = 0x51F02026CAFEBEEFu64
+        let cfg_ref: worldgen.GenConfig = worldgen.preset_overworld_demo(seed)
+        cfg_ref.min_y = -64i16
+        cfg_ref.height = 384u16
+
+        let cfg_ctx: worldgen.GenConfig = worldgen.preset_overworld_demo(seed)
+        cfg_ctx.min_y = -64i16
+        cfg_ctx.height = 384u16
+
+        let (foci, raw_pend): (Vec<chunk_turbo_lib.PlayerFocus>, Vec<chunk_turbo_lib.TaggedChunkReq>) = build_16_player_scenario()
+
+        // 1. Plan fair multi-player dispatch (urgent CPU lane + DRR micro-batches of 128 chunks).
+        let t_plan0: u64 = std.perf.now_ns()
+        let plan: chunk_turbo_lib.DispatchPlan = chunk_turbo_lib.plan_multiplayer_dispatch(
+            foci.view_of(), raw_pend.view_of(), 128u32, 4u32,
+        )
+        let t_plan1: u64 = std.perf.now_ns()
+        let plan_us: f64 = (t_plan1 - t_plan0).to_f64() / 1000.0f64
+
+        // Flatten bulk batches into `(bulk_coords, bulk_owners, bulk_sizes)` for pipelined execution.
+        let urgent_coords: Vec<chunk_turbo_lib.ChunkCoord> = chunk_turbo_lib.extract_chunk_coords(plan.urgent_cpu.view_of())
+        let bulk_coords: Vec<chunk_turbo_lib.ChunkCoord> = Vec.new<chunk_turbo_lib.ChunkCoord>()
+        let bulk_owners: Vec<u32> = Vec.new<u32>()
+        let bulk_sizes: Vec<u32> = Vec.with_capacity<u32>(plan.bulk_batches.len())
+        let bi: u64 = 0u64
+        while bi < plan.bulk_batches.len() {
+            let b_reqs: [chunk_turbo_lib.TaggedChunkReq] = plan.bulk_batches[bi].reqs.view_of()
+            bulk_sizes.push(b_reqs.len().to_u32())
+            let k: u64 = 0u64
+            while k < b_reqs.len() {
+                bulk_coords.push(chunk_turbo_lib.ChunkCoord { cx: b_reqs[k].cx, cz: b_reqs[k].cz })
+                bulk_owners.push(b_reqs[k].owner_player_id)
+                k += 1u64
+            }
+            bi += 1u64
+        }
+        let total_unique: u64 = urgent_coords.len() + bulk_coords.len()
+
+        // Build naive FIFO order (all unique chunks in raw player-enqueue order: flyers -> explorers -> builders!)
+        let fifo_coords: Vec<chunk_turbo_lib.ChunkCoord> = Vec.with_capacity<chunk_turbo_lib.ChunkCoord>(total_unique)
+        let fifo_owners: Vec<u32> = Vec.with_capacity<u32>(total_unique)
+        let fifo_sizes: Vec<u32> = Vec.new<u32>()
+        let p_id: u32 = 0u32
+        while p_id < 16u32 {
+            let u: u64 = 0u64
+            while u < plan.urgent_cpu.len() {
+                if plan.urgent_cpu[u].owner_player_id == p_id {
+                    fifo_coords.push(chunk_turbo_lib.ChunkCoord { cx: plan.urgent_cpu[u].cx, cz: plan.urgent_cpu[u].cz })
+                    fifo_owners.push(p_id)
+                }
+                u += 1u64
+            }
+            let m: u64 = 0u64
+            while m < bulk_coords.len() {
+                if bulk_owners[m] == p_id {
+                    fifo_coords.push(bulk_coords[m])
+                    fifo_owners.push(p_id)
+                }
+                m += 1u64
+            }
+            p_id += 1u32
+        }
+        let rem_f: u64 = fifo_coords.len()
+        while rem_f > 0u64 {
+            let take: u64 = if rem_f > 128u64 { 128u64 } else { rem_f }
+            fifo_sizes.push(take.to_u32())
+            rem_f -= take
+        }
+
+        println("=== 16-Player Scattered Overworld H=384 (-64..320) ===")
+        println("  Raw requests=${raw_pend.len()} | Evicted stale=${plan.evicted_stale_count} | Deduped=${plan.deduped_count} | Unique=${total_unique}")
+        println("  Planner time=${plan_us} us | Urgent CPU lane=${urgent_coords.len()} chunks | Bulk batches=${bulk_sizes.len()} (<=128 chunks each)")
+
+        let ctx: chunk_turbo_gpu.HybridContext = chunk_turbo_gpu.HybridContext.new(move cfg_ctx, 256u32)
+
+        // 2. Verify 32/32 bit-exact BLAKE3 parity on double-buffered ragged CUDA FP64 + CPU Multi!
+        let v_n: u64 = if bulk_coords.len() < 32u64 { bulk_coords.len() } else { 32u64 }
+        let v_sizes: [u32; 2] = [16u32, (v_n - 16u64).to_u32()]
+        let ref_w: worldgen.ChunkWork = worldgen.ChunkWork.new(cfg_ref.min_y, cfg_ref.height)
+        let ref_digs: Vec<[u8; 32]> = Vec.with_capacity<[u8; 32]>(v_n)
+        let vi: u64 = 0u64
+        while vi < v_n {
+            ref_w.reset(bulk_coords[vi].cx, bulk_coords[vi].cz, seed)
+            worldgen.generate_chunk_full(mut ref_w, cfg_ref)
+            ref_digs.push(ref_w.blake3_digest())
+            vi += 1u64
+        }
+        let v_cpu: chunk_turbo_gpu.PipelinedRunResult = ctx.generate_batches_pipelined(
+            seed, bulk_coords.view_of()[0u64..v_n], v_sizes, .CpuMulti, true,
+        )
+        assert v_cpu.error_code == 0i32 && v_cpu.results.len() == v_n
+        let ci: u64 = 0u64
+        while ci < v_n {
+            assert digests_eq(ref_digs[ci], v_cpu.results[ci].digest)
+            ci += 1u64
+        }
+        if ctx.has_cuda() {
+            let v_gpu: chunk_turbo_gpu.PipelinedRunResult = ctx.generate_batches_pipelined(
+                seed, bulk_coords.view_of()[0u64..v_n], v_sizes, .CudaExactF64, true,
+            )
+            assert v_gpu.error_code == 0i32 && v_gpu.actual_backend == .CudaExactF64 && v_gpu.results.len() == v_n
+            let gi: u64 = 0u64
+            while gi < v_n {
+                assert digests_eq(ref_digs[gi], v_gpu.results[gi].digest)
+                gi += 1u64
+            }
+            // Also verify ragged non-zero air_state=42 on double-buffered pipeline!
+            let cfg_nz: worldgen.GenConfig = worldgen.preset_overworld_demo(seed)
+            cfg_nz.air_state = 42u32
+            let cfg_nz_ref: worldgen.GenConfig = worldgen.preset_overworld_demo(seed)
+            cfg_nz_ref.air_state = 42u32
+            let ctx_nz: chunk_turbo_gpu.HybridContext = chunk_turbo_gpu.HybridContext.new(move cfg_nz, 16u32)
+            let nz_sz: [u32; 2] = [4u32, 4u32]
+            let nz_res: chunk_turbo_gpu.PipelinedRunResult = ctx_nz.generate_batches_pipelined(
+                seed, bulk_coords.view_of()[0u64..8u64], nz_sz, .CudaExactF64, true,
+            )
+            assert nz_res.error_code == 0i32 && nz_res.results.len() == 8u64
+            let nw: worldgen.ChunkWork = worldgen.ChunkWork.new(cfg_nz_ref.min_y, cfg_nz_ref.height)
+            let nk: u64 = 0u64
+            while nk < 8u64 {
+                nw.reset(bulk_coords[nk].cx, bulk_coords[nk].cz, seed)
+                worldgen.generate_chunk_full(mut nw, cfg_nz_ref)
+                assert digests_eq(nw.blake3_digest(), nz_res.results[nk].digest)
+                nk += 1u64
+            }
+            ctx_nz.close()
+            println("  Parity: CPU_Multi BLAKE3=${v_n}/${v_n} | Pipelined_Ragged_CUDA_F64 BLAKE3=${v_n}/${v_n} | Ragged air_state=42: PASS")
+        } else {
+            println("  Parity: CPU_Multi BLAKE3=${v_n}/${v_n} | CUDA=N/A")
+        }
+
+        // 3. Warmup once.
+        let _w_cpu: chunk_turbo_gpu.PipelinedRunResult = ctx.generate_batches_pipelined(
+            seed, bulk_coords.view_of(), bulk_sizes.view_of(), .CpuMulti, false,
+        )
+        if ctx.has_cuda() {
+            let _w_g64: chunk_turbo_gpu.PipelinedRunResult = ctx.generate_batches_pipelined(
+                seed, bulk_coords.view_of(), bulk_sizes.view_of(), .CudaExactF64, false,
+            )
+            let _w_g32: chunk_turbo_gpu.PipelinedRunResult = ctx.generate_batches_pipelined(
+                seed, bulk_coords.view_of(), bulk_sizes.view_of(), .CudaFastF32, false,
+            )
+        }
+
+        // 4. Timed runs: compare FIFO CPU vs Fair DRR CPU vs Single-Stream CUDA F64 vs Double-Buffered Ragged CUDA F64/F32!
+        let sink: u64 = 0u64
+
+        // (A) Naive FIFO CPU 24T (measures builder starvation!)
+        let t_fifo0: u64 = std.perf.now_ns()
+        let r_fifo: chunk_turbo_gpu.PipelinedRunResult = ctx.generate_batches_pipelined(
+            seed, fifo_coords.view_of(), fifo_sizes.view_of(), .CpuMulti, false,
+        )
+        let t_fifo1: u64 = std.perf.now_ns()
+        sink = sink ^ xor_digests_sink(r_fifo.results.view_of())
+        let fifo_builder_lat: Vec<u64> = Vec.new<u64>()
+        let f_off: u64 = 0u64
+        let fb: u64 = 0u64
+        while fb < fifo_sizes.len() {
+            let dt: u64 = r_fifo.batch_completion_ns[fb] - t_fifo0
+            let k: u64 = 0u64
+            while k < fifo_sizes[fb].to_u64() {
+                if fifo_owners[f_off + k] >= 12u32 {
+                    fifo_builder_lat.push(dt)
+                }
+                k += 1u64
+            }
+            f_off += fifo_sizes[fb].to_u64()
+            fb += 1u64
+        }
+        sort_u64(mut fifo_builder_lat)
+        let fifo_us: f64 = (t_fifo1 - t_fifo0).to_f64() / (total_unique.to_f64() * 1000.0f64)
+        println("  Naive FIFO CPU 24T        : ${fifo_us} us/chunk (${1000000.0f64 / fifo_us} chunks/s) | Builder p50=${pct_ms(fifo_builder_lat.view_of(), 50u64, 100u64)} ms, p99=${pct_ms(fifo_builder_lat.view_of(), 99u64, 100u64)} ms")
+
+        // (B) Fair DRR + Urgent-Lane CPU 24T
+        let t_fair0: u64 = std.perf.now_ns()
+        let u_cpu_res: chunk_turbo_gpu.BatchRunResult = ctx.generate_batch_full(seed, urgent_coords.view_of(), .CpuMulti, false)
+        let t_urg_done_cpu: u64 = std.perf.now_ns()
+        let b_cpu_res: chunk_turbo_gpu.PipelinedRunResult = ctx.generate_batches_pipelined(
+            seed, bulk_coords.view_of(), bulk_sizes.view_of(), .CpuMulti, false,
+        )
+        let t_fair1: u64 = std.perf.now_ns()
+        sink = sink ^ xor_digests_sink(u_cpu_res.results.view_of()) ^ xor_digests_sink(b_cpu_res.results.view_of())
+        let fair_builder_lat: Vec<u64> = Vec.new<u64>()
+        let ui: u64 = 0u64
+        while ui < plan.urgent_cpu.len() {
+            if plan.urgent_cpu[ui].owner_player_id >= 12u32 {
+                fair_builder_lat.push(t_urg_done_cpu - t_fair0)
+            }
+            ui += 1u64
+        }
+        let b_off: u64 = 0u64
+        let bb: u64 = 0u64
+        while bb < bulk_sizes.len() {
+            let dt: u64 = b_cpu_res.batch_completion_ns[bb] - t_fair0
+            let k: u64 = 0u64
+            while k < bulk_sizes[bb].to_u64() {
+                if bulk_owners[b_off + k] >= 12u32 {
+                    fair_builder_lat.push(dt)
+                }
+                k += 1u64
+            }
+            b_off += bulk_sizes[bb].to_u64()
+            bb += 1u64
+        }
+        sort_u64(mut fair_builder_lat)
+        let fair_us: f64 = (t_fair1 - t_fair0).to_f64() / (total_unique.to_f64() * 1000.0f64)
+        println("  Fair DRR + Urgent CPU 24T : ${fair_us} us/chunk (${1000000.0f64 / fair_us} chunks/s) | Builder urgent=${(t_urg_done_cpu - t_fair0).to_f64() / 1_000_000.0f64} ms, p50=${pct_ms(fair_builder_lat.view_of(), 50u64, 100u64)} ms, p99=${pct_ms(fair_builder_lat.view_of(), 99u64, 100u64)} ms")
+
+        if ctx.has_cuda() {
+            // (C) Single-Stream Uniform-Trim CUDA F64 (baseline before double-buffering + ragged packing)
+            let t_s0: u64 = std.perf.now_ns()
+            let u_s: chunk_turbo_gpu.BatchRunResult = ctx.generate_batch_full(seed, urgent_coords.view_of(), .CpuMulti, false)
+            sink = sink ^ xor_digests_sink(u_s.results.view_of())
+            let uniform_bytes: u64 = 0u64
+            let s_off: u64 = 0u64
+            let sb: u64 = 0u64
+            while sb < bulk_sizes.len() {
+                let sz: u64 = bulk_sizes[sb].to_u64()
+                let sr: chunk_turbo_gpu.BatchRunResult = ctx.generate_batch_full(seed, bulk_coords.view_of()[s_off..(s_off + sz)], .CudaExactF64, false)
+                assert sr.error_code == 0i32 && sr.actual_backend == .CudaExactF64
+                sink = sink ^ xor_digests_sink(sr.results.view_of())
+                // Compute uniform batch-max u8 bytes for exact comparison against ragged bytes.
+                let bmax_lay: u32 = 0u32
+                let k: u64 = 0u64
+                while k < sr.results.len() {
+                    if sr.results[k].active_height_layers > bmax_lay { bmax_lay = sr.results[k].active_height_layers }
+                    k += 1u64
+                }
+                uniform_bytes += sz * bmax_lay.to_u64() * 256u64
+                s_off += sz
+                sb += 1u64
+            }
+            let t_s1: u64 = std.perf.now_ns()
+            let sync_us: f64 = (t_s1 - t_s0).to_f64() / (total_unique.to_f64() * 1000.0f64)
+            println("  Single-Stream CUDA F64    : ${sync_us} us/chunk (${1000000.0f64 / sync_us} chunks/s) | Uniform D2H=${uniform_bytes.to_f64() / 1_048_576.0f64} MiB")
+
+            // (D) Double-Buffered Async Ragged CUDA Exact F64 (urgent on CPU + bulk overlapped on 2 streams!)
+            let t_p64_0: u64 = std.perf.now_ns()
+            let u_p64: chunk_turbo_gpu.BatchRunResult = ctx.generate_batch_full(seed, urgent_coords.view_of(), .CpuMulti, false)
+            let t_urg_done_64: u64 = std.perf.now_ns()
+            let p64: chunk_turbo_gpu.PipelinedRunResult = ctx.generate_batches_pipelined(
+                seed, bulk_coords.view_of(), bulk_sizes.view_of(), .CudaExactF64, false,
+            )
+            let t_p64_1: u64 = std.perf.now_ns()
+            assert p64.error_code == 0i32 && p64.actual_backend == .CudaExactF64
+            sink = sink ^ xor_digests_sink(u_p64.results.view_of()) ^ xor_digests_sink(p64.results.view_of())
+
+            let g64_builder_lat: Vec<u64> = Vec.new<u64>()
+            let ui64: u64 = 0u64
+            while ui64 < plan.urgent_cpu.len() {
+                if plan.urgent_cpu[ui64].owner_player_id >= 12u32 { g64_builder_lat.push(t_urg_done_64 - t_p64_0) }
+                ui64 += 1u64
+            }
+            let o64: u64 = 0u64
+            let b64: u64 = 0u64
+            while b64 < bulk_sizes.len() {
+                let dt: u64 = p64.batch_completion_ns[b64] - t_p64_0
+                let k: u64 = 0u64
+                while k < bulk_sizes[b64].to_u64() {
+                    if bulk_owners[o64 + k] >= 12u32 { g64_builder_lat.push(dt) }
+                    k += 1u64
+                }
+                o64 += bulk_sizes[b64].to_u64()
+                b64 += 1u64
+            }
+            sort_u64(mut g64_builder_lat)
+            let p64_us: f64 = (t_p64_1 - t_p64_0).to_f64() / (total_unique.to_f64() * 1000.0f64)
+            let raw_u32_bytes: f64 = (bulk_coords.len() * 384u64 * 256u64 * 4u64).to_f64()
+            let rag_pct: f64 = if uniform_bytes > 0u64 {
+                (1.0f64 - p64.total_ragged_bytes.to_f64() / uniform_bytes.to_f64()) * 100.0f64
+            } else { 0.0f64 }
+            println("  2-Stream Ragged CUDA F64  : ${p64_us} us/chunk (${1000000.0f64 / p64_us} chunks/s) | Builder urgent=${(t_urg_done_64 - t_p64_0).to_f64() / 1_000_000.0f64} ms, p50=${pct_ms(g64_builder_lat.view_of(), 50u64, 100u64)} ms, p99=${pct_ms(g64_builder_lat.view_of(), 99u64, 100u64)} ms")
+            println("    Ragged D2H=${p64.total_ragged_bytes.to_f64() / 1_048_576.0f64} MiB (-${rag_pct}% vs uniform-trim, ${raw_u32_bytes / p64.total_ragged_bytes.to_f64()}x smaller than raw u32)")
+
+            // (E) Double-Buffered Async Ragged CUDA Fast F32
+            let t_p32_0: u64 = std.perf.now_ns()
+            let u_p32: chunk_turbo_gpu.BatchRunResult = ctx.generate_batch_full(seed, urgent_coords.view_of(), .CpuMulti, false)
+            let t_urg_done_32: u64 = std.perf.now_ns()
+            let p32: chunk_turbo_gpu.PipelinedRunResult = ctx.generate_batches_pipelined(
+                seed, bulk_coords.view_of(), bulk_sizes.view_of(), .CudaFastF32, false,
+            )
+            let t_p32_1: u64 = std.perf.now_ns()
+            assert p32.error_code == 0i32 && p32.actual_backend == .CudaFastF32
+            sink = sink ^ xor_digests_sink(u_p32.results.view_of()) ^ xor_digests_sink(p32.results.view_of())
+            let p32_us: f64 = (t_p32_1 - t_p32_0).to_f64() / (total_unique.to_f64() * 1000.0f64)
+            println("  2-Stream Ragged CUDA F32  : ${p32_us} us/chunk (${1000000.0f64 / p32_us} chunks/s) | Builder urgent=${(t_urg_done_32 - t_p32_0).to_f64() / 1_000_000.0f64} ms | Ragged D2H=${p32.total_ragged_bytes.to_f64() / 1_048_576.0f64} MiB")
+        }
+
+        let _ = sink.black_box()
+        ctx.close()
+    }
+}

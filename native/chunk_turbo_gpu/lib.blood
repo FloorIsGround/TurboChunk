@@ -200,6 +200,30 @@ pub shareable extern service CudaShim {
         dst_biomes_len: std.ffi.CSize,
         mut out_max_ne: i32,
     ) -> i32 = "ct_shim_unpack_pinned_chunk"
+    fn submit_batch_ragged(
+        handle: u64,
+        slot: u32,
+        mode: i32,
+        seed: u64,
+        @ptr coords_xz: [i32],
+        count: u32,
+    ) -> i32 = "ct_shim_submit_batch_ragged"
+    fn finish_batch_ragged(
+        handle: u64,
+        slot: u32,
+        mut out_total_packed_bytes: u64,
+    ) -> i32 = "ct_shim_finish_batch_ragged"
+    fn unpack_pinned_chunk_slot(
+        handle: u64,
+        slot: u32,
+        chunk_idx: u32,
+        prev_dirty_layers: u32,
+        @ptr mut dst_voxels: [u32],
+        dst_voxels_len: std.ffi.CSize,
+        @ptr mut dst_biomes: [u16],
+        dst_biomes_len: std.ffi.CSize,
+        mut out_max_ne: i32,
+    ) -> i32 = "ct_shim_unpack_pinned_chunk_slot"
 }
 
 /// Returns true when `libchunk_turbo_cuda.so` loaded AND a CUDA GPU is available.
@@ -968,4 +992,337 @@ pub fn HybridContext.generate_batch_full(
         }
     }
     BatchRunResult { actual_backend: chosen_backend, error_code: 0i32, results: move results }
+}
+
+/// Result of `HybridContext.generate_batches_pipelined`, including exact ragged D2H byte
+/// totals and monotonic completion timestamps per batch for latency analysis.
+pub struct PipelinedRunResult {
+    /// Backend that actually executed the batches.
+    pub actual_backend: Backend
+    /// `0` on success; non-zero if an explicit CUDA request failed or was unavailable.
+    pub error_code: i32
+    /// Exact total ragged `u8` voxel bytes transferred over PCIe D2H across all batches (`0` on CPU).
+    pub total_ragged_bytes: u64
+    /// Monotonic `std.perf.now_ns()` completion timestamp recorded right after each batch finishes.
+    pub batch_completion_ns: Vec<u64>
+    /// Flattened chunk digests in exact input coordinate order.
+    pub results: Vec<chunk_turbo_lib.ChunkResultDigest>
+}
+
+/// Executes a sequence of micro-batches (`batch_sizes` partitioning `coords`) using
+/// **double-buffered asynchronous CUDA streams + per-chunk ragged `u8` packing** overlapped
+/// with parallel CPU `stage_decorate_fast + recompute_heightmaps_fast`!
+///
+/// While CPU threads unpack, decorate, and finish Batch `b` from `slot = b & 1`, the GPU
+/// simultaneously executes `Noise + Biomes + Surface + Carve + Ragged Pack` for Batch `b + 1`
+/// on `slot = (b + 1) & 1`.
+pub fn HybridContext.generate_batches_pipelined(
+    mut ctx: HybridContext,
+    seed: u64,
+    coords: [chunk_turbo_lib.ChunkCoord],
+    batch_sizes: [u32],
+    backend: Backend,
+    compute_digest: bool,
+) -> PipelinedRunResult needs { std.tasks.Tasks, CudaShim } {
+    let n_batches: u64 = batch_sizes.len()
+    let total_chunks: u64 = coords.len()
+    if n_batches == 0u64 || total_chunks == 0u64 {
+        return PipelinedRunResult {
+            actual_backend: backend,
+            error_code: 0i32,
+            total_ragged_bytes: 0u64,
+            batch_completion_ns: Vec.new<u64>(),
+            results: Vec.new<chunk_turbo_lib.ChunkResultDigest>(),
+        }
+    }
+
+    // Validate batch_sizes sum matches coords.len() and each batch fits in `max_batch`.
+    let sum_sz: u64 = 0u64
+    let max_seen: u32 = 0u32
+    let bi_chk: u64 = 0u64
+    while bi_chk < n_batches {
+        let sz: u32 = batch_sizes[bi_chk]
+        if sz == 0u32 {
+            return PipelinedRunResult {
+                actual_backend: backend,
+                error_code: -1i32,
+                total_ragged_bytes: 0u64,
+                batch_completion_ns: Vec.new<u64>(),
+                results: Vec.new<chunk_turbo_lib.ChunkResultDigest>(),
+            }
+        }
+        if sz > max_seen { max_seen = sz }
+        sum_sz += sz.to_u64()
+        bi_chk += 1u64
+    }
+    if sum_sz != total_chunks {
+        return PipelinedRunResult {
+            actual_backend: backend,
+            error_code: -1i32,
+            total_ragged_bytes: 0u64,
+            batch_completion_ns: Vec.new<u64>(),
+            results: Vec.new<chunk_turbo_lib.ChunkResultDigest>(),
+        }
+    }
+
+    let explicit_cuda: bool = (backend is .CudaExactF64) || (backend is .CudaFastF32)
+    let use_cuda: bool = if explicit_cuda {
+        ctx.cuda_handle != 0u64 && max_seen <= ctx.max_batch
+    } else if backend is .Auto {
+        ctx.cuda_handle != 0u64 && max_seen <= ctx.max_batch && total_chunks >= 16u64
+    } else {
+        false
+    }
+
+    if !use_cuda {
+        if explicit_cuda {
+            return PipelinedRunResult {
+                actual_backend: backend,
+                error_code: -1i32,
+                total_ragged_bytes: 0u64,
+                batch_completion_ns: Vec.new<u64>(),
+                results: Vec.new<chunk_turbo_lib.ChunkResultDigest>(),
+            }
+        }
+        let cpu_be: Backend = if backend is .CpuSingle { .CpuSingle } else { .CpuMulti }
+        let all_res: Vec<chunk_turbo_lib.ChunkResultDigest> = Vec.with_capacity<chunk_turbo_lib.ChunkResultDigest>(total_chunks)
+        let comp_ts: Vec<u64> = Vec.with_capacity<u64>(n_batches)
+        let off: u64 = 0u64
+        let b: u64 = 0u64
+        while b < n_batches {
+            let sz: u64 = batch_sizes[b].to_u64()
+            let br: BatchRunResult = ctx.generate_batch_full(seed, coords[off..(off + sz)], cpu_be, compute_digest)
+            let k: u64 = 0u64
+            while k < br.results.len() {
+                all_res.push(br.results[k])
+                k += 1u64
+            }
+            comp_ts.push(std.perf.now_ns())
+            off += sz
+            b += 1u64
+        }
+        return PipelinedRunResult {
+            actual_backend: cpu_be,
+            error_code: 0i32,
+            total_ragged_bytes: 0u64,
+            batch_completion_ns: move comp_ts,
+            results: move all_res,
+        }
+    }
+
+    let mode: i32 = if backend is .CudaFastF32 { CUDA_MODE_FAST_F32 } else { CUDA_MODE_EXACT_F64 }
+    let chosen_backend: Backend = if backend is .CudaFastF32 { .CudaFastF32 } else { .CudaExactF64 }
+    let cfg: worldgen.GenConfig = ctx.cfg
+    let handle: u64 = ctx.cuda_handle
+
+    // Precompute starting coordinate offsets for each batch.
+    let batch_offs: Vec<u64> = Vec.with_capacity<u64>(n_batches)
+    let cur_o: u64 = 0u64
+    let oi: u64 = 0u64
+    while oi < n_batches {
+        batch_offs.push(cur_o)
+        cur_o += batch_sizes[oi].to_u64()
+        oi += 1u64
+    }
+
+    // Helper closure-free inline submit of batch 0 to slot 0.
+    let sz0: u64 = batch_sizes[0u64].to_u64()
+    let ci0: u64 = 0u64
+    while ci0 < sz0 {
+        ctx.host_coords[ci0 * 2u64] = coords[ci0].cx
+        ctx.host_coords[ci0 * 2u64 + 1u64] = coords[ci0].cz
+        ci0 += 1u64
+    }
+    let rc0: i32 = CudaShim.submit_batch_ragged(handle, 0u32, mode, seed, ctx.host_coords.view_of(), sz0.to_u32())
+    if rc0 != 0i32 {
+        if !explicit_cuda {
+            return ctx.generate_batches_pipelined(seed, coords, batch_sizes, .CpuMulti, compute_digest)
+        }
+        return PipelinedRunResult {
+            actual_backend: chosen_backend,
+            error_code: rc0,
+            total_ragged_bytes: 0u64,
+            batch_completion_ns: Vec.new<u64>(),
+            results: Vec.new<chunk_turbo_lib.ChunkResultDigest>(),
+        }
+    }
+
+    let empty_digest: [u8; 32] = [0u8; 32]
+    let all_res: Vec<chunk_turbo_lib.ChunkResultDigest> = Vec.with_capacity<chunk_turbo_lib.ChunkResultDigest>(total_chunks)
+    let comp_ts: Vec<u64> = Vec.with_capacity<u64>(n_batches)
+    let total_ragged: u64 = 0u64
+    let init_dirty: u32 = if cfg.air_state != 0u32 { cfg.height.to_u32() } else { 0u32 }
+    let width: u64 = std.tasks.Tasks.width()
+
+    let b: u64 = 0u64
+    while b < n_batches {
+        let cur_slot: u32 = (b & 1u64).to_u32()
+        let next_slot: u32 = ((b + 1u64) & 1u64).to_u32()
+
+        // 1. Immediately enqueue Batch `b + 1` onto `next_slot` (disjoint stream & buffers)
+        //    so GPU terrain compute overlaps with both `cur_slot` D2H and CPU decoration!
+        if b + 1u64 < n_batches {
+            let n_off: u64 = batch_offs[b + 1u64]
+            let n_sz: u64 = batch_sizes[b + 1u64].to_u64()
+            let k: u64 = 0u64
+            while k < n_sz {
+                ctx.host_coords[k * 2u64] = coords[n_off + k].cx
+                ctx.host_coords[k * 2u64 + 1u64] = coords[n_off + k].cz
+                k += 1u64
+            }
+            let rcn: i32 = CudaShim.submit_batch_ragged(handle, next_slot, mode, seed, ctx.host_coords.view_of(), n_sz.to_u32())
+            if rcn != 0i32 {
+                // Drain cur_slot cleanly before reporting error or falling back.
+                let _dummy_b: u64 = 0u64
+                let _ = CudaShim.finish_batch_ragged(handle, cur_slot, mut _dummy_b)
+                if !explicit_cuda {
+                    return ctx.generate_batches_pipelined(seed, coords, batch_sizes, .CpuMulti, compute_digest)
+                }
+                return PipelinedRunResult {
+                    actual_backend: chosen_backend,
+                    error_code: rcn,
+                    total_ragged_bytes: total_ragged,
+                    batch_completion_ns: move comp_ts,
+                    results: Vec.new<chunk_turbo_lib.ChunkResultDigest>(),
+                }
+            }
+        }
+
+        // 2. Finish ragged D2H for Batch `b` on `cur_slot`.
+        let batch_bytes: u64 = 0u64
+        let rcf: i32 = CudaShim.finish_batch_ragged(handle, cur_slot, mut batch_bytes)
+        if rcf != 0i32 {
+            if b + 1u64 < n_batches {
+                let _db2: u64 = 0u64
+                let _ = CudaShim.finish_batch_ragged(handle, next_slot, mut _db2)
+            }
+            if !explicit_cuda {
+                return ctx.generate_batches_pipelined(seed, coords, batch_sizes, .CpuMulti, compute_digest)
+            }
+            return PipelinedRunResult {
+                actual_backend: chosen_backend,
+                error_code: rcf,
+                total_ragged_bytes: total_ragged,
+                batch_completion_ns: move comp_ts,
+                results: Vec.new<chunk_turbo_lib.ChunkResultDigest>(),
+            }
+        }
+        total_ragged += batch_bytes
+
+        // 3. Parallel CPU unpack + decorate + heightmaps for Batch `b` while GPU runs Batch `b + 1`!
+        let b_off: u64 = batch_offs[b]
+        let b_sz: u64 = batch_sizes[b].to_u64()
+        let chunk_len: u64 = if width > 1u64 {
+            let raw: u64 = (b_sz + width * 2u64 - 1u64) / (width * 2u64)
+            if raw < 1u64 { 1u64 } else { raw }
+        } else {
+            b_sz
+        }
+        let unpack_err_shared: std.sync.Shared<std.sync.Mutex<i32>> = std.sync.Shared.new_mutex<i32>(0i32)
+        let batch_out: Vec<chunk_turbo_lib.ChunkResultDigest> = Vec.filled<chunk_turbo_lib.ChunkResultDigest>(
+            b_sz,
+            chunk_turbo_lib.ChunkResultDigest {
+                cx: 0i32, cz: 0i32, digest: empty_digest, active_height_layers: 0u32, heightmap_checksum: 0u64,
+            },
+        )
+
+        std.tasks.par_for_chunks_mut<chunk_turbo_lib.ChunkResultDigest>(
+            mut batch_out.view_of_mut(),
+            chunk_len,
+            |chunk_idx: u64, mut out_slice: [chunk_turbo_lib.ChunkResultDigest]| {
+                let local_start: u64 = chunk_idx * chunk_len
+                let work: worldgen.ChunkWork = worldgen.ChunkWork.new(cfg.min_y, cfg.height)
+                let scratch: chunk_turbo_lib.ChunkScratch = chunk_turbo_lib.ChunkScratch.new(ctx.compiled)
+                let prev_dirty: u32 = init_dirty
+                let i: u64 = 0u64
+                while i < out_slice.len() {
+                    let li: u64 = local_start + i
+                    let c: chunk_turbo_lib.ChunkCoord = coords[b_off + li]
+                    work.cx = c.cx
+                    work.cz = c.cz
+                    work.seed = seed
+                    work.dim_hash = cfg.dim_hash
+                    work.sea_level = cfg.sea_level
+                    work.flags = worldgen.CHUNK_FLAG_OWNS_GEN | worldgen.CHUNK_FLAG_DIRTY_VOXELS | worldgen.CHUNK_FLAG_DIRTY_BIOMES
+                    work.overflow.clear()
+                    work.spawn_stamps.clear()
+                    work.block_entities.clear()
+
+                    let max_ne: i32 = -1i32
+                    let v_len: u64 = work.voxels.len()
+                    let b_len: u64 = work.biomes.len()
+                    let u_rc: i32 = CudaShim.unpack_pinned_chunk_slot(
+                        handle,
+                        cur_slot,
+                        li.to_u32(),
+                        prev_dirty,
+                        mut work.voxels.view_of_mut(),
+                        std.ffi.CSize.from_u64(v_len),
+                        mut work.biomes.view_of_mut(),
+                        std.ffi.CSize.from_u64(b_len),
+                        mut max_ne,
+                    )
+                    if u_rc != 0i32 {
+                        record_unpack_err(unpack_err_shared, u_rc)
+                        i += 1u64
+                        continue
+                    }
+                    scratch.max_non_empty_ry = max_ne
+
+                    chunk_turbo_lib.stage_decorate_fast(mut work, cfg, mut scratch)
+                    chunk_turbo_lib.recompute_heightmaps_fast(mut work, cfg, ctx.compiled, scratch.max_non_empty_ry)
+                    prev_dirty = if scratch.max_non_empty_ry >= 0i32 {
+                        (scratch.max_non_empty_ry + 1i32).to_u32()
+                    } else {
+                        0u32
+                    }
+
+                    let dig: [u8; 32] = if compute_digest { work.blake3_digest() } else { [0u8; 32] }
+                    let hcs: u64 = chunk_turbo_lib.compute_heightmap_checksum(work)
+                    out_slice[i] = chunk_turbo_lib.ChunkResultDigest {
+                        cx: c.cx,
+                        cz: c.cz,
+                        digest: dig,
+                        active_height_layers: prev_dirty,
+                        heightmap_checksum: hcs,
+                    }
+                    i += 1u64
+                }
+            },
+        )
+
+        let final_err: i32 = std.sync.Shared.with_mutex<i32, i32>(unpack_err_shared, |mut e: i32| -> i32 { e })
+        std.sync.Shared.release_mutex<i32>(move unpack_err_shared)
+        if final_err != 0i32 {
+            if b + 1u64 < n_batches {
+                let _db3: u64 = 0u64
+                let _ = CudaShim.finish_batch_ragged(handle, next_slot, mut _db3)
+            }
+            if !explicit_cuda {
+                return ctx.generate_batches_pipelined(seed, coords, batch_sizes, .CpuMulti, compute_digest)
+            }
+            return PipelinedRunResult {
+                actual_backend: chosen_backend,
+                error_code: final_err,
+                total_ragged_bytes: total_ragged,
+                batch_completion_ns: move comp_ts,
+                results: Vec.new<chunk_turbo_lib.ChunkResultDigest>(),
+            }
+        }
+        let bi_push: u64 = 0u64
+        while bi_push < b_sz {
+            all_res.push(batch_out[bi_push])
+            bi_push += 1u64
+        }
+        comp_ts.push(std.perf.now_ns())
+        b += 1u64
+    }
+
+    PipelinedRunResult {
+        actual_backend: chosen_backend,
+        error_code: 0i32,
+        total_ragged_bytes: total_ragged,
+        batch_completion_ns: move comp_ts,
+        results: move all_res,
+    }
 }
