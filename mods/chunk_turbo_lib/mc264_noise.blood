@@ -1213,26 +1213,30 @@ pub fn McNoiseStack.get_xz(ns: McNoiseStack, x: f64, z: f64) -> f32 {
     ns.get(x, 0.0f64, z)
 }
 
-/// Per-column `(wx, wz)` X/Z cache for 3D `McNoiseStack` evaluation along consecutive `wy`
-/// values (up to 8 octaves, e.g. `ice_cave_gradient`, `sulfur_cave_gradient`, modded 3D rules).
+/// Per-column `(nx, nz)` X/Z cache for 3D `McNoiseStack` evaluation along consecutive `y`
+/// values (up to 16 octaves; covers 100% of all 3D NormalNoises in MC 26.4.1 including
+/// `cave_cheese` (14 layers), `ice_cave_gradient` (4), `sulfur_cave_gradient` (4), and modded 3D noises).
 /// Hoists X/Z wrap, floor, smoothstep, permutation X lookups, and 16-entry X+Z gradient dot
-/// products ONCE per column. 100% IEEE-754 bit-identical to `McNoiseStack.get(wx, wy, wz)`.
+/// products ONCE per column. 100% IEEE-754 bit-identical to `McNoiseStack.get(nx, ny, nz)`.
 pub struct McNoiseCol3d {
     pub stamp: u32
     pub noise_idx: u64
     pub n_oct: u64
-    pub freq: [f64; 8]
-    pub offset_y: [f64; 8]
-    pub amp: [f32; 8]
-    pub p0: [i32; 8]
-    pub p1: [i32; 8]
-    pub zi: [i32; 8]
-    pub fx: [f32; 8]
-    pub fz: [f32; 8]
-    pub xz00: [f32; 128]
-    pub xz10: [f32; 128]
-    pub xz01: [f32; 128]
-    pub xz11: [f32; 128]
+    pub freq: [f64; 16]
+    pub offset_y: [f64; 16]
+    pub amp: [f32; 16]
+    pub p0: [i32; 16]
+    pub p1: [i32; 16]
+    pub zi: [i32; 16]
+    pub fx: [f32; 16]
+    pub fz: [f32; 16]
+    pub xz00: [f32; 256]
+    pub xz10: [f32; 256]
+    pub xz01: [f32; 256]
+    pub xz11: [f32; 256]
+    pub last_yi: [i32; 16]
+    pub cy_xz: [f32; 128]
+    pub cy_gy: [f32; 128]
 }
 
 pub fn McNoiseCol3d.new() -> McNoiseCol3d {
@@ -1240,27 +1244,28 @@ pub fn McNoiseCol3d.new() -> McNoiseCol3d {
         stamp: 0u32,
         noise_idx: 0xFFFF_FFFFu64,
         n_oct: 0u64,
-        freq: [0.0f64; 8],
-        offset_y: [0.0f64; 8],
-        amp: [0.0f32; 8],
-        p0: [0i32; 8],
-        p1: [0i32; 8],
-        zi: [0i32; 8],
-        fx: [0.0f32; 8],
-        fz: [0.0f32; 8],
-        xz00: [0.0f32; 128],
-        xz10: [0.0f32; 128],
-        xz01: [0.0f32; 128],
-        xz11: [0.0f32; 128],
+        freq: [0.0f64; 16],
+        offset_y: [0.0f64; 16],
+        amp: [0.0f32; 16],
+        p0: [0i32; 16],
+        p1: [0i32; 16],
+        zi: [0i32; 16],
+        fx: [0.0f32; 16],
+        fz: [0.0f32; 16],
+        xz00: [0.0f32; 256],
+        xz10: [0.0f32; 256],
+        xz01: [0.0f32; 256],
+        xz11: [0.0f32; 256],
+        last_yi: [0x7FFF_FFFFi32; 16],
+        cy_xz: [0.0f32; 128],
+        cy_gy: [0.0f32; 128],
     }
 }
 
 @overflow(wrap)
-pub fn McNoiseCol3d.prepare(mut c: McNoiseCol3d, ns: McNoiseStack, bx: i32, bz: i32, stamp: u32, noise_idx: u64) {
+pub fn McNoiseCol3d.prepare_scaled(mut c: McNoiseCol3d, ns: McNoiseStack, xd: f64, zd: f64, stamp: u32, noise_idx: u64) {
     let layers: [McSmearedPerlin] = ns.layers.view_of()
     let n: u64 = layers.len()
-    let xd: f64 = bx.to_f64()
-    let zd: f64 = bz.to_f64()
     c.stamp = stamp
     c.noise_idx = noise_idx
     c.n_oct = n
@@ -1284,6 +1289,7 @@ pub fn McNoiseCol3d.prepare(mut c: McNoiseCol3d, ns: McNoiseStack, bx: i32, bz: 
         c.zi[i] = zi
         c.fx[i] = mc_smoothstep_f32(dx)
         c.fz[i] = mc_smoothstep_f32(dz)
+        c.last_yi[i] = 0x7FFF_FFFFi32
         let base: u64 = i * 16u64
         let h: u64 = 0u64
         while h < 16u64 {
@@ -1304,9 +1310,13 @@ pub fn McNoiseCol3d.prepare(mut c: McNoiseCol3d, ns: McNoiseStack, bx: i32, bz: 
 }
 
 @overflow(wrap)
-pub fn McNoiseCol3d.eval_y(c: McNoiseCol3d, ns: McNoiseStack, by: i32) -> f32 {
+pub fn McNoiseCol3d.prepare(mut c: McNoiseCol3d, ns: McNoiseStack, bx: i32, bz: i32, stamp: u32, noise_idx: u64) {
+    c.prepare_scaled(ns, bx.to_f64(), bz.to_f64(), stamp, noise_idx)
+}
+
+@overflow(wrap)
+pub fn McNoiseCol3d.eval_y_scaled(mut c: McNoiseCol3d, ns: McNoiseStack, yd: f64) -> f32 {
     let layers: [McSmearedPerlin] = ns.layers.view_of()
-    let yd: f64 = by.to_f64()
     let n: u64 = c.n_oct
     let acc: f32 = 0.0f32
     let i: u64 = 0u64
@@ -1315,37 +1325,54 @@ pub fn McNoiseCol3d.eval_y(c: McNoiseCol3d, ns: McNoiseStack, by: i32) -> f32 {
         let yi: i32 = mc_floor_f64(sy)
         let dy: f32 = (sy - yi.to_f64()).to_f32()
         let dy1: f32 = dy - 1.0f32
-        let perms: [u8] = layers[i].perms
-        let p0: i32 = c.p0[i]
-        let p1: i32 = c.p1[i]
-        let zi: i32 = c.zi[i]
-        let zi1: i32 = zi + 1i32
-        let p00: i32 = perms[((p0 + yi) & 255i32).to_u64()].to_i32()
-        let p01: i32 = perms[((p0 + yi + 1i32) & 255i32).to_u64()].to_i32()
-        let p10: i32 = perms[((p1 + yi) & 255i32).to_u64()].to_i32()
-        let p11: i32 = perms[((p1 + yi + 1i32) & 255i32).to_u64()].to_i32()
-        let base: u64 = i * 16u64
-        let h000: u64 = (perms[((p00 + zi) & 255i32).to_u64()] & 15u8).to_u64()
-        let h100: u64 = (perms[((p10 + zi) & 255i32).to_u64()] & 15u8).to_u64()
-        let h010: u64 = (perms[((p01 + zi) & 255i32).to_u64()] & 15u8).to_u64()
-        let h110: u64 = (perms[((p11 + zi) & 255i32).to_u64()] & 15u8).to_u64()
-        let h001: u64 = (perms[((p00 + zi1) & 255i32).to_u64()] & 15u8).to_u64()
-        let h101: u64 = (perms[((p10 + zi1) & 255i32).to_u64()] & 15u8).to_u64()
-        let h011: u64 = (perms[((p01 + zi1) & 255i32).to_u64()] & 15u8).to_u64()
-        let h111: u64 = (perms[((p11 + zi1) & 255i32).to_u64()] & 15u8).to_u64()
-        let g000: f32 = c.xz00[base + h000] + MC_GRAD_Y_F32[h000] * dy
-        let g100: f32 = c.xz10[base + h100] + MC_GRAD_Y_F32[h100] * dy
-        let g010: f32 = c.xz00[base + h010] + MC_GRAD_Y_F32[h010] * dy1
-        let g110: f32 = c.xz10[base + h110] + MC_GRAD_Y_F32[h110] * dy1
-        let g001: f32 = c.xz01[base + h001] + MC_GRAD_Y_F32[h001] * dy
-        let g101: f32 = c.xz11[base + h101] + MC_GRAD_Y_F32[h101] * dy
-        let g011: f32 = c.xz01[base + h011] + MC_GRAD_Y_F32[h011] * dy1
-        let g111: f32 = c.xz11[base + h111] + MC_GRAD_Y_F32[h111] * dy1
+        let cb: u64 = i * 8u64
+        if yi != c.last_yi[i] {
+            c.last_yi[i] = yi
+            let perms: [u8] = layers[i].perms
+            let p0: i32 = c.p0[i]
+            let p1: i32 = c.p1[i]
+            let zi: i32 = c.zi[i]
+            let zi1: i32 = zi + 1i32
+            let p00: i32 = perms[((p0 + yi) & 255i32).to_u64()].to_i32()
+            let p01: i32 = perms[((p0 + yi + 1i32) & 255i32).to_u64()].to_i32()
+            let p10: i32 = perms[((p1 + yi) & 255i32).to_u64()].to_i32()
+            let p11: i32 = perms[((p1 + yi + 1i32) & 255i32).to_u64()].to_i32()
+            let base: u64 = i * 16u64
+            let h000: u64 = (perms[((p00 + zi) & 255i32).to_u64()] & 15u8).to_u64()
+            let h100: u64 = (perms[((p10 + zi) & 255i32).to_u64()] & 15u8).to_u64()
+            let h010: u64 = (perms[((p01 + zi) & 255i32).to_u64()] & 15u8).to_u64()
+            let h110: u64 = (perms[((p11 + zi) & 255i32).to_u64()] & 15u8).to_u64()
+            let h001: u64 = (perms[((p00 + zi1) & 255i32).to_u64()] & 15u8).to_u64()
+            let h101: u64 = (perms[((p10 + zi1) & 255i32).to_u64()] & 15u8).to_u64()
+            let h011: u64 = (perms[((p01 + zi1) & 255i32).to_u64()] & 15u8).to_u64()
+            let h111: u64 = (perms[((p11 + zi1) & 255i32).to_u64()] & 15u8).to_u64()
+            c.cy_xz[cb] = c.xz00[base + h000]; c.cy_gy[cb] = MC_GRAD_Y_F32[h000]
+            c.cy_xz[cb + 1u64] = c.xz10[base + h100]; c.cy_gy[cb + 1u64] = MC_GRAD_Y_F32[h100]
+            c.cy_xz[cb + 2u64] = c.xz00[base + h010]; c.cy_gy[cb + 2u64] = MC_GRAD_Y_F32[h010]
+            c.cy_xz[cb + 3u64] = c.xz10[base + h110]; c.cy_gy[cb + 3u64] = MC_GRAD_Y_F32[h110]
+            c.cy_xz[cb + 4u64] = c.xz01[base + h001]; c.cy_gy[cb + 4u64] = MC_GRAD_Y_F32[h001]
+            c.cy_xz[cb + 5u64] = c.xz11[base + h101]; c.cy_gy[cb + 5u64] = MC_GRAD_Y_F32[h101]
+            c.cy_xz[cb + 6u64] = c.xz01[base + h011]; c.cy_gy[cb + 6u64] = MC_GRAD_Y_F32[h011]
+            c.cy_xz[cb + 7u64] = c.xz11[base + h111]; c.cy_gy[cb + 7u64] = MC_GRAD_Y_F32[h111]
+        }
+        let g000: f32 = c.cy_xz[cb] + c.cy_gy[cb] * dy
+        let g100: f32 = c.cy_xz[cb + 1u64] + c.cy_gy[cb + 1u64] * dy
+        let g010: f32 = c.cy_xz[cb + 2u64] + c.cy_gy[cb + 2u64] * dy1
+        let g110: f32 = c.cy_xz[cb + 3u64] + c.cy_gy[cb + 3u64] * dy1
+        let g001: f32 = c.cy_xz[cb + 4u64] + c.cy_gy[cb + 4u64] * dy
+        let g101: f32 = c.cy_xz[cb + 5u64] + c.cy_gy[cb + 5u64] * dy
+        let g011: f32 = c.cy_xz[cb + 6u64] + c.cy_gy[cb + 6u64] * dy1
+        let g111: f32 = c.cy_xz[cb + 7u64] + c.cy_gy[cb + 7u64] * dy1
         let fy: f32 = mc_smoothstep_f32(dy)
         acc += c.amp[i] * mc_lerp3_f32(c.fx[i], fy, c.fz[i], g000, g100, g010, g110, g001, g101, g011, g111)
         i += 1u64
     }
     acc
+}
+
+@overflow(wrap)
+pub fn McNoiseCol3d.eval_y(mut c: McNoiseCol3d, ns: McNoiseStack, by: i32) -> f32 {
+    c.eval_y_scaled(ns, by.to_f64())
 }
 
 /// Exact static `Biome.FROZEN_TEMPERATURE_NOISE` + `Biome.BIOME_INFO_NOISE` used by

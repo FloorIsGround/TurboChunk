@@ -45,6 +45,10 @@ pub struct Mc264OreVeinSpec {
     pub toggle_up_slot: u32
     pub toggle_dead_lo: f32
     pub toggle_dead_hi: f32
+    pub has_ridge_skip: bool
+    pub ridge_a_slot: u32
+    pub ridge_b_slot: u32
+    pub ridge_thresh: f32
 }
 
 // --- Upscale coarse-grid spec ---
@@ -339,6 +343,7 @@ pub fn mc264_aquifer_init_chunk(
     scratch.aq_size_y = size_y
     scratch.aq_size_z = size_z
     scratch.aq_c12_valid = false
+    scratch.aq_xz_valid = false
 
     // Compute maxSurfaceLevel across `[fromGridX(min_gx, 0) .. fromGridX(max_gx, 9)]` x Z at quart stride 4.
     let qx_lo: i32 = aq_from_grid_x(min_gx, 0i32) >> 2i32
@@ -586,6 +591,20 @@ pub fn mc264_aquifer_compute_substance(
         scratch.aq_c12_gy = gy0
         scratch.aq_c12_gz = gz0
         scratch.aq_c12_valid = true
+        scratch.aq_xz_valid = false
+    }
+
+    if !scratch.aq_xz_valid || scratch.aq_xz_bx != bx || scratch.aq_xz_bz != bz {
+        let kx: u64 = 0u64
+        while kx < 12u64 {
+            let dx: i32 = scratch.aq_c12_x[kx] - bx
+            let dz: i32 = scratch.aq_c12_z[kx] - bz
+            scratch.aq_xz_d2[kx] = dx * dx + dz * dz
+            kx += 1u64
+        }
+        scratch.aq_xz_bx = bx
+        scratch.aq_xz_bz = bz
+        scratch.aq_xz_valid = true
     }
 
     let d1: i32 = MC264_I32_MAX
@@ -597,10 +616,8 @@ pub fn mc264_aquifer_compute_substance(
 
     let k: u64 = 0u64
     while k < 12u64 {
-        let dx: i32 = scratch.aq_c12_x[k] - bx
         let dy: i32 = scratch.aq_c12_y[k] - by
-        let dz: i32 = scratch.aq_c12_z[k] - bz
-        let dist: i32 = dx * dx + dy * dy + dz * dz
+        let dist: i32 = scratch.aq_xz_d2[k] + dy * dy
         let cidx: u64 = scratch.aq_c12_idx[k].to_u64()
         if d1 >= dist {
             i3 = i2; i2 = i1; i1 = cidx

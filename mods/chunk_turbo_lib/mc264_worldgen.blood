@@ -299,6 +299,7 @@ pub struct Mc264ChunkScratch {
     pub bound_seed: u64
     pub bound_root_df: u32
     pub bound_nodes_len: u64
+    pub bound_biomes_len: u64
     pub df_c2_ep: Vec<u32>
     pub df_c2_x: Vec<i32>
     pub df_c2_z: Vec<i32>
@@ -316,15 +317,36 @@ pub struct Mc264ChunkScratch {
     pub up_nz: Vec<u64>
     pub up_buf: Vec<f32>
     pub up_corner_ep: Vec<u32>
-    // Column-batched BlendedNoise cache for coarse upscale grids
+    // Column-batched BlendedNoise + 3D NormalNoise + cross-chunk coarse-column cache for upscale grids
     pub bn_col_active: bool
     pub bn_col_wx: i32
     pub bn_col_wz: i32
     pub bn_col_step: i32
+    pub bn_col_gy_lo: u64
+    pub bn_col_gy_hi: u64
     pub bn_col_vals: [f32; 132]
+    pub mgrid_col_active: bool
+    pub mgrid_col_wx: i32
+    pub mgrid_col_wz: i32
+    pub mgrid_col_stamp: u32
+    pub df_col3d_pool: Vec<McNoiseCol3d>
+    pub up_col_ep: Vec<u32>
+    pub up_col_wx: Vec<i32>
+    pub up_col_wz: Vec<i32>
+    pub up_col_ny: Vec<u16>
+    pub up_col_vals: Vec<f32>
+    // Cross-chunk quart-biome column cache (32x32 quart window = 8x8 chunks, max 128 Y quarts)
+    pub qb_col_ep: Vec<u32>
+    pub qb_col_qx: Vec<i32>
+    pub qb_col_qz: Vec<i32>
+    pub qb_col_qy0: Vec<i32>
+    pub qb_col_qny: Vec<u16>
+    pub qb_col_vals: Vec<u16>
     // Per-chunk dead-condition & dead-ore-vein pruning tables (zero steady-state allocs)
     pub cond_dead: Vec<u8>
     pub ore_vein_dead: Vec<u8>
+    pub ov_cell_valid: Vec<u8>
+    pub ov_cell_act: Vec<u8>
     // Per-chunk `NoiseBasedAquifer` cell & surface-level caches
     pub aq_min_gx: i32
     pub aq_min_gy: i32
@@ -341,6 +363,10 @@ pub struct Mc264ChunkScratch {
     pub aq_c12_y: [i32; 12]
     pub aq_c12_z: [i32; 12]
     pub aq_c12_idx: [u32; 12]
+    pub aq_xz_valid: bool
+    pub aq_xz_bx: i32
+    pub aq_xz_bz: i32
+    pub aq_xz_d2: [i32; 12]
     pub aq_loc_valid: Vec<u8>
     pub aq_loc_x: Vec<i32>
     pub aq_loc_y: Vec<i32>
@@ -376,6 +402,7 @@ pub fn Mc264ChunkScratch.new() -> Mc264ChunkScratch {
         bound_seed: 0u64,
         bound_root_df: 0u32,
         bound_nodes_len: 0u64,
+        bound_biomes_len: 0u64,
         df_c2_ep: Vec.new<u32>(),
         df_c2_x: Vec.new<i32>(),
         df_c2_z: Vec.new<i32>(),
@@ -396,9 +423,29 @@ pub fn Mc264ChunkScratch.new() -> Mc264ChunkScratch {
         bn_col_wx: 0i32,
         bn_col_wz: 0i32,
         bn_col_step: 1i32,
+        bn_col_gy_lo: 0u64,
+        bn_col_gy_hi: 0u64,
         bn_col_vals: [0.0f32; 132],
+        mgrid_col_active: false,
+        mgrid_col_wx: 0i32,
+        mgrid_col_wz: 0i32,
+        mgrid_col_stamp: 0u32,
+        df_col3d_pool: Vec.new<McNoiseCol3d>(),
+        up_col_ep: Vec.new<u32>(),
+        up_col_wx: Vec.new<i32>(),
+        up_col_wz: Vec.new<i32>(),
+        up_col_ny: Vec.new<u16>(),
+        up_col_vals: Vec.new<f32>(),
+        qb_col_ep: Vec.new<u32>(),
+        qb_col_qx: Vec.new<i32>(),
+        qb_col_qz: Vec.new<i32>(),
+        qb_col_qy0: Vec.new<i32>(),
+        qb_col_qny: Vec.new<u16>(),
+        qb_col_vals: Vec.new<u16>(),
         cond_dead: Vec.new<u8>(),
         ore_vein_dead: Vec.new<u8>(),
+        ov_cell_valid: Vec.new<u8>(),
+        ov_cell_act: Vec.new<u8>(),
         aq_min_gx: 0i32,
         aq_min_gy: 0i32,
         aq_min_gz: 0i32,
@@ -414,6 +461,10 @@ pub fn Mc264ChunkScratch.new() -> Mc264ChunkScratch {
         aq_c12_y: [0i32; 12],
         aq_c12_z: [0i32; 12],
         aq_c12_idx: [0u32; 12],
+        aq_xz_valid: false,
+        aq_xz_bx: 0i32,
+        aq_xz_bz: 0i32,
+        aq_xz_d2: [0i32; 12],
         aq_loc_valid: Vec.new<u8>(),
         aq_loc_x: Vec.new<i32>(),
         aq_loc_y: Vec.new<i32>(),
@@ -1680,7 +1731,8 @@ priv fn mat_compile_rule(
             return mat_fail(mut m, dfb.err.clone())
         }
         let v_idx: u32 = m.ore_veins.len().to_u32()
-        let (has_yb, v_min_y, v_max_y, has_ts, t_slot, t_lo, t_hi): (bool, i32, i32, bool, u32, f32, f32) =
+        let (has_yb, v_min_y, v_max_y, has_ts, t_slot, t_lo, t_hi, has_rs, ra_slot, rb_slot, r_th):
+            (bool, i32, i32, bool, u32, f32, f32, bool, u32, u32, f32) =
             detect_ore_vein_guards(dfb.nodes.view_of(), dens_df)
         m.ore_veins.push(Mc264OreVeinSpec {
             ore_block_idx: ob_idx,
@@ -1697,6 +1749,10 @@ priv fn mat_compile_rule(
             toggle_up_slot: t_slot,
             toggle_dead_lo: t_lo,
             toggle_dead_hi: t_hi,
+            has_ridge_skip: has_rs,
+            ridge_a_slot: ra_slot,
+            ridge_b_slot: rb_slot,
+            ridge_thresh: r_th,
         })
         let ridx: u32 = m.rules.len().to_u32()
         m.rules.push(Mc264MatRuleNode { op: MC264_MR_ORE_VEIN, a: v_idx, b: 0u32 })
@@ -1913,10 +1969,30 @@ priv fn unwrap_df_cache(nodes: [Mc264DfNode], idx: u32) -> u32 {
 /// Compile-time exact guard detector for `OreVeinRule.density_df`:
 /// Detects `range_choice(minecraft:y, [min_y, max_y), range_choice(mask, [0, hi), ..., <=0), <=0)`
 /// where `mask` is `range_choice(upscale(toggle), [dead_lo, dead_hi), <0, ...)`.
+priv fn df_upper_bound_nonpos(nodes: [Mc264DfNode], idx: u32) -> bool {
+    let nd: Mc264DfNode = nodes[unwrap_df_cache(nodes, idx).to_u64()]
+    if nd.op == MC264_DF_CONST { return nd.f0 <= 1.0e-5f32 }
+    if nd.op == MC264_DF_ADD {
+        let l: Mc264DfNode = nodes[unwrap_df_cache(nodes, nd.a).to_u64()]
+        let r: Mc264DfNode = nodes[unwrap_df_cache(nodes, nd.b).to_u64()]
+        if r.op == MC264_DF_CONST && l.op == MC264_DF_MUL {
+            let ml: Mc264DfNode = nodes[unwrap_df_cache(nodes, l.a).to_u64()]
+            let mr: Mc264DfNode = nodes[unwrap_df_cache(nodes, l.b).to_u64()]
+            if ml.op == MC264_DF_CLAMP && mr.op == MC264_DF_CONST && mr.f0 >= 0.0f32 {
+                return ml.f1 * mr.f0 + r.f0 <= 1.0e-5f32
+            }
+            if mr.op == MC264_DF_CLAMP && ml.op == MC264_DF_CONST && ml.f0 >= 0.0f32 {
+                return mr.f1 * ml.f0 + r.f0 <= 1.0e-5f32
+            }
+        }
+    }
+    false
+}
+
 priv fn detect_ore_vein_guards(
     nodes: [Mc264DfNode],
     dens_df: u32,
-) -> (bool, i32, i32, bool, u32, f32, f32) {
+) -> (bool, i32, i32, bool, u32, f32, f32, bool, u32, u32, f32) {
     let cur: u32 = unwrap_df_cache(nodes, dens_df)
     let nd: Mc264DfNode = nodes[cur.to_u64()]
     let has_yb: bool = false
@@ -1940,6 +2016,10 @@ priv fn detect_ore_vein_guards(
     let t_slot: u32 = 0u32
     let t_lo: f32 = 0.0f32
     let t_hi: f32 = 0.0f32
+    let has_rs: bool = false
+    let ra_slot: u32 = 0u32
+    let rb_slot: u32 = 0u32
+    let r_th: f32 = 0.0f32
     let in_nd: Mc264DfNode = nodes[inner.to_u64()]
     if in_nd.op == MC264_DF_RANGE_CHOICE && in_nd.f0 >= 0.0f32 {
         let out2: Mc264DfNode = nodes[unwrap_df_cache(nodes, in_nd.c).to_u64()]
@@ -1953,11 +2033,61 @@ priv fn detect_ore_vein_guards(
                     t_slot = m_inp.i0.to_u32()
                     t_lo = mask_nd.f0
                     t_hi = mask_nd.f1
+                    // Detect ridge mask `sub(const(thresh), max(abs(upscale(a)), abs(upscale(b))))`.
+                    let m_out: Mc264DfNode = nodes[unwrap_df_cache(nodes, mask_nd.c).to_u64()]
+                    if m_out.op == MC264_DF_SUB {
+                        let sl: Mc264DfNode = nodes[unwrap_df_cache(nodes, m_out.a).to_u64()]
+                        let sr: Mc264DfNode = nodes[unwrap_df_cache(nodes, m_out.b).to_u64()]
+                        if sl.op == MC264_DF_CONST && sl.f0 > 0.0f32 && sr.op == MC264_DF_MAX {
+                            let ra: Mc264DfNode = nodes[unwrap_df_cache(nodes, sr.a).to_u64()]
+                            let rb: Mc264DfNode = nodes[unwrap_df_cache(nodes, sr.b).to_u64()]
+                            if ra.op == MC264_DF_ABS && rb.op == MC264_DF_ABS {
+                                let ua: Mc264DfNode = nodes[unwrap_df_cache(nodes, ra.a).to_u64()]
+                                let ub: Mc264DfNode = nodes[unwrap_df_cache(nodes, rb.a).to_u64()]
+                                if ua.op == MC264_DF_UPSCALE && ub.op == MC264_DF_UPSCALE {
+                                    has_rs = true
+                                    ra_slot = ua.i0.to_u32()
+                                    rb_slot = ub.i0.to_u32()
+                                    r_th = sl.f0 + 1.0e-5f32
+                                }
+                            }
+                        }
+                    }
+                    // Tighten one-sided toggle dead-band from `range_choice(add(sub([neg]toggle, off), <=0), [min3, inf))`.
+                    let b2: Mc264DfNode = nodes[unwrap_df_cache(nodes, in_nd.b).to_u64()]
+                    if b2.op == MC264_DF_RANGE_CHOICE && b2.f0 >= 0.0f32 {
+                        let out3: Mc264DfNode = nodes[unwrap_df_cache(nodes, b2.c).to_u64()]
+                        if out3.op == MC264_DF_CONST && out3.f0 <= 0.0f32 {
+                            let inp3: Mc264DfNode = nodes[unwrap_df_cache(nodes, b2.a).to_u64()]
+                            if inp3.op == MC264_DF_ADD && df_upper_bound_nonpos(nodes, inp3.b) {
+                                let lhs3: Mc264DfNode = nodes[unwrap_df_cache(nodes, inp3.a).to_u64()]
+                                if lhs3.op == MC264_DF_SUB {
+                                    let tl: Mc264DfNode = nodes[unwrap_df_cache(nodes, lhs3.a).to_u64()]
+                                    let tr: Mc264DfNode = nodes[unwrap_df_cache(nodes, lhs3.b).to_u64()]
+                                    if tr.op == MC264_DF_CONST {
+                                        let need: f32 = tr.f0 + b2.f0
+                                        if tl.op == MC264_DF_UPSCALE && tl.i0.to_u32() == t_slot {
+                                            t_lo = -1.0e30f32
+                                            let new_hi: f32 = need - 1.0e-5f32
+                                            if new_hi > t_hi { t_hi = new_hi }
+                                        } else if tl.op == MC264_DF_NEGATE {
+                                            let tl2: Mc264DfNode = nodes[unwrap_df_cache(nodes, tl.a).to_u64()]
+                                            if tl2.op == MC264_DF_UPSCALE && tl2.i0.to_u32() == t_slot {
+                                                let new_lo: f32 = -need + 1.0e-5f32
+                                                if new_lo < t_lo { t_lo = new_lo }
+                                                t_hi = 1.0e30f32
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
     }
-    (has_yb, min_y, max_y_excl, has_ts, t_slot, t_lo, t_hi)
+    (has_yb, min_y, max_y_excl, has_ts, t_slot, t_lo, t_hi, has_rs, ra_slot, rb_slot, r_th)
 }
 
 priv fn detect_fast_ow_noodle_inline(
@@ -2588,13 +2718,93 @@ priv struct InteriorGuard {
     pub require_below_prelim: bool
     pub ore_mask: u64
     // Optional deterministic lower-band block (e.g. deepslate for wy <= 0 when wy >= low_min_y)
+    // plus optional probabilistic transition gradient (`low_max_y < wy < low_grad_end`).
     pub has_low_band: bool
     pub low_min_y: i32
     pub low_max_y: i32
+    pub low_grad_end: i32
+    pub low_grad_rng: u32
     pub low_block_idx: u32
     // Biomes whose condition rules are active in this chunk (excluded via per-column quart-Y mask)
     pub has_excl_biomes: bool
     pub excl_biomes: [u64; 4]
+    // Flat underground 3D-noise biome band rules (e.g. ice_caves, sulfur_caves) accelerated in `int_fast`
+    pub n_ug_bands: u32
+    pub ug_total_bands: u32
+    pub ug_biome_idx: [u16; 4]
+    pub ug_noise_idx: [u32; 4]
+    pub ug_band_start: [u32; 4]
+    pub ug_band_count: [u32; 4]
+    pub ug_lo: [f64; 16]
+    pub ug_hi: [f64; 16]
+    pub ug_blk: [u32; 16]
+    pub ug_biomes: [u64; 4]
+}
+
+priv fn ig_try_add_ug_band(
+    rules: [Mc264MatRuleNode],
+    seq_items: [u32],
+    conds: [Mc264MatCondNode],
+    thresh_lo: [f64],
+    thresh_hi: [f64],
+    biome_idx: u16,
+    body_ridx: u32,
+    mut g: InteriorGuard,
+) -> bool {
+    let bu: u64 = biome_idx.to_u64()
+    if bu >= 256u64 || g.n_ug_bands >= 4u32 { return false }
+    // Do not reorder if this biome was already recorded in `ug_biomes` or `excl_biomes`.
+    let word: u64 = bu >> 6u64
+    let bit: u64 = 1u64 << (bu & 63u64)
+    if (g.ug_biomes[word] & bit) != 0u64 || (g.excl_biomes[word] & bit) != 0u64 {
+        return false
+    }
+    let body: Mc264MatRuleNode = rules[body_ridx.to_u64()]
+    let count: u32 = if body.op == MC264_MR_SEQUENCE {
+        body.b
+    } else if body.op == MC264_MR_CONDITION {
+        1u32
+    } else {
+        return false
+    }
+    if count == 0u32 || g.ug_total_bands + count > 16u32 { return false }
+    let common_noise: u32 = 0xFFFF_FFFFu32
+    let start: u32 = g.ug_total_bands
+    let i: u32 = 0u32
+    while i < count {
+        let sub_idx: u32 = if body.op == MC264_MR_SEQUENCE {
+            seq_items[(body.a + i).to_u64()]
+        } else {
+            body_ridx
+        }
+        let sr: Mc264MatRuleNode = rules[sub_idx.to_u64()]
+        if sr.op != MC264_MR_CONDITION { return false }
+        let sc: Mc264MatCondNode = conds[sr.a.to_u64()]
+        if sc.op != MC264_MC_NOISE_THRESH || sc.flag == 0u8 { return false }
+        let th: Mc264MatRuleNode = rules[sr.b.to_u64()]
+        if th.op != MC264_MR_BLOCK { return false }
+        if i == 0u32 {
+            common_noise = sc.u0
+        } else if sc.u0 != common_noise {
+            return false
+        }
+        let ti: u64 = sc.i0.to_u64()
+        if ti >= thresh_lo.len() || ti >= thresh_hi.len() { return false }
+        let dst: u64 = (start + i).to_u64()
+        g.ug_lo[dst] = thresh_lo[ti]
+        g.ug_hi[dst] = thresh_hi[ti]
+        g.ug_blk[dst] = th.a
+        i += 1u32
+    }
+    let slot: u64 = g.n_ug_bands.to_u64()
+    g.ug_biome_idx[slot] = biome_idx
+    g.ug_noise_idx[slot] = common_noise
+    g.ug_band_start[slot] = start
+    g.ug_band_count[slot] = count
+    g.n_ug_bands += 1u32
+    g.ug_total_bands = start + count
+    g.ug_biomes[word] = g.ug_biomes[word] | bit
+    true
 }
 
 priv fn ig_guard_rule_dyn(
@@ -2602,6 +2812,8 @@ priv fn ig_guard_rule_dyn(
     seq_items: [u32],
     conds: [Mc264MatCondNode],
     biome_items: [u16],
+    thresh_lo: [f64],
+    thresh_hi: [f64],
     cond_dead: [u8],
     ore_dead: [u8],
     allow_ore_mask: bool,
@@ -2616,7 +2828,7 @@ priv fn ig_guard_rule_dyn(
         let i: u32 = 0u32
         while i < r.b && g.ok {
             ig_guard_rule_dyn(
-                rules, seq_items, conds, biome_items, cond_dead, ore_dead,
+                rules, seq_items, conds, biome_items, thresh_lo, thresh_hi, cond_dead, ore_dead,
                 allow_ore_mask, allow_excl_biomes, seq_items[(r.a + i).to_u64()], mut g, depth + 1u32,
             )
             i += 1u32
@@ -2627,7 +2839,7 @@ priv fn ig_guard_rule_dyn(
         if r.a.to_u64() < ore_dead.len() && ore_dead[r.a.to_u64()] != 0u8 {
             return
         }
-        if allow_ore_mask && r.a < 64u32 {
+        if allow_ore_mask && g.n_ug_bands == 0u32 && !g.has_low_band && r.a < 64u32 {
             g.ore_mask = g.ore_mask | (1u64 << r.a.to_u64())
             return
         }
@@ -2647,6 +2859,12 @@ priv fn ig_guard_rule_dyn(
             return
         }
         if allow_excl_biomes {
+            if !g.has_low_band && c.i1 == 1i32 {
+                let single_b: u16 = biome_items[c.i0.to_u64()]
+                if ig_try_add_ug_band(rules, seq_items, conds, thresh_lo, thresh_hi, single_b, r.b, mut g) {
+                    return
+                }
+            }
             let bs_start: u64 = c.i0.to_u64()
             let bs_end: u64 = bs_start + c.i1.to_u64()
             let all_fit: bool = true
@@ -2676,11 +2894,16 @@ priv fn ig_guard_rule_dyn(
             sd_below_base: g.sd_below_base, sd_below_surf: g.sd_below_surf,
             require_below_prelim: g.require_below_prelim, ore_mask: g.ore_mask,
             has_low_band: g.has_low_band, low_min_y: g.low_min_y,
-            low_max_y: g.low_max_y, low_block_idx: g.low_block_idx,
+            low_max_y: g.low_max_y, low_grad_end: g.low_grad_end, low_grad_rng: g.low_grad_rng,
+            low_block_idx: g.low_block_idx,
             has_excl_biomes: g.has_excl_biomes, excl_biomes: g.excl_biomes,
+            n_ug_bands: g.n_ug_bands, ug_total_bands: g.ug_total_bands,
+            ug_biome_idx: g.ug_biome_idx, ug_noise_idx: g.ug_noise_idx,
+            ug_band_start: g.ug_band_start, ug_band_count: g.ug_band_count,
+            ug_lo: g.ug_lo, ug_hi: g.ug_hi, ug_blk: g.ug_blk, ug_biomes: g.ug_biomes,
         }
         ig_guard_rule_dyn(
-            rules, seq_items, conds, biome_items, cond_dead, ore_dead,
+            rules, seq_items, conds, biome_items, thresh_lo, thresh_hi, cond_dead, ore_dead,
             allow_ore_mask, false, r.b, mut g, depth + 1u32,
         )
         if !g.ok {
@@ -2696,10 +2919,12 @@ priv fn ig_guard_rule_dyn(
         if allow_ore_mask && th.op == MC264_MR_BLOCK && c.i0 >= g.min_y {
             let span: i32 = c.i0 - g.min_y + 1i32
             let cur_span: i32 = if g.has_low_band { g.low_max_y - g.low_min_y + 1i32 } else { 0i32 }
-            if span > cur_span {
+            if span >= 8i32 && span > cur_span {
                 g.has_low_band = true
                 g.low_min_y = g.min_y
                 g.low_max_y = c.i0
+                g.low_grad_end = c.i1
+                g.low_grad_rng = c.u0
                 g.low_block_idx = th.a
             }
         } else if g.has_low_band {
@@ -2733,7 +2958,7 @@ priv fn ig_guard_rule_dyn(
         }
     }
     ig_guard_rule_dyn(
-        rules, seq_items, conds, biome_items, cond_dead, ore_dead,
+        rules, seq_items, conds, biome_items, thresh_lo, thresh_hi, cond_dead, ore_dead,
         allow_ore_mask, allow_excl_biomes, r.b, mut g, depth + 1u32,
     )
 }
@@ -2743,6 +2968,8 @@ priv fn mat_analyze_chunk_interior(
     seq_items: [u32],
     conds: [Mc264MatCondNode],
     biome_items: [u16],
+    thresh_lo: [f64],
+    thresh_hi: [f64],
     cond_dead: [u8],
     ore_dead: [u8],
     allow_ore_mask: bool,
@@ -2754,8 +2981,12 @@ priv fn mat_analyze_chunk_interior(
     let empty_g: InteriorGuard = InteriorGuard {
         ok: false, min_y: 0i32, max_y: -1i32, sd_above_base: 0i32, sd_above_surf: false,
         sd_below_base: 0i32, sd_below_surf: false, require_below_prelim: false, ore_mask: 0u64,
-        has_low_band: false, low_min_y: 0i32, low_max_y: -1i32, low_block_idx: 0u32,
+        has_low_band: false, low_min_y: 0i32, low_max_y: -1i32, low_grad_end: -1i32, low_grad_rng: 0u32, low_block_idx: 0u32,
         has_excl_biomes: false, excl_biomes: [0u64; 4],
+        n_ug_bands: 0u32, ug_total_bands: 0u32,
+        ug_biome_idx: [0u16; 4], ug_noise_idx: [0u32; 4],
+        ug_band_start: [0u32; 4], ug_band_count: [0u32; 4],
+        ug_lo: [0.0f64; 16], ug_hi: [0.0f64; 16], ug_blk: [0u32; 16], ug_biomes: [0u64; 4],
     }
     let r: Mc264MatRuleNode = rules[root.to_u64()]
     if r.op != MC264_MR_SEQUENCE || r.b < 2u32 {
@@ -2779,14 +3010,26 @@ priv fn mat_analyze_chunk_interior(
         has_low_band: false,
         low_min_y: 0i32,
         low_max_y: -1i32,
+        low_grad_end: -1i32,
+        low_grad_rng: 0u32,
         low_block_idx: 0u32,
         has_excl_biomes: false,
         excl_biomes: [0u64; 4],
+        n_ug_bands: 0u32,
+        ug_total_bands: 0u32,
+        ug_biome_idx: [0u16; 4],
+        ug_noise_idx: [0u32; 4],
+        ug_band_start: [0u32; 4],
+        ug_band_count: [0u32; 4],
+        ug_lo: [0.0f64; 16],
+        ug_hi: [0.0f64; 16],
+        ug_blk: [0u32; 16],
+        ug_biomes: [0u64; 4],
     }
     let i: u32 = 0u32
     while i + 1u32 < r.b && g.ok {
         ig_guard_rule_dyn(
-            rules, seq_items, conds, biome_items, cond_dead, ore_dead,
+            rules, seq_items, conds, biome_items, thresh_lo, thresh_hi, cond_dead, ore_dead,
             allow_ore_mask, allow_excl_biomes, seq_items[(r.a + i).to_u64()], mut g, 0u32,
         )
         i += 1u32
@@ -2807,9 +3050,10 @@ priv fn mat_analyze_interior_guard(
 ) -> (bool, i32, i32, i32, bool, i32, bool, u32) {
     let empty_u8: [u8; 0] = []
     let empty_u16: [u16; 0] = []
+    let empty_f64: [f64; 0] = []
     let (g, blk): (InteriorGuard, u32) =
-        mat_analyze_chunk_interior(rules, seq_items, conds, empty_u16, empty_u8, empty_u8, false, false, root, dim_min_y, dim_max_y)
-    if !g.ok || g.require_below_prelim || g.ore_mask != 0u64 || g.has_excl_biomes {
+        mat_analyze_chunk_interior(rules, seq_items, conds, empty_u16, empty_f64, empty_f64, empty_u8, empty_u8, false, false, root, dim_min_y, dim_max_y)
+    if !g.ok || g.require_below_prelim || g.ore_mask != 0u64 || g.has_excl_biomes || g.n_ug_bands != 0u32 {
         return (false, 0i32, -1i32, 0i32, false, 0i32, false, 0u32)
     }
     (true, g.min_y, g.max_y, g.sd_above_base, g.sd_above_surf, g.sd_below_base, g.sd_below_surf, blk)
@@ -2902,10 +3146,12 @@ priv fn mc264_scratch_prepare_df(
         || scratch.bound_seed != dim.seed
         || scratch.bound_root_df != dim.root_df
         || scratch.bound_nodes_len != dim.df_nodes.len()
+        || scratch.bound_biomes_len != dim.biome_carver_ranges.len()
     if dim_changed {
         scratch.bound_seed = dim.seed
         scratch.bound_root_df = dim.root_df
         scratch.bound_nodes_len = dim.df_nodes.len()
+        scratch.bound_biomes_len = dim.biome_carver_ranges.len()
         scratch.dim_cache_epoch += 1u32
         if scratch.dim_cache_epoch == 0u32 {
             scratch.dim_cache_epoch = 1u32
@@ -2913,6 +3159,10 @@ priv fn mc264_scratch_prepare_df(
             while j < scratch.df_c2_ep.len() { scratch.df_c2_ep[j] = 0u32; j += 1u64 }
             j = 0u64
             while j < scratch.aq_surf_ep.len() { scratch.aq_surf_ep[j] = 0u32; j += 1u64 }
+            j = 0u64
+            while j < scratch.up_col_ep.len() { scratch.up_col_ep[j] = 0u32; j += 1u64 }
+            j = 0u64
+            while j < scratch.qb_col_ep.len() { scratch.qb_col_ep[j] = 0u32; j += 1u64 }
         }
         // Reset upscale layout when switching dimensions on the same scratch buffer.
         scratch.up_epoch.clear()
@@ -2920,6 +3170,11 @@ priv fn mc264_scratch_prepare_df(
         scratch.up_nx.clear()
         scratch.up_ny.clear()
         scratch.up_nz.clear()
+        let cp_i: u64 = 0u64
+        while cp_i < scratch.df_col3d_pool.len() {
+            scratch.df_col3d_pool[cp_i].stamp = 0u32
+            cp_i += 1u64
+        }
     }
     scratch.df_cache_epoch += 1u32
     if scratch.df_cache_epoch == 0u32 {
@@ -2975,6 +3230,66 @@ priv fn mc264_scratch_prepare_df(
             scratch.up_corner_ep.push(0u32)
         }
     }
+    let need_c3p: u64 = dim.df_noise_xz_scales.len()
+    while scratch.df_col3d_pool.len() < need_c3p {
+        scratch.df_col3d_pool.push(McNoiseCol3d.new())
+    }
+    if dim.fast_ow_noodle && scratch.up_col_ep.len() < 8192u64 {
+        while scratch.up_col_ep.len() < 8192u64 {
+            scratch.up_col_ep.push(0u32)
+            scratch.up_col_wx.push(0i32)
+            scratch.up_col_wz.push(0i32)
+            scratch.up_col_ny.push(0u16)
+        }
+        while scratch.up_col_vals.len() < 8192u64 * 64u64 {
+            scratch.up_col_vals.push(0.0f32)
+        }
+    }
+    if dim.has_biome_source && scratch.qb_col_ep.len() < 4096u64 {
+        while scratch.qb_col_ep.len() < 4096u64 {
+            scratch.qb_col_ep.push(0u32)
+            scratch.qb_col_qx.push(0i32)
+            scratch.qb_col_qz.push(0i32)
+            scratch.qb_col_qy0.push(0i32)
+            scratch.qb_col_qny.push(0u16)
+        }
+        while scratch.qb_col_vals.len() < 4096u64 * 128u64 {
+            scratch.qb_col_vals.push(0u16)
+        }
+    }
+}
+
+/// Conservative check: returns `false` only if `idx` at `wy` is guaranteed to short-circuit
+/// to a `CONST` before reaching any `BlendedNoise` (e.g. Overworld top/bottom density slides).
+priv fn df_may_call_blended_at_y(nodes: [Mc264DfNode], idx: u32, wy: i32, depth: u32) -> bool {
+    if depth > 16u32 { return true }
+    let nd: Mc264DfNode = nodes[idx.to_u64()]
+    let op: u8 = nd.op
+    if op == MC264_DF_CONST || op == MC264_DF_BEARDIFIER { return false }
+    if op == MC264_DF_CACHE || op == MC264_DF_SQUEEZE {
+        return df_may_call_blended_at_y(nodes, nd.a, wy, depth + 1u32)
+    }
+    if op == MC264_DF_MUL || op == MC264_DF_ADD {
+        let la: bool = df_may_call_blended_at_y(nodes, nd.a, wy, depth + 1u32)
+        let rb: bool = df_may_call_blended_at_y(nodes, nd.b, wy, depth + 1u32)
+        return la || rb
+    }
+    if op == MC264_DF_LERP {
+        let al_nd: Mc264DfNode = nodes[nd.a.to_u64()]
+        if al_nd.op == MC264_DF_GRADIENT && al_nd.sub == MC264_AXIS_Y {
+            let lo_c: i32 = if al_nd.i0 < al_nd.i1 { al_nd.i0 } else { al_nd.i1 }
+            let hi_c: i32 = if al_nd.i0 > al_nd.i1 { al_nd.i0 } else { al_nd.i1 }
+            let cl: i32 = if wy < lo_c { lo_c } else if wy > hi_c { hi_c } else { wy }
+            let al: f32 = al_nd.f0 + (cl - al_nd.i0).to_f32() * al_nd.f2
+            if al == 0.0f32 {
+                return df_may_call_blended_at_y(nodes, nd.b, wy, depth + 1u32)
+            }
+            if al == 1.0f32 {
+                return df_may_call_blended_at_y(nodes, nd.c, wy, depth + 1u32)
+            }
+        }
+    }
+    true
 }
 
 /// Evaluates & caches ONE coarse corner `(gx, gy, gz)` of upscale `slot` lazily!
@@ -3024,6 +3339,22 @@ priv fn mc264_ensure_upscale_grid(
 
     let use_bn_col: bool = !sp.is_2d && dim.blended_noises.len() == 1u64
         && ny <= 128u64 && dim.fast_ow_noodle && slot == dim.fast_ow_main_slot.to_u64()
+    let use_col_cache: bool = !sp.is_2d && ny <= 64u64 && dim.fast_ow_noodle
+        && (slot == dim.fast_ow_main_slot.to_u64() || slot == dim.fast_ow_toggle_slot.to_u64())
+        && scratch.up_col_ep.len() >= 8192u64
+    let cache_bank: u64 = if slot == dim.fast_ow_main_slot.to_u64() { 0u64 } else { 1u64 }
+    let bn_gy_lo: u64 = 0u64
+    let bn_gy_hi: u64 = ny
+    if use_bn_col {
+        while bn_gy_lo < ny && !df_may_call_blended_at_y(dim.df_nodes.view_of(), sp.inner_df, min_y + bn_gy_lo.to_i32() * csy, 0u32) {
+            bn_gy_lo += 1u64
+        }
+        while bn_gy_hi > bn_gy_lo && !df_may_call_blended_at_y(dim.df_nodes.view_of(), sp.inner_df, min_y + (bn_gy_hi - 1u64).to_i32() * csy, 0u32) {
+            bn_gy_hi -= 1u64
+        }
+    }
+    let cur_df_ep: u32 = scratch.df_cache_epoch
+    let cur_dim_ep: u32 = scratch.dim_cache_epoch
     let gx: u64 = 0u64
     while gx < nx {
         let wx: i32 = bx0 + gx.to_i32() * csx
@@ -3033,31 +3364,81 @@ priv fn mc264_ensure_upscale_grid(
             let col_base: u64 = off + (gx * nz + gz) * ny
             if sp.is_2d {
                 scratch.up_buf[col_base] = mc264_eval_df_cached(dim, sp.inner_df, wx, 0i32, wz, mut scratch)
-                scratch.up_corner_ep[col_base] = scratch.df_cache_epoch
+                scratch.up_corner_ep[col_base] = cur_df_ep
             } else {
-                if use_bn_col {
-                    dim.blended_noises[0u64].sample_column(wx, wz, min_y, csy, 0u64, ny, mut scratch.bn_col_vals)
+                // Cross-chunk shared coarse column cache (64x64 quart window = 16x16 chunks, zero collisions!).
+                let c_slot: u64 = 0u64
+                if use_col_cache {
+                    c_slot = cache_bank * 4096u64
+                        + ((((wx >> 2i32) & 63i32) << 6i32) | ((wz >> 2i32) & 63i32)).to_u64()
+                    if scratch.up_col_ep[c_slot] == cur_dim_ep
+                        && scratch.up_col_wx[c_slot] == wx
+                        && scratch.up_col_wz[c_slot] == wz
+                        && scratch.up_col_ny[c_slot] == ny.to_u16()
+                    {
+                        let vbase: u64 = c_slot * 64u64
+                        let gy: u64 = 0u64
+                        while gy < ny {
+                            scratch.up_buf[col_base + gy] = scratch.up_col_vals[vbase + gy]
+                            scratch.up_corner_ep[col_base + gy] = cur_df_ep
+                            gy += 1u64
+                        }
+                        gz += 1u64
+                        continue
+                    }
+                }
+                if use_bn_col && bn_gy_lo < bn_gy_hi {
+                    dim.blended_noises[0u64].sample_column(wx, wz, min_y, csy, bn_gy_lo, bn_gy_hi, mut scratch.bn_col_vals)
                     scratch.bn_col_wx = wx
                     scratch.bn_col_wz = wz
                     scratch.bn_col_step = csy
+                    scratch.bn_col_gy_lo = bn_gy_lo
+                    scratch.bn_col_gy_hi = bn_gy_hi
                     scratch.bn_col_active = true
                 }
+                scratch.mgrid_col_stamp += 1u32
+                if scratch.mgrid_col_stamp == 0u32 {
+                    scratch.mgrid_col_stamp = 1u32
+                    let ci: u64 = 0u64
+                    while ci < scratch.df_col3d_pool.len() {
+                        scratch.df_col3d_pool[ci].stamp = 0u32
+                        ci += 1u64
+                    }
+                }
+                scratch.mgrid_col_wx = wx
+                scratch.mgrid_col_wz = wz
+                scratch.mgrid_col_active = true
+
                 let gy: u64 = 0u64
                 while gy < ny {
                     let wy: i32 = min_y + gy.to_i32() * csy
-                    scratch.up_buf[col_base + gy] = mc264_eval_df_cached(dim, sp.inner_df, wx, wy, wz, mut scratch)
-                    scratch.up_corner_ep[col_base + gy] = scratch.df_cache_epoch
+                    let val: f32 = mc264_eval_df_cached(dim, sp.inner_df, wx, wy, wz, mut scratch)
+                    scratch.up_buf[col_base + gy] = val
+                    scratch.up_corner_ep[col_base + gy] = cur_df_ep
                     gy += 1u64
                 }
+                scratch.mgrid_col_active = false
                 if use_bn_col {
                     scratch.bn_col_active = false
+                }
+                if use_col_cache {
+                    let vbase: u64 = c_slot * 64u64
+                    gy = 0u64
+                    while gy < ny {
+                        scratch.up_col_vals[vbase + gy] = scratch.up_buf[col_base + gy]
+                        gy += 1u64
+                    }
+                    scratch.up_col_ep[c_slot] = cur_dim_ep
+                    scratch.up_col_wx[c_slot] = wx
+                    scratch.up_col_wz[c_slot] = wz
+                    scratch.up_col_ny[c_slot] = ny.to_u16()
                 }
             }
             gz += 1u64
         }
         gx += 1u64
     }
-    scratch.up_epoch[slot] = scratch.df_cache_epoch
+    scratch.up_epoch[slot] = cur_df_ep
 }
 
 /// Evaluates compiled DF node `idx` at `(bx, by, bz)` with 2D/3D `MC264_DF_CACHE` and
@@ -3122,7 +3503,7 @@ pub fn mc264_eval_df_cached(
             let step: i32 = scratch.bn_col_step
             if dy >= 0i32 && (dy % step) == 0i32 {
                 let gy: u64 = (dy / step).to_u64()
-                if gy < 132u64 {
+                if gy >= scratch.bn_col_gy_lo && gy < scratch.bn_col_gy_hi && gy < 132u64 {
                     return scratch.bn_col_vals[gy]
                 }
             }
@@ -3130,8 +3511,25 @@ pub fn mc264_eval_df_cached(
         return dim.blended_noises[nd.a.to_u64()].sample(bx, by, bz)
     }
     if op == MC264_DF_NOISE {
-        let xzs: f64 = dim.df_noise_xz_scales[nd.i0.to_u64()]
-        let ys: f64 = dim.df_noise_y_scales[nd.i0.to_u64()]
+        let sc_u: u64 = nd.i0.to_u64()
+        let xzs: f64 = dim.df_noise_xz_scales[sc_u]
+        let ys: f64 = dim.df_noise_y_scales[sc_u]
+        if scratch.mgrid_col_active && (nd.sub & 3u8) == 0u8 && ys != 0.0f64
+            && bx == scratch.mgrid_col_wx && bz == scratch.mgrid_col_wz
+            && sc_u < scratch.df_col3d_pool.len()
+            && dim.normal_noises[nd.a.to_u64()].layers.len() <= 16u64
+        {
+            if scratch.df_col3d_pool[sc_u].stamp != scratch.mgrid_col_stamp {
+                scratch.df_col3d_pool[sc_u].prepare_scaled(
+                    dim.normal_noises[nd.a.to_u64()],
+                    bx.to_f64() * xzs,
+                    bz.to_f64() * xzs,
+                    scratch.mgrid_col_stamp,
+                    nd.a.to_u64(),
+                )
+            }
+            return scratch.df_col3d_pool[sc_u].eval_y_scaled(dim.normal_noises[nd.a.to_u64()], by.to_f64() * ys)
+        }
         let nx: f64 = bx.to_f64() * xzs
         let ny: f64 = by.to_f64() * ys
         let nz: f64 = bz.to_f64() * xzs
@@ -3879,7 +4277,7 @@ priv fn mc264_eval_mat_cond_ctx(
         let ni: u64 = c.u0.to_u64()
         let nval: f64 = if c.flag != 0u8 {
             if scratch.noise_3d_stamp[ni] != ctx.y_stamp {
-                if dim.normal_noises[ni].layers.len() <= 8u64 {
+                if dim.normal_noises[ni].layers.len() <= 16u64 {
                     if scratch.n3d_col.stamp != ctx.xz_stamp || scratch.n3d_col.noise_idx != ni {
                         scratch.n3d_col.prepare(dim.normal_noises[ni], ctx.bx, ctx.bz, ctx.xz_stamp, ni)
                     }
@@ -3970,32 +4368,38 @@ priv fn mc264_eval_mat_rule_ctx(
             let t_slot: u64 = spec.toggle_up_slot.to_u64()
             if scratch.up_nx[t_slot] > 0u64 {
                 let sp: Mc264UpscaleSpec = dim.df_upscales[t_slot]
-                let off: u64 = scratch.up_offset[t_slot]
-                let ny: u64 = scratch.up_ny[t_slot]
-                let nz: u64 = scratch.up_nz[t_slot]
                 let ix_c: u64 = ((ctx.bx - scratch.cur_bx0) / sp.cx.to_i32()).to_u64()
                 let iy_c: u64 = ((ctx.by - scratch.cur_min_y) / sp.cy.to_i32()).to_u64()
                 let iz_c: u64 = ((ctx.bz - scratch.cur_bz0) / sp.cz.to_i32()).to_u64()
-                let b00: u64 = off + (ix_c * nz + iz_c) * ny + iy_c
-                let b10: u64 = off + ((ix_c + 1u64) * nz + iz_c) * ny + iy_c
-                let b01: u64 = off + (ix_c * nz + (iz_c + 1u64)) * ny + iy_c
-                let b11: u64 = off + ((ix_c + 1u64) * nz + (iz_c + 1u64)) * ny + iy_c
-                let lo: f32 = spec.toggle_dead_lo
-                let hi: f32 = spec.toggle_dead_hi
-                let c0: f32 = scratch.up_buf[b00]
-                let c1: f32 = scratch.up_buf[b00 + 1u64]
-                let c2: f32 = scratch.up_buf[b10]
-                let c3: f32 = scratch.up_buf[b10 + 1u64]
-                let c4: f32 = scratch.up_buf[b01]
-                let c5: f32 = scratch.up_buf[b01 + 1u64]
-                let c6: f32 = scratch.up_buf[b11]
-                let c7: f32 = scratch.up_buf[b11 + 1u64]
-                if c0 >= lo && c0 < hi && c1 >= lo && c1 < hi
-                    && c2 >= lo && c2 < hi && c3 >= lo && c3 < hi
-                    && c4 >= lo && c4 < hi && c5 >= lo && c5 < hi
-                    && c6 >= lo && c6 < hi && c7 >= lo && c7 < hi
-                {
-                    return .None
+                if v_idx < scratch.ov_cell_valid.len() && scratch.ov_cell_valid[v_idx] != 0u8 && iy_c < 64u64 {
+                    if scratch.ov_cell_act[v_idx * 1024u64 + (ix_c * 4u64 + iz_c) * 64u64 + iy_c] == 0u8 {
+                        return .None
+                    }
+                } else {
+                    let off: u64 = scratch.up_offset[t_slot]
+                    let ny: u64 = scratch.up_ny[t_slot]
+                    let nz: u64 = scratch.up_nz[t_slot]
+                    let b00: u64 = off + (ix_c * nz + iz_c) * ny + iy_c
+                    let b10: u64 = off + ((ix_c + 1u64) * nz + iz_c) * ny + iy_c
+                    let b01: u64 = off + (ix_c * nz + (iz_c + 1u64)) * ny + iy_c
+                    let b11: u64 = off + ((ix_c + 1u64) * nz + (iz_c + 1u64)) * ny + iy_c
+                    let lo: f32 = spec.toggle_dead_lo
+                    let hi: f32 = spec.toggle_dead_hi
+                    let c0: f32 = scratch.up_buf[b00]
+                    let c1: f32 = scratch.up_buf[b00 + 1u64]
+                    let c2: f32 = scratch.up_buf[b10]
+                    let c3: f32 = scratch.up_buf[b10 + 1u64]
+                    let c4: f32 = scratch.up_buf[b01]
+                    let c5: f32 = scratch.up_buf[b01 + 1u64]
+                    let c6: f32 = scratch.up_buf[b11]
+                    let c7: f32 = scratch.up_buf[b11 + 1u64]
+                    if c0 >= lo && c0 < hi && c1 >= lo && c1 < hi
+                        && c2 >= lo && c2 < hi && c3 >= lo && c3 < hi
+                        && c4 >= lo && c4 < hi && c5 >= lo && c5 < hi
+                        && c6 >= lo && c6 < hi && c7 >= lo && c7 < hi
+                    {
+                        return .None
+                    }
                 }
             }
         }
@@ -4223,6 +4627,8 @@ pub fn mc264_generate_chunk_with_scratch(
         }
         let last_leaf: u32 = 0xFFFF_FFFFu32
         let is_mn: bool = dim.biome_source.kind == MC264_BS_MULTI_NOISE
+        let cur_dim_ep: u32 = scratch.dim_cache_epoch
+        let use_qb_cache: bool = qny <= 128i32 && scratch.qb_col_ep.len() >= 4096u64
         let ix: i32 = 0i32
         while ix < 6i32 {
             let qx: i32 = qx0 + ix
@@ -4232,6 +4638,32 @@ pub fn mc264_generate_chunk_with_scratch(
                 let qz: i32 = qz0 + iz
                 let bz_q: i32 = qz << 2i32
                 let col_qbase: u64 = ((ix * 6i32 + iz) * qny).to_u64()
+                let qb_slot: u64 = 0u64
+                if use_qb_cache {
+                    qb_slot = ((((qx & 63i32) << 6i32) | (qz & 63i32))).to_u64()
+                    if scratch.qb_col_ep[qb_slot] == cur_dim_ep
+                        && scratch.qb_col_qx[qb_slot] == qx
+                        && scratch.qb_col_qz[qb_slot] == qz
+                        && scratch.qb_col_qy0[qb_slot] == qy0
+                        && scratch.qb_col_qny[qb_slot] == qny.to_u16()
+                    {
+                        let cv_base: u64 = qb_slot * 128u64
+                        let iy: i32 = 0i32
+                        while iy < qny {
+                            let b: u16 = scratch.qb_col_vals[cv_base + iy.to_u64()]
+                            scratch.quart_biomes[col_qbase + iy.to_u64()] = b
+                            let bu: u64 = b.to_u64()
+                            if bu < 256u64 {
+                                present_biomes[bu >> 6u64] = present_biomes[bu >> 6u64] | (1u64 << (bu & 63u64))
+                            } else {
+                                present_overflow = true
+                            }
+                            iy += 1i32
+                        }
+                        iz += 1i32
+                        continue
+                    }
+                }
                 if is_mn {
                     // Hoist Y-independent climate channels (e.g. t, h, c, e, w in Overworld) ONCE per column!
                     let q2d: [i64; 6] = [0i64; 6]
@@ -4276,6 +4708,19 @@ pub fn mc264_generate_chunk_with_scratch(
                         iy += 1i32
                     }
                 }
+                if use_qb_cache {
+                    scratch.qb_col_ep[qb_slot] = cur_dim_ep
+                    scratch.qb_col_qx[qb_slot] = qx
+                    scratch.qb_col_qz[qb_slot] = qz
+                    scratch.qb_col_qy0[qb_slot] = qy0
+                    scratch.qb_col_qny[qb_slot] = qny.to_u16()
+                    let cv_base: u64 = qb_slot * 128u64
+                    let iy: i32 = 0i32
+                    while iy < qny {
+                        scratch.qb_col_vals[cv_base + iy.to_u64()] = scratch.quart_biomes[col_qbase + iy.to_u64()]
+                        iy += 1i32
+                    }
+                }
                 iz += 1i32
             }
             ix += 1i32
@@ -4310,33 +4755,152 @@ pub fn mc264_generate_chunk_with_scratch(
         cd_i += 1u64
     }
 
-    // Populate per-chunk dead-ore-vein table by scanning coarse `ore_vein/toggle` upscale grid once.
+    // Populate per-chunk dead-ore-vein & per-(4x8x4)-cell active tables using tight one-sided
+    // `toggle` dead bounds + exact convex-hull pruning on `ore_vein_a` and `ore_vein_b`!
     let n_ov: u64 = dim.ore_veins.len()
     while scratch.ore_vein_dead.len() < n_ov {
         scratch.ore_vein_dead.push(0u8)
+        scratch.ov_cell_valid.push(0u8)
+    }
+    let need_ov_cells: u64 = n_ov * 1024u64
+    while scratch.ov_cell_act.len() < need_ov_cells {
+        scratch.ov_cell_act.push(0u8)
     }
     let ov_i: u64 = 0u64
     while ov_i < n_ov {
         let spec: Mc264OreVeinSpec = dim.ore_veins[ov_i]
         let dead: u8 = 0u8
+        scratch.ov_cell_valid[ov_i] = 0u8
         if spec.has_toggle_skip && scratch.up_nx[spec.toggle_up_slot.to_u64()] > 0u64 {
             let t_slot: u64 = spec.toggle_up_slot.to_u64()
             mc264_ensure_upscale_grid(dim, t_slot, mut scratch)
+            let sp_t: Mc264UpscaleSpec = dim.df_upscales[t_slot]
             let off: u64 = scratch.up_offset[t_slot]
-            let n_tot: u64 = scratch.up_nx[t_slot] * scratch.up_ny[t_slot] * scratch.up_nz[t_slot]
+            let nx_t: u64 = scratch.up_nx[t_slot]
+            let ny_t: u64 = scratch.up_ny[t_slot]
+            let nz_t: u64 = scratch.up_nz[t_slot]
             let lo: f32 = spec.toggle_dead_lo
             let hi: f32 = spec.toggle_dead_hi
-            let any_active: bool = false
-            let k: u64 = 0u64
-            while k < n_tot {
-                let v: f32 = scratch.up_buf[off + k]
-                if v < lo || v >= hi {
-                    any_active = true
-                    break
+            if sp_t.cx == 4u32 && sp_t.cz == 4u32 && nx_t == 5u64 && nz_t == 5u64 && ny_t >= 2u64 && ny_t <= 65u64 {
+                let csy_t: i32 = sp_t.cy.to_i32()
+                let iy_lo: u64 = 0u64
+                let iy_hi: u64 = ny_t - 1u64
+                if spec.has_y_bounds {
+                    let y0_rel: i32 = spec.min_y - min_y
+                    if y0_rel > 0i32 { iy_lo = (y0_rel / csy_t).to_u64() }
+                    let y1_rel: i32 = spec.max_y_excl - 1i32 - min_y
+                    if y1_rel < 0i32 {
+                        iy_hi = 0u64
+                    } else {
+                        let hi_cand: u64 = (y1_rel / csy_t).to_u64() + 1u64
+                        if hi_cand < iy_hi { iy_hi = hi_cand }
+                    }
                 }
-                k += 1u64
+                let use_ridge: bool = spec.has_ridge_skip
+                    && spec.ridge_a_slot.to_u64() < dim.df_upscales.len()
+                    && spec.ridge_b_slot.to_u64() < dim.df_upscales.len()
+                    && scratch.up_nx[spec.ridge_a_slot.to_u64()] == 5u64
+                    && scratch.up_nz[spec.ridge_a_slot.to_u64()] == 5u64
+                    && scratch.up_ny[spec.ridge_a_slot.to_u64()] == ny_t
+                    && scratch.up_nx[spec.ridge_b_slot.to_u64()] == 5u64
+                    && scratch.up_nz[spec.ridge_b_slot.to_u64()] == 5u64
+                    && scratch.up_ny[spec.ridge_b_slot.to_u64()] == ny_t
+                let ra_s: u64 = if use_ridge { spec.ridge_a_slot.to_u64() } else { 0u64 }
+                let rb_s: u64 = if use_ridge { spec.ridge_b_slot.to_u64() } else { 0u64 }
+                let ra_off: u64 = if use_ridge { scratch.up_offset[ra_s] } else { 0u64 }
+                let rb_off: u64 = if use_ridge { scratch.up_offset[rb_s] } else { 0u64 }
+                let sp_ra: Mc264UpscaleSpec = if use_ridge { dim.df_upscales[ra_s] } else { sp_t }
+                let sp_rb: Mc264UpscaleSpec = if use_ridge { dim.df_upscales[rb_s] } else { sp_t }
+                let rth: f32 = spec.ridge_thresh
+                let neg_rth: f32 = -rth
+                let act_base: u64 = ov_i * 1024u64
+                let zi: u64 = 0u64
+                while zi < 1024u64 {
+                    scratch.ov_cell_act[act_base + zi] = 0u8
+                    zi += 1u64
+                }
+                let any_active: bool = false
+                let ix_t: u64 = 0u64
+                while ix_t < 4u64 {
+                    let iz_t: u64 = 0u64
+                    while iz_t < 4u64 {
+                        let p00: u64 = (ix_t * 5u64 + iz_t) * ny_t
+                        let p10: u64 = ((ix_t + 1u64) * 5u64 + iz_t) * ny_t
+                        let p01: u64 = (ix_t * 5u64 + (iz_t + 1u64)) * ny_t
+                        let p11: u64 = ((ix_t + 1u64) * 5u64 + (iz_t + 1u64)) * ny_t
+                        let cell_col: u64 = act_base + (ix_t * 4u64 + iz_t) * 64u64
+                        let iy_t: u64 = iy_lo
+                        while iy_t < iy_hi {
+                            let c0: f32 = scratch.up_buf[off + p00 + iy_t]
+                            let c1: f32 = scratch.up_buf[off + p00 + iy_t + 1u64]
+                            let c2: f32 = scratch.up_buf[off + p10 + iy_t]
+                            let c3: f32 = scratch.up_buf[off + p10 + iy_t + 1u64]
+                            let c4: f32 = scratch.up_buf[off + p01 + iy_t]
+                            let c5: f32 = scratch.up_buf[off + p01 + iy_t + 1u64]
+                            let c6: f32 = scratch.up_buf[off + p11 + iy_t]
+                            let c7: f32 = scratch.up_buf[off + p11 + iy_t + 1u64]
+                            if c0 >= lo && c0 < hi && c1 >= lo && c1 < hi
+                                && c2 >= lo && c2 < hi && c3 >= lo && c3 < hi
+                                && c4 >= lo && c4 < hi && c5 >= lo && c5 < hi
+                                && c6 >= lo && c6 < hi && c7 >= lo && c7 < hi
+                            {
+                                iy_t += 1u64
+                                continue
+                            }
+                            if use_ridge {
+                                let a0: f32 = mc264_up_corner(dim, sp_ra, ra_off + p00 + iy_t, ix_t, iy_t, iz_t, mut scratch)
+                                let a1: f32 = mc264_up_corner(dim, sp_ra, ra_off + p00 + iy_t + 1u64, ix_t, iy_t + 1u64, iz_t, mut scratch)
+                                let a2: f32 = mc264_up_corner(dim, sp_ra, ra_off + p10 + iy_t, ix_t + 1u64, iy_t, iz_t, mut scratch)
+                                let a3: f32 = mc264_up_corner(dim, sp_ra, ra_off + p10 + iy_t + 1u64, ix_t + 1u64, iy_t + 1u64, iz_t, mut scratch)
+                                let a4: f32 = mc264_up_corner(dim, sp_ra, ra_off + p01 + iy_t, ix_t, iy_t, iz_t + 1u64, mut scratch)
+                                let a5: f32 = mc264_up_corner(dim, sp_ra, ra_off + p01 + iy_t + 1u64, ix_t, iy_t + 1u64, iz_t + 1u64, mut scratch)
+                                let a6: f32 = mc264_up_corner(dim, sp_ra, ra_off + p11 + iy_t, ix_t + 1u64, iy_t, iz_t + 1u64, mut scratch)
+                                let a7: f32 = mc264_up_corner(dim, sp_ra, ra_off + p11 + iy_t + 1u64, ix_t + 1u64, iy_t + 1u64, iz_t + 1u64, mut scratch)
+                                if (a0 > rth && a1 > rth && a2 > rth && a3 > rth && a4 > rth && a5 > rth && a6 > rth && a7 > rth)
+                                    || (a0 < neg_rth && a1 < neg_rth && a2 < neg_rth && a3 < neg_rth && a4 < neg_rth && a5 < neg_rth && a6 < neg_rth && a7 < neg_rth)
+                                {
+                                    iy_t += 1u64
+                                    continue
+                                }
+                                let b0: f32 = mc264_up_corner(dim, sp_rb, rb_off + p00 + iy_t, ix_t, iy_t, iz_t, mut scratch)
+                                let b1: f32 = mc264_up_corner(dim, sp_rb, rb_off + p00 + iy_t + 1u64, ix_t, iy_t + 1u64, iz_t, mut scratch)
+                                let b2: f32 = mc264_up_corner(dim, sp_rb, rb_off + p10 + iy_t, ix_t + 1u64, iy_t, iz_t, mut scratch)
+                                let b3: f32 = mc264_up_corner(dim, sp_rb, rb_off + p10 + iy_t + 1u64, ix_t + 1u64, iy_t + 1u64, iz_t, mut scratch)
+                                let b4: f32 = mc264_up_corner(dim, sp_rb, rb_off + p01 + iy_t, ix_t, iy_t, iz_t + 1u64, mut scratch)
+                                let b5: f32 = mc264_up_corner(dim, sp_rb, rb_off + p01 + iy_t + 1u64, ix_t, iy_t + 1u64, iz_t + 1u64, mut scratch)
+                                let b6: f32 = mc264_up_corner(dim, sp_rb, rb_off + p11 + iy_t, ix_t + 1u64, iy_t, iz_t + 1u64, mut scratch)
+                                let b7: f32 = mc264_up_corner(dim, sp_rb, rb_off + p11 + iy_t + 1u64, ix_t + 1u64, iy_t + 1u64, iz_t + 1u64, mut scratch)
+                                if (b0 > rth && b1 > rth && b2 > rth && b3 > rth && b4 > rth && b5 > rth && b6 > rth && b7 > rth)
+                                    || (b0 < neg_rth && b1 < neg_rth && b2 < neg_rth && b3 < neg_rth && b4 < neg_rth && b5 < neg_rth && b6 < neg_rth && b7 < neg_rth)
+                                {
+                                    iy_t += 1u64
+                                    continue
+                                }
+                            }
+                            scratch.ov_cell_act[cell_col + iy_t] = 1u8
+                            any_active = true
+                            iy_t += 1u64
+                        }
+                        iz_t += 1u64
+                    }
+                    ix_t += 1u64
+                }
+                scratch.ov_cell_valid[ov_i] = 1u8
+                if !any_active { dead = 1u8 }
+            } else {
+                let n_tot: u64 = nx_t * ny_t * nz_t
+                let any_active: bool = false
+                let k: u64 = 0u64
+                while k < n_tot {
+                    let v: f32 = scratch.up_buf[off + k]
+                    if v < lo || v >= hi {
+                        any_active = true
+                        break
+                    }
+                    k += 1u64
+                }
+                if !any_active { dead = 1u8 }
             }
-            if !any_active { dead = 1u8 }
         }
         scratch.ore_vein_dead[ov_i] = dead
         ov_i += 1u64
@@ -4388,9 +4952,21 @@ pub fn mc264_generate_chunk_with_scratch(
             has_low_band: false,
             low_min_y: 0i32,
             low_max_y: -1i32,
+            low_grad_end: -1i32,
+            low_grad_rng: 0u32,
             low_block_idx: 0u32,
             has_excl_biomes: false,
             excl_biomes: [0u64; 4],
+            n_ug_bands: 0u32,
+            ug_total_bands: 0u32,
+            ug_biome_idx: [0u16; 4],
+            ug_noise_idx: [0u32; 4],
+            ug_band_start: [0u32; 4],
+            ug_band_count: [0u32; 4],
+            ug_lo: [0.0f64; 16],
+            ug_hi: [0.0f64; 16],
+            ug_blk: [0u32; 16],
+            ug_biomes: [0u64; 4],
         }, dim.interior_block_idx)
     } else {
         mat_analyze_chunk_interior(
@@ -4398,6 +4974,8 @@ pub fn mc264_generate_chunk_with_scratch(
             dim.mat_seq_items.view_of(),
             dim.mat_conds.view_of(),
             dim.mat_biome_items.view_of(),
+            dim.mat_thresh_lo.view_of(),
+            dim.mat_thresh_hi.view_of(),
             scratch.cond_dead.view_of(),
             scratch.ore_vein_dead.view_of(),
             true,
@@ -4419,32 +4997,82 @@ pub fn mc264_generate_chunk_with_scratch(
     let int_has_low: bool = ig.has_low_band
     let int_low_min_y: i32 = ig.low_min_y
     let int_low_max_y: i32 = ig.low_max_y
+    let int_has_low_grad: bool = int_has_low && ig.low_grad_end == int_min_y && int_min_y > int_low_max_y
+    let int_low_grad_rng: u64 = ig.low_grad_rng.to_u64()
+    let int_low_grad_span: f64 = if int_has_low_grad { (int_min_y - int_low_max_y).to_f64() } else { 1.0f64 }
     let int_low_block: u32 = if int_has_low { dim.block_ids[ig.low_block_idx.to_u64()] } else { 0u32 }
     let int_low_uncarvable: bool = if int_has_low { mc264_is_uncarvable(dim, int_low_block) } else { false }
     let int_has_excl: bool = int_fast && ig.has_excl_biomes
+    let int_has_ug: bool = int_fast && ig.n_ug_bands > 0u32
     let q_excl_lo: [u64; 36] = [0u64; 36]
     let q_excl_hi: [u64; 36] = [0u64; 36]
-    if int_has_excl {
+    let q_ug_lo: [u64; 36] = [0u64; 36]
+    let q_ug_hi: [u64; 36] = [0u64; 36]
+    if int_has_excl || int_has_ug {
         let qcol: u64 = 0u64
         while qcol < 36u64 {
             let qb_base: u64 = qcol * qny.to_u64()
             let m_lo: u64 = 0u64
             let m_hi: u64 = 0u64
+            let u_lo: u64 = 0u64
+            let u_hi: u64 = 0u64
             let qiy: i32 = 0i32
             while qiy < qny {
                 let bu: u64 = scratch.quart_biomes[qb_base + qiy.to_u64()].to_u64()
-                if bu < 256u64 && (ig.excl_biomes[bu >> 6u64] & (1u64 << (bu & 63u64))) != 0u64 {
-                    if qiy < 64i32 {
-                        m_lo = m_lo | (1u64 << qiy.to_u64())
-                    } else {
-                        m_hi = m_hi | (1u64 << (qiy - 64i32).to_u64())
+                if bu < 256u64 {
+                    let bword: u64 = bu >> 6u64
+                    let bbit: u64 = 1u64 << (bu & 63u64)
+                    if int_has_excl && (ig.excl_biomes[bword] & bbit) != 0u64 {
+                        if qiy < 64i32 { m_lo = m_lo | (1u64 << qiy.to_u64()) }
+                        else { m_hi = m_hi | (1u64 << (qiy - 64i32).to_u64()) }
+                    }
+                    if int_has_ug && (ig.ug_biomes[bword] & bbit) != 0u64 {
+                        if qiy < 64i32 { u_lo = u_lo | (1u64 << qiy.to_u64()) }
+                        else { u_hi = u_hi | (1u64 << (qiy - 64i32).to_u64()) }
                     }
                 }
                 qiy += 1i32
             }
             q_excl_lo[qcol] = m_lo
             q_excl_hi[qcol] = m_hi
+            q_ug_lo[qcol] = u_lo
+            q_ug_hi[qcol] = u_hi
             qcol += 1u64
+        }
+    }
+    // Precompute per-4x4-cell active ore-vein mask ONCE per chunk from `ov_cell_act`!
+    let cell_ore_mask: [u64; 16] = [0u64; 16]
+    if int_fast && int_ore_mask != 0u64 {
+        let om_c: u64 = int_ore_mask
+        let vi_c: u64 = 0u64
+        while om_c != 0u64 {
+            if (om_c & 1u64) != 0u64 {
+                let bit_c: u64 = 1u64 << vi_c
+                if vi_c < scratch.ov_cell_valid.len() && scratch.ov_cell_valid[vi_c] != 0u8 {
+                    let act_base: u64 = vi_c * 1024u64
+                    let ci_m: u64 = 0u64
+                    while ci_m < 16u64 {
+                        let cb: u64 = act_base + ci_m * 64u64
+                        let py: u64 = 0u64
+                        while py < 64u64 {
+                            if scratch.ov_cell_act[cb + py] != 0u8 {
+                                cell_ore_mask[ci_m] = cell_ore_mask[ci_m] | bit_c
+                                break
+                            }
+                            py += 1u64
+                        }
+                        ci_m += 1u64
+                    }
+                } else {
+                    let ci_m: u64 = 0u64
+                    while ci_m < 16u64 {
+                        cell_ore_mask[ci_m] = cell_ore_mask[ci_m] | bit_c
+                        ci_m += 1u64
+                    }
+                }
+            }
+            om_c = om_c >> 1u64
+            vi_c += 1u64
         }
     }
 
@@ -4538,25 +5166,45 @@ pub fn mc264_generate_chunk_with_scratch(
             let col_has_excl: bool = false
             let col_d_lo: u64 = 0u64
             let col_d_hi: u64 = 0u64
-            if int_has_excl {
+            let col_has_ug: bool = false
+            let col_ug_lo: u64 = 0u64
+            let col_ug_hi: u64 = 0u64
+            if int_has_excl || int_has_ug {
                 let c00: u64 = (bqx * 6i32 + bqz).to_u64()
                 let c10: u64 = ((bqx + 1i32) * 6i32 + bqz).to_u64()
                 let c01: u64 = (bqx * 6i32 + (bqz + 1i32)).to_u64()
                 let c11: u64 = ((bqx + 1i32) * 6i32 + (bqz + 1i32)).to_u64()
-                let u_lo: u64 = q_excl_lo[c00] | q_excl_lo[c10] | q_excl_lo[c01] | q_excl_lo[c11]
-                let u_hi: u64 = q_excl_hi[c00] | q_excl_hi[c10] | q_excl_hi[c01] | q_excl_hi[c11]
-                if (u_lo | u_hi) != 0u64 {
-                    col_has_excl = true
-                    if dim.climate_is_2d {
-                        col_d_lo = u_lo
-                        col_d_hi = u_hi
-                    } else {
-                        // Voronoi zoom samples `{ly0, ly0 + 1}`, so dilate downward by 1 bit.
-                        col_d_lo = u_lo | (u_lo >> 1u64) | (u_hi << 63u64)
-                        col_d_hi = u_hi | (u_hi >> 1u64)
+                if int_has_excl {
+                    let u_lo: u64 = q_excl_lo[c00] | q_excl_lo[c10] | q_excl_lo[c01] | q_excl_lo[c11]
+                    let u_hi: u64 = q_excl_hi[c00] | q_excl_hi[c10] | q_excl_hi[c01] | q_excl_hi[c11]
+                    if (u_lo | u_hi) != 0u64 {
+                        col_has_excl = true
+                        if dim.climate_is_2d {
+                            col_d_lo = u_lo
+                            col_d_hi = u_hi
+                        } else {
+                            // Voronoi zoom samples `{ly0, ly0 + 1}`, so dilate downward by 1 bit.
+                            col_d_lo = u_lo | (u_lo >> 1u64) | (u_hi << 63u64)
+                            col_d_hi = u_hi | (u_hi >> 1u64)
+                        }
+                    }
+                }
+                if int_has_ug {
+                    let g_lo: u64 = q_ug_lo[c00] | q_ug_lo[c10] | q_ug_lo[c01] | q_ug_lo[c11]
+                    let g_hi: u64 = q_ug_hi[c00] | q_ug_hi[c10] | q_ug_hi[c01] | q_ug_hi[c11]
+                    if (g_lo | g_hi) != 0u64 {
+                        col_has_ug = true
+                        if dim.climate_is_2d {
+                            col_ug_lo = g_lo
+                            col_ug_hi = g_hi
+                        } else {
+                            col_ug_lo = g_lo | (g_lo >> 1u64) | (g_hi << 63u64)
+                            col_ug_hi = g_hi | (g_hi >> 1u64)
+                        }
                     }
                 }
             }
+            let col_ore_mask: u64 = cell_ore_mask[((lx >> 2i32) * 4i32 + (lz >> 2i32)).to_u64()]
 
             xz_stamp += 1u32
             let ctx: MatEvalCtx = MatEvalCtx {
@@ -4588,6 +5236,13 @@ pub fn mc264_generate_chunk_with_scratch(
             let water_height: i32 = MC264_I32_MIN
             let ceiling_below: i32 = MC264_I32_MAX
             let carved_surface: bool = false
+            let ug_c_ly: i32 = -99999i32
+            let ug_c_uni: bool = false
+            let ug_c_biome: u16 = 0xFFFFu16
+            let c00_qb: u64 = ((bqx * 6i32 + bqz) * qny).to_u64()
+            let c10_qb: u64 = (((bqx + 1i32) * 6i32 + bqz) * qny).to_u64()
+            let c01_qb: u64 = ((bqx * 6i32 + (bqz + 1i32)) * qny).to_u64()
+            let c11_qb: u64 = (((bqx + 1i32) * 6i32 + (bqz + 1i32)) * qny).to_u64()
             let iy: i32 = top_iy
             while iy >= 0i32 {
                 let wy: i32 = min_y + iy
@@ -4641,15 +5296,24 @@ pub fn mc264_generate_chunk_with_scratch(
                     if int_fast
                         && y_not_excl
                         && wy <= col_int_max_y
-                        && ((wy >= int_min_y) || (int_has_low && wy >= int_low_min_y && wy <= int_low_max_y))
+                        && ((wy >= int_min_y) || (int_has_low && wy >= int_low_min_y && (wy <= int_low_max_y || int_has_low_grad)))
                         && stone_depth_above > col_sda_lim
                         && stone_depth_below > col_sdb_lim
                         && !carved_surface
                     {
-                        let chosen_blk: u32 = if wy >= int_min_y { int_block } else { int_low_block }
-                        let chosen_unc: bool = if wy >= int_min_y { int_uncarvable } else { int_low_uncarvable }
-                        if int_ore_mask != 0u64 {
-                            let om: u64 = int_ore_mask
+                        let chosen_blk: u32 = if wy >= int_min_y {
+                            int_block
+                        } else if wy <= int_low_max_y {
+                            int_low_block
+                        } else {
+                            let prob_l: f64 = 1.0f64 + ((wy - int_low_max_y).to_f64() / int_low_grad_span) * (-1.0f64)
+                            let pr_l: McRng = dim.mat_rng_pos[int_low_grad_rng].at(wx, wy, wz)
+                            if pr_l.next_float().to_f64() < prob_l { int_low_block } else { int_block }
+                        }
+                        let chosen_unc: bool = if chosen_blk == int_block { int_uncarvable } else { int_low_uncarvable }
+                        let ore_hit: bool = false
+                        if col_ore_mask != 0u64 {
+                            let om: u64 = col_ore_mask
                             let vi_ov: u64 = 0u64
                             while om != 0u64 {
                                 if (om & 1u64) != 0u64 {
@@ -4659,32 +5323,38 @@ pub fn mc264_generate_chunk_with_scratch(
                                         if spec.has_toggle_skip {
                                             let ts: u64 = spec.toggle_up_slot.to_u64()
                                             let sp_t: Mc264UpscaleSpec = dim.df_upscales[ts]
-                                            let off_t: u64 = scratch.up_offset[ts]
-                                            let ny_t: u64 = scratch.up_ny[ts]
-                                            let nz_t: u64 = scratch.up_nz[ts]
                                             let ix_t: u64 = (lx / sp_t.cx.to_i32()).to_u64()
                                             let iy_t: u64 = (iy / sp_t.cy.to_i32()).to_u64()
                                             let iz_t: u64 = (lz / sp_t.cz.to_i32()).to_u64()
-                                            let b00: u64 = off_t + (ix_t * nz_t + iz_t) * ny_t + iy_t
-                                            let b10: u64 = off_t + ((ix_t + 1u64) * nz_t + iz_t) * ny_t + iy_t
-                                            let b01: u64 = off_t + (ix_t * nz_t + (iz_t + 1u64)) * ny_t + iy_t
-                                            let b11: u64 = off_t + ((ix_t + 1u64) * nz_t + (iz_t + 1u64)) * ny_t + iy_t
-                                            let lo: f32 = spec.toggle_dead_lo
-                                            let hi: f32 = spec.toggle_dead_hi
-                                            let c0: f32 = scratch.up_buf[b00]
-                                            let c1: f32 = scratch.up_buf[b00 + 1u64]
-                                            let c2: f32 = scratch.up_buf[b10]
-                                            let c3: f32 = scratch.up_buf[b10 + 1u64]
-                                            let c4: f32 = scratch.up_buf[b01]
-                                            let c5: f32 = scratch.up_buf[b01 + 1u64]
-                                            let c6: f32 = scratch.up_buf[b11]
-                                            let c7: f32 = scratch.up_buf[b11 + 1u64]
-                                            if c0 >= lo && c0 < hi && c1 >= lo && c1 < hi
-                                                && c2 >= lo && c2 < hi && c3 >= lo && c3 < hi
-                                                && c4 >= lo && c4 < hi && c5 >= lo && c5 < hi
-                                                && c6 >= lo && c6 < hi && c7 >= lo && c7 < hi
-                                            {
-                                                ov_skip = true
+                                            if vi_ov < scratch.ov_cell_valid.len() && scratch.ov_cell_valid[vi_ov] != 0u8 && iy_t < 64u64 {
+                                                if scratch.ov_cell_act[vi_ov * 1024u64 + (ix_t * 4u64 + iz_t) * 64u64 + iy_t] == 0u8 {
+                                                    ov_skip = true
+                                                }
+                                            } else {
+                                                let off_t: u64 = scratch.up_offset[ts]
+                                                let ny_t: u64 = scratch.up_ny[ts]
+                                                let nz_t: u64 = scratch.up_nz[ts]
+                                                let b00: u64 = off_t + (ix_t * nz_t + iz_t) * ny_t + iy_t
+                                                let b10: u64 = off_t + ((ix_t + 1u64) * nz_t + iz_t) * ny_t + iy_t
+                                                let b01: u64 = off_t + (ix_t * nz_t + (iz_t + 1u64)) * ny_t + iy_t
+                                                let b11: u64 = off_t + ((ix_t + 1u64) * nz_t + (iz_t + 1u64)) * ny_t + iy_t
+                                                let lo: f32 = spec.toggle_dead_lo
+                                                let hi: f32 = spec.toggle_dead_hi
+                                                let c0: f32 = scratch.up_buf[b00]
+                                                let c1: f32 = scratch.up_buf[b00 + 1u64]
+                                                let c2: f32 = scratch.up_buf[b10]
+                                                let c3: f32 = scratch.up_buf[b10 + 1u64]
+                                                let c4: f32 = scratch.up_buf[b01]
+                                                let c5: f32 = scratch.up_buf[b01 + 1u64]
+                                                let c6: f32 = scratch.up_buf[b11]
+                                                let c7: f32 = scratch.up_buf[b11 + 1u64]
+                                                if c0 >= lo && c0 < hi && c1 >= lo && c1 < hi
+                                                    && c2 >= lo && c2 < hi && c3 >= lo && c3 < hi
+                                                    && c4 >= lo && c4 < hi && c5 >= lo && c5 < hi
+                                                    && c6 >= lo && c6 < hi && c7 >= lo && c7 < hi
+                                                {
+                                                    ov_skip = true
+                                                }
                                             }
                                         }
                                         if !ov_skip {
@@ -4708,6 +5378,7 @@ pub fn mc264_generate_chunk_with_scratch(
                                                         chosen_blk = dim.block_ids[spec.filler_block_idx.to_u64()]
                                                     }
                                                     chosen_unc = mc264_is_uncarvable(dim, chosen_blk)
+                                                    ore_hit = true
                                                     break
                                                 }
                                             }
@@ -4716,6 +5387,74 @@ pub fn mc264_generate_chunk_with_scratch(
                                 }
                                 om = om >> 1u64
                                 vi_ov += 1u64
+                            }
+                        }
+                        if !ore_hit && col_has_ug {
+                            let ly_u: i32 = if dim.climate_is_2d { 0i32 } else { ((wy - 2i32) >> 2i32) - qy0 }
+                            let ug_y_active: bool = if dim.climate_is_2d {
+                                true
+                            } else if ly_u < 64i32 {
+                                ((col_ug_lo >> ly_u.to_u64()) & 1u64) != 0u64
+                            } else {
+                                ((col_ug_hi >> (ly_u - 64i32).to_u64()) & 1u64) != 0u64
+                            }
+                            if ug_y_active {
+                                let cur_b: u16 = if col_uniform_biome {
+                                    col_biome_val
+                                } else {
+                                    if !dim.climate_is_2d && ly_u != ug_c_ly {
+                                        ug_c_ly = ly_u
+                                        let y0c: u64 = if ly_u < 0i32 { 0u64 } else if ly_u >= qny { (qny - 1i32).to_u64() } else { ly_u.to_u64() }
+                                        let y1c: u64 = if ly_u + 1i32 < 0i32 { 0u64 } else if ly_u + 1i32 >= qny { (qny - 1i32).to_u64() } else { (ly_u + 1i32).to_u64() }
+                                        let qb0: u16 = scratch.quart_biomes[c00_qb + y0c]
+                                        if scratch.quart_biomes[c00_qb + y1c] == qb0
+                                            && scratch.quart_biomes[c10_qb + y0c] == qb0
+                                            && scratch.quart_biomes[c10_qb + y1c] == qb0
+                                            && scratch.quart_biomes[c01_qb + y0c] == qb0
+                                            && scratch.quart_biomes[c01_qb + y1c] == qb0
+                                            && scratch.quart_biomes[c11_qb + y0c] == qb0
+                                            && scratch.quart_biomes[c11_qb + y1c] == qb0
+                                        {
+                                            ug_c_uni = true
+                                            ug_c_biome = qb0
+                                        } else {
+                                            ug_c_uni = false
+                                        }
+                                    }
+                                    if ug_c_uni {
+                                        ug_c_biome
+                                    } else {
+                                        mc264_lookup_zoom_biome(dim, wx, wy, wz, qx0, qy0, qz0, qny, mut scratch)
+                                    }
+                                }
+                                let ugi: u64 = 0u64
+                                let ug_n: u64 = ig.n_ug_bands.to_u64()
+                                while ugi < ug_n {
+                                    if cur_b == ig.ug_biome_idx[ugi] {
+                                        let ni_ug: u64 = ig.ug_noise_idx[ugi].to_u64()
+                                        let nv_ug: f64 = if dim.normal_noises[ni_ug].layers.len() <= 16u64 {
+                                            if scratch.n3d_col.stamp != xz_stamp || scratch.n3d_col.noise_idx != ni_ug {
+                                                scratch.n3d_col.prepare(dim.normal_noises[ni_ug], wx, wz, xz_stamp, ni_ug)
+                                            }
+                                            scratch.n3d_col.eval_y(dim.normal_noises[ni_ug], wy).to_f64()
+                                        } else {
+                                            dim.normal_noises[ni_ug].get(wx.to_f64(), wy.to_f64(), wz.to_f64()).to_f64()
+                                        }
+                                        let bs_u: u64 = ig.ug_band_start[ugi].to_u64()
+                                        let be_u: u64 = bs_u + ig.ug_band_count[ugi].to_u64()
+                                        let bi_u: u64 = bs_u
+                                        while bi_u < be_u {
+                                            if nv_ug >= ig.ug_lo[bi_u] && nv_ug <= ig.ug_hi[bi_u] {
+                                                chosen_blk = dim.block_ids[ig.ug_blk[bi_u].to_u64()]
+                                                chosen_unc = mc264_is_uncarvable(dim, chosen_blk)
+                                                break
+                                            }
+                                            bi_u += 1u64
+                                        }
+                                        break
+                                    }
+                                    ugi += 1u64
+                                }
                             }
                         }
                         if carved && !chosen_unc {
@@ -4978,17 +5717,8 @@ priv fn mc264_fill_col_kinds_ow_noodle(
                     ra101 = mc264_up_corner(dim, ra_sp, ra_off + idx11, ix_c + 1u64, iy_c, iz_c + 1u64, mut scratch)
                     ra111 = mc264_up_corner(dim, ra_sp, ra_off + idx11 + 1u64, ix_c + 1u64, iy_c + 1u64, iz_c + 1u64, mut scratch)
 
-                    rb000 = mc264_up_corner(dim, rb_sp, rb_off + idx00, ix_c, iy_c, iz_c, mut scratch)
-                    rb010 = mc264_up_corner(dim, rb_sp, rb_off + idx00 + 1u64, ix_c, iy_c + 1u64, iz_c, mut scratch)
-                    rb100 = mc264_up_corner(dim, rb_sp, rb_off + idx10, ix_c + 1u64, iy_c, iz_c, mut scratch)
-                    rb110 = mc264_up_corner(dim, rb_sp, rb_off + idx10 + 1u64, ix_c + 1u64, iy_c + 1u64, iz_c, mut scratch)
-                    rb001 = mc264_up_corner(dim, rb_sp, rb_off + idx01, ix_c, iy_c, iz_c + 1u64, mut scratch)
-                    rb011 = mc264_up_corner(dim, rb_sp, rb_off + idx01 + 1u64, ix_c, iy_c + 1u64, iz_c + 1u64, mut scratch)
-                    rb101 = mc264_up_corner(dim, rb_sp, rb_off + idx11, ix_c + 1u64, iy_c, iz_c + 1u64, mut scratch)
-                    rb111 = mc264_up_corner(dim, rb_sp, rb_off + idx11 + 1u64, ix_c + 1u64, iy_c + 1u64, iz_c + 1u64, mut scratch)
-
+                    let th_min: f32 = th000
                     if all_main_pos {
-                        let th_min: f32 = th000
                         if th010 < th_min { th_min = th010 }
                         if th100 < th_min { th_min = th100 }
                         if th110 < th_min { th_min = th110 }
@@ -5006,20 +5736,33 @@ priv fn mc264_fill_col_kinds_ow_noodle(
                         if ra101 < ra_min { ra_min = ra101 }; if ra101 > ra_max { ra_max = ra101 }
                         if ra111 < ra_min { ra_min = ra111 }; if ra111 > ra_max { ra_max = ra111 }
                         let abs_ra_lb: f32 = if ra_min > 0.0f32 { ra_min } else if ra_max < 0.0f32 { -ra_max } else { 0.0f32 }
-
-                        let rb_min: f32 = rb000; let rb_max: f32 = rb000
-                        if rb010 < rb_min { rb_min = rb010 }; if rb010 > rb_max { rb_max = rb010 }
-                        if rb100 < rb_min { rb_min = rb100 }; if rb100 > rb_max { rb_max = rb100 }
-                        if rb110 < rb_min { rb_min = rb110 }; if rb110 > rb_max { rb_max = rb110 }
-                        if rb001 < rb_min { rb_min = rb001 }; if rb001 > rb_max { rb_max = rb001 }
-                        if rb011 < rb_min { rb_min = rb011 }; if rb011 > rb_max { rb_max = rb011 }
-                        if rb101 < rb_min { rb_min = rb101 }; if rb101 > rb_max { rb_max = rb101 }
-                        if rb111 < rb_min { rb_min = rb111 }; if rb111 > rb_max { rb_max = rb111 }
-                        let abs_rb_lb: f32 = if rb_min > 0.0f32 { rb_min } else if rb_max < 0.0f32 { -rb_max } else { 0.0f32 }
-
-                        let r_lb: f32 = if abs_ra_lb > abs_rb_lb { abs_ra_lb } else { abs_rb_lb }
-                        if th_min + r_lb * ridge_mul > 1e-5f32 {
+                        if th_min + abs_ra_lb * ridge_mul > 1e-5f32 {
                             cell_solid = true
+                        }
+                    }
+
+                    if !cell_solid {
+                        rb000 = mc264_up_corner(dim, rb_sp, rb_off + idx00, ix_c, iy_c, iz_c, mut scratch)
+                        rb010 = mc264_up_corner(dim, rb_sp, rb_off + idx00 + 1u64, ix_c, iy_c + 1u64, iz_c, mut scratch)
+                        rb100 = mc264_up_corner(dim, rb_sp, rb_off + idx10, ix_c + 1u64, iy_c, iz_c, mut scratch)
+                        rb110 = mc264_up_corner(dim, rb_sp, rb_off + idx10 + 1u64, ix_c + 1u64, iy_c + 1u64, iz_c, mut scratch)
+                        rb001 = mc264_up_corner(dim, rb_sp, rb_off + idx01, ix_c, iy_c, iz_c + 1u64, mut scratch)
+                        rb011 = mc264_up_corner(dim, rb_sp, rb_off + idx01 + 1u64, ix_c, iy_c + 1u64, iz_c + 1u64, mut scratch)
+                        rb101 = mc264_up_corner(dim, rb_sp, rb_off + idx11, ix_c + 1u64, iy_c, iz_c + 1u64, mut scratch)
+                        rb111 = mc264_up_corner(dim, rb_sp, rb_off + idx11 + 1u64, ix_c + 1u64, iy_c + 1u64, iz_c + 1u64, mut scratch)
+                        if all_main_pos {
+                            let rb_min: f32 = rb000; let rb_max: f32 = rb000
+                            if rb010 < rb_min { rb_min = rb010 }; if rb010 > rb_max { rb_max = rb010 }
+                            if rb100 < rb_min { rb_min = rb100 }; if rb100 > rb_max { rb_max = rb100 }
+                            if rb110 < rb_min { rb_min = rb110 }; if rb110 > rb_max { rb_max = rb110 }
+                            if rb001 < rb_min { rb_min = rb001 }; if rb001 > rb_max { rb_max = rb001 }
+                            if rb011 < rb_min { rb_min = rb011 }; if rb011 > rb_max { rb_max = rb011 }
+                            if rb101 < rb_min { rb_min = rb101 }; if rb101 > rb_max { rb_max = rb101 }
+                            if rb111 < rb_min { rb_min = rb111 }; if rb111 > rb_max { rb_max = rb111 }
+                            let abs_rb_lb: f32 = if rb_min > 0.0f32 { rb_min } else if rb_max < 0.0f32 { -rb_max } else { 0.0f32 }
+                            if th_min + abs_rb_lb * ridge_mul > 1e-5f32 {
+                                cell_solid = true
+                            }
                         }
                     }
                 }
@@ -5128,7 +5871,7 @@ priv fn mc264_fill_col_kinds_ow_noodle(
                             }
                             let kind: u8 = if d > 0.0f32 {
                                 MC264_COL_SOLID
-                            } else if aq_en {
+                            } else if aq_en && wy <= scratch.aq_skip_above_y {
                                 mc264_aquifer_compute_substance(dim, wx, wy, wz, d.to_f64(), mut scratch)
                             } else if wy < deep_lava_y {
                                 MC264_COL_DEEP_LAVA
@@ -5355,7 +6098,7 @@ priv fn mc264_fill_col_kinds_upscaled(
                             let wy: i32 = min_y + ly
                             let kind: u8 = if d > 0.0f32 {
                                 MC264_COL_SOLID
-                            } else if aq_en {
+                            } else if aq_en && wy <= scratch.aq_skip_above_y {
                                 mc264_aquifer_compute_substance(dim, wx, wy, wz, d.to_f64(), mut scratch)
                             } else if wy < deep_lava_y {
                                 MC264_COL_DEEP_LAVA
