@@ -1,0 +1,971 @@
+namespace chunk_turbo_gpu
+
+// Blood FFI bridge to `libchunk_turbo_cuda.so` (via `dlopen` shim `cuda_loader.c`)
+// with automatic runtime GPU detection and seamless fallback to `chunk_turbo_lib`
+// CPU SIMD / multi-core generation when no CUDA GPU is available.
+
+/// Execution backend selection for `HybridEngine`.
+@derive(Copy, Eq)
+pub enum Backend {
+    /// Automatically picks CUDA Exact FP64 when GPU is present and `count >= 16`, else CPU Multi-Core.
+    Auto
+    /// Single-threaded pure-Blood SIMD/interval-culled CPU engine.
+    CpuSingle
+    /// Multi-core pure-Blood `PoolTasks` CPU engine.
+    CpuMulti
+    /// Exact IEEE-754 FP64 CUDA GPU + parallel CPU decorate/heightmaps (bit-exact BLAKE3).
+    CudaExactF64
+    /// Full-rate FP32 CUDA GPU + parallel CPU decorate/heightmaps (experimental fast preview/LOD).
+    CudaFastF32
+}
+
+/// CUDA mode constants matching `chunk_turbo_cuda.h`.
+pub const CUDA_MODE_EXACT_F64: i32 = 0i32
+pub const CUDA_MODE_FAST_F32: i32 = 1i32
+pub const CUDA_MODE_EXACT_F64_GPU_ONLY: i32 = 2i32
+pub const CUDA_MODE_FAST_F32_GPU_ONLY: i32 = 3i32
+
+@repr(C) @derive(Copy)
+pub struct CtPerlinDesc {
+    pub perm512: [u8; 512]
+    pub xo: f64
+    pub yo: f64
+    pub zo: f64
+    pub offsets_2d_finite: i32
+    pub offsets_3d_finite: i32
+}
+
+@repr(C) @derive(Copy)
+pub struct CtOctaveEntryDesc {
+    pub perlin: CtPerlinDesc
+    pub freq: f64
+    pub weight: f64
+    pub amp: f64
+}
+
+@repr(C) @derive(Copy)
+pub struct CtNormalNoiseDesc {
+    pub value_factor: f64
+    pub max_value: f64
+    pub first_count: i32
+    pub second_count: i32
+    pub first: [CtOctaveEntryDesc; 16]
+    pub second: [CtOctaveEntryDesc; 16]
+}
+
+@repr(C) @derive(Copy)
+pub struct CtDensityNodeDesc {
+    pub op: u32
+    pub a: u32
+    pub b: u32
+    pub c: u32
+    pub aux: u32
+    pub dep: u8
+    pub pad: [u8; 3]
+    pub p0: f64
+    pub p1: f64
+    pub p2: f64
+    pub p3: f64
+    pub const_val: f64
+}
+
+@repr(C) @derive(Copy)
+pub struct CtSplineKnotDesc {
+    pub loc: f64
+    pub val: f64
+    pub deriv: f64
+}
+
+@repr(C) @derive(Copy)
+pub struct CtSplineDesc {
+    pub count: u32
+    pub pad: u32
+    pub min_bound: f64
+    pub max_bound: f64
+    pub knots: [CtSplineKnotDesc; 32]
+}
+
+@repr(C) @derive(Copy)
+pub struct CtBiomeTargetDesc {
+    pub temp_min: i32
+    pub temp_max: i32
+    pub humid_min: i32
+    pub humid_max: i32
+    pub cont_min: i32
+    pub cont_max: i32
+    pub erosion_min: i32
+    pub erosion_max: i32
+    pub depth_min: i32
+    pub depth_max: i32
+    pub weird_min: i32
+    pub weird_max: i32
+    pub offset: i32
+    pub biome_id: u16
+    pub pad: u16
+}
+
+@repr(C) @derive(Copy)
+pub struct CtSurfaceRuleDesc {
+    pub tag: u32
+    pub i_param: i32
+    pub u_param: u32
+    pub then_rule: u32
+    pub min_noise: f64
+    pub max_noise: f64
+}
+
+@repr(C)
+pub struct CtGenConfigDesc {
+    pub min_y: i32
+    pub height: i32
+    pub sea_level: i32
+    pub stone_state: u32
+    pub deepslate_state: u32
+    pub water_state: u32
+    pub bedrock_state: u32
+    pub air_state: u32
+    pub cave_thresh: f64
+
+    pub density_valid: u32
+    pub density_root: u32
+    pub node_count: u32
+    pub noise_count: u32
+    pub spline_count: u32
+    pub xz_op_count: u32
+    pub y_op_count: u32
+    pub xyz_op_count: u32
+
+    pub biome_target_count: u32
+    pub default_biome: u16
+    pub biomes_depth_invariant: u8
+    pub needs_depth_below: u8
+    pub needs_surface_noise: u8
+    pub has_depth_cap: u8
+    pub pad0: [u8; 2]
+    pub max_depth_above: i32
+
+    pub surface_rule_count: u32
+    pub surface_root_count: u32
+
+    pub compact_palette_len: u32
+    pub pad1: u32
+    pub compact_palette: [u32; 256]
+
+    pub nodes: [CtDensityNodeDesc; 256]
+    pub xz_ops: [u32; 256]
+    pub y_ops: [u32; 256]
+    pub xyz_ops: [u32; 256]
+    pub noises: [CtNormalNoiseDesc; 16]
+    pub cave_noise: CtNormalNoiseDesc
+    pub splines: [CtSplineDesc; 16]
+    pub biome_targets: [CtBiomeTargetDesc; 64]
+    pub surface_rules: [CtSurfaceRuleDesc; 128]
+    pub surface_roots: [u32; 32]
+}
+
+pub shareable extern service CudaShim {
+    fn available() -> i32 = "ct_shim_available"
+    fn device_info(@ptr mut name_buf: [u8], name_cap: std.ffi.CSize, mut out_sm: i32, mut out_vram_mb: i32) -> i32 = "ct_shim_device_info"
+    fn config_create(cfg: CtGenConfigDesc, max_batch: u32) -> u64 = "ct_shim_config_create"
+    fn config_destroy(handle: u64) = "ct_shim_config_destroy"
+    fn generate_batch(
+        handle: u64,
+        mode: i32,
+        seed: u64,
+        @ptr coords_xz: [i32],
+        count: u32,
+        @ptr mut out_voxels: [u32],
+        out_voxels_len: std.ffi.CSize,
+        @ptr mut out_biomes: [u16],
+        out_biomes_len: std.ffi.CSize,
+        @ptr mut out_max_ne: [i32],
+        out_max_ne_len: std.ffi.CSize,
+    ) -> i32 = "ct_shim_generate_batch"
+    fn generate_batch_compact(
+        handle: u64,
+        mode: i32,
+        seed: u64,
+        @ptr coords_xz: [i32],
+        count: u32,
+        mut out_packed_layers: i32,
+    ) -> i32 = "ct_shim_generate_batch_compact"
+    fn unpack_pinned_chunk(
+        handle: u64,
+        chunk_idx: u32,
+        packed_layers: u32,
+        prev_dirty_layers: u32,
+        @ptr mut dst_voxels: [u32],
+        dst_voxels_len: std.ffi.CSize,
+        @ptr mut dst_biomes: [u16],
+        dst_biomes_len: std.ffi.CSize,
+        mut out_max_ne: i32,
+    ) -> i32 = "ct_shim_unpack_pinned_chunk"
+}
+
+/// Returns true when `libchunk_turbo_cuda.so` loaded AND a CUDA GPU is available.
+pub fn cuda_available() -> bool needs { CudaShim } {
+    CudaShim.available() != 0i32
+}
+
+/// GPU device description returned by `cuda_device_info`.
+pub struct GpuDeviceInfo {
+    /// Device name (e.g. `"NVIDIA GeForce RTX 4070 Ti"`).
+    pub name: str
+    /// Number of streaming multiprocessors.
+    pub sm_count: i32
+    /// Total VRAM in MiB.
+    pub vram_mb: i32
+}
+
+/// Queries the active CUDA GPU device info, or `.None` if no CUDA GPU is available.
+pub fn cuda_device_info() -> Option<GpuDeviceInfo> needs { CudaShim } {
+    let buf: [u8; 128] = [0u8; 128]
+    let sm: i32 = 0i32
+    let vram: i32 = 0i32
+    let ok: i32 = CudaShim.device_info(mut buf, std.ffi.CSize.from_u64(128u64), mut sm, mut vram)
+    if ok == 0i32 {
+        return .None
+    }
+    let len: u64 = 0u64
+    while len < 128u64 && buf[len] != 0u8 {
+        len += 1u64
+    }
+    let v: Vec<u8> = Vec.with_capacity<u8>(len)
+    let bi: u64 = 0u64
+    while bi < len {
+        v.push(buf[bi])
+        bi += 1u64
+    }
+    let name: str = try {
+        str.from_utf8(v)?
+    } catch {
+        _ => "CUDA GPU",
+    }
+    .Some(GpuDeviceInfo { name: name, sm_count: sm, vram_mb: vram })
+}
+
+priv fn empty_perlin_desc() -> CtPerlinDesc {
+    CtPerlinDesc {
+        perm512: [0u8; 512],
+        xo: 0.0f64,
+        yo: 0.0f64,
+        zo: 0.0f64,
+        offsets_2d_finite: 0i32,
+        offsets_3d_finite: 0i32,
+    }
+}
+
+priv fn empty_octave_desc() -> CtOctaveEntryDesc {
+    CtOctaveEntryDesc {
+        perlin: empty_perlin_desc(),
+        freq: 0.0f64,
+        weight: 0.0f64,
+        amp: 0.0f64,
+    }
+}
+
+priv fn empty_normal_desc() -> CtNormalNoiseDesc {
+    CtNormalNoiseDesc {
+        value_factor: 0.0f64,
+        max_value: 0.0f64,
+        first_count: 0i32,
+        second_count: 0i32,
+        first: [empty_octave_desc(); 16],
+        second: [empty_octave_desc(); 16],
+    }
+}
+
+priv fn pack_normal_noise(fn_n: chunk_turbo_lib.FastNormalNoise, max_value: f64) -> CtNormalNoiseDesc {
+    let d: CtNormalNoiseDesc = empty_normal_desc()
+    d.value_factor = fn_n.value_factor
+    d.max_value = max_value
+    let fc: u64 = if fn_n.first.octaves.len() < 16u64 { fn_n.first.octaves.len() } else { 16u64 }
+    let sc: u64 = if fn_n.second.octaves.len() < 16u64 { fn_n.second.octaves.len() } else { 16u64 }
+    d.first_count = fc.to_i32()
+    d.second_count = sc.to_i32()
+    let i: u64 = 0u64
+    while i < fc {
+        let e: chunk_turbo_lib.FastOctaveEntry = fn_n.first.octaves[i]
+        d.first[i] = CtOctaveEntryDesc {
+            perlin: CtPerlinDesc {
+                perm512: e.perlin.perm512,
+                xo: e.perlin.xo,
+                yo: e.perlin.yo,
+                zo: e.perlin.zo,
+                offsets_2d_finite: if e.perlin.offsets_2d_finite { 1i32 } else { 0i32 },
+                offsets_3d_finite: if e.perlin.offsets_3d_finite { 1i32 } else { 0i32 },
+            },
+            freq: e.freq,
+            weight: e.weight,
+            amp: e.amp,
+        }
+        i += 1u64
+    }
+    let j: u64 = 0u64
+    while j < sc {
+        let e: chunk_turbo_lib.FastOctaveEntry = fn_n.second.octaves[j]
+        d.second[j] = CtOctaveEntryDesc {
+            perlin: CtPerlinDesc {
+                perm512: e.perlin.perm512,
+                xo: e.perlin.xo,
+                yo: e.perlin.yo,
+                zo: e.perlin.zo,
+                offsets_2d_finite: if e.perlin.offsets_2d_finite { 1i32 } else { 0i32 },
+                offsets_3d_finite: if e.perlin.offsets_3d_finite { 1i32 } else { 0i32 },
+            },
+            freq: e.freq,
+            weight: e.weight,
+            amp: e.amp,
+        }
+        j += 1u64
+    }
+    d
+}
+
+priv fn op_to_tag(op: noise.DensityOp) -> u32 {
+    match op {
+        .Const => 0u32,
+        .Add => 1u32,
+        .Mul => 2u32,
+        .Min => 3u32,
+        .Max => 4u32,
+        .Clamp => 5u32,
+        .Abs => 6u32,
+        .Squeeze => 7u32,
+        .Square => 8u32,
+        .Cube => 9u32,
+        .HalfNeg => 10u32,
+        .QuarterNeg => 11u32,
+        .YGrad => 12u32,
+        .Noise2D => 13u32,
+        .Noise3D => 14u32,
+        .ShiftA => 15u32,
+        .ShiftB => 16u32,
+        .Spline => 17u32,
+        .Interpolate => 18u32,
+    }
+}
+
+priv fn anchor_to_u32(a: noise.YAnchor) -> u32 {
+    match a {
+        .Absolute => 0u32,
+        .Surface => 1u32,
+        .Water => 2u32,
+    }
+}
+
+priv fn intern_compact_pal(mut pal: [u32; 256], mut len: u32, st: u32) -> (bool, u32) {
+    let i: u32 = 0u32
+    while i < len {
+        if pal[i.to_u64()] == st {
+            return (true, len)
+        }
+        i += 1u32
+    }
+    if len >= 256u32 {
+        return (false, len)
+    }
+    pal[len.to_u64()] = st
+    (true, len + 1u32)
+}
+
+/// Packs `cfg` + `compiled` into a GPU-uploadable `CtGenConfigDesc`.
+/// Returns `.None` if any table exceeds GPU descriptor limits (e.g. `> 256` density nodes).
+pub fn pack_config_desc(
+    cfg: worldgen.GenConfig,
+    compiled: chunk_turbo_lib.CompiledGenConfig,
+) -> Option<CtGenConfigDesc> {
+    let cg: chunk_turbo_lib.CompiledDensityGraph = compiled.density
+    if cg.nodes.len() > 256u64
+        || cg.noises.len() > 16u64
+        || cg.splines.len() > 16u64
+        || cfg.biomes.targets.len() > 64u64
+        || cfg.surface.rules.len() > 128u64
+        || cfg.surface.roots.len() > 32u64
+    {
+        return .None
+    }
+
+    let empty_node: CtDensityNodeDesc = CtDensityNodeDesc {
+        op: 0u32, a: noise.NO_NODE, b: noise.NO_NODE, c: noise.NO_NODE, aux: 0u32,
+        dep: 0u8, pad: [0u8; 3], p0: 0.0f64, p1: 0.0f64, p2: 0.0f64, p3: 0.0f64, const_val: 0.0f64,
+    }
+    let empty_knot: CtSplineKnotDesc = CtSplineKnotDesc { loc: 0.0f64, val: 0.0f64, deriv: 0.0f64 }
+    let empty_spline: CtSplineDesc = CtSplineDesc {
+        count: 0u32, pad: 0u32, min_bound: 0.0f64, max_bound: 0.0f64, knots: [empty_knot; 32],
+    }
+    let empty_bt: CtBiomeTargetDesc = CtBiomeTargetDesc {
+        temp_min: 0i32, temp_max: 0i32, humid_min: 0i32, humid_max: 0i32,
+        cont_min: 0i32, cont_max: 0i32, erosion_min: 0i32, erosion_max: 0i32,
+        depth_min: 0i32, depth_max: 0i32, weird_min: 0i32, weird_max: 0i32,
+        offset: 0i32, biome_id: 0u16, pad: 0u16,
+    }
+    let empty_sr: CtSurfaceRuleDesc = CtSurfaceRuleDesc {
+        tag: 0u32, i_param: 0i32, u_param: 0u32, then_rule: 0u32, min_noise: 0.0f64, max_noise: 0.0f64,
+    }
+
+    let desc: CtGenConfigDesc = CtGenConfigDesc {
+        min_y: cfg.min_y.to_i32(),
+        height: cfg.height.to_i32(),
+        sea_level: cfg.sea_level.to_i32(),
+        stone_state: cfg.stone_state,
+        deepslate_state: cfg.deepslate_state,
+        water_state: cfg.water_state,
+        bedrock_state: cfg.bedrock_state,
+        air_state: cfg.air_state,
+        cave_thresh: cfg.cave_thresh,
+
+        density_valid: if cg.valid { 1u32 } else { 0u32 },
+        density_root: cg.root,
+        node_count: cg.nodes.len().to_u32(),
+        noise_count: cg.noises.len().to_u32(),
+        spline_count: cg.splines.len().to_u32(),
+        xz_op_count: cg.xz_ops.len().to_u32(),
+        y_op_count: cg.y_ops.len().to_u32(),
+        xyz_op_count: cg.xyz_ops.len().to_u32(),
+
+        biome_target_count: cfg.biomes.targets.len().to_u32(),
+        default_biome: cfg.biomes.default_biome,
+        biomes_depth_invariant: if compiled.biomes_depth_invariant { 1u8 } else { 0u8 },
+        needs_depth_below: if compiled.needs_depth_below { 1u8 } else { 0u8 },
+        needs_surface_noise: if compiled.needs_surface_noise { 1u8 } else { 0u8 },
+        has_depth_cap: if compiled.has_depth_cap { 1u8 } else { 0u8 },
+        pad0: [0u8; 2],
+        max_depth_above: compiled.max_depth_above,
+
+        surface_rule_count: cfg.surface.rules.len().to_u32(),
+        surface_root_count: cfg.surface.roots.len().to_u32(),
+
+        compact_palette_len: 0u32,
+        pad1: 0u32,
+        compact_palette: [0u32; 256],
+
+        nodes: [empty_node; 256],
+        xz_ops: [0u32; 256],
+        y_ops: [0u32; 256],
+        xyz_ops: [0u32; 256],
+        noises: [empty_normal_desc(); 16],
+        cave_noise: pack_normal_noise(compiled.cave_noise, cfg.cave_noise.max_value),
+        splines: [empty_spline; 16],
+        biome_targets: [empty_bt; 64],
+        surface_rules: [empty_sr; 128],
+        surface_roots: [0u32; 32],
+    }
+
+    let i: u64 = 0u64
+    while i < cg.nodes.len() {
+        let nd: noise.DensityNode = cg.nodes[i]
+        desc.nodes[i] = CtDensityNodeDesc {
+            op: op_to_tag(nd.op),
+            a: nd.a,
+            b: nd.b,
+            c: nd.c,
+            aux: nd.aux,
+            dep: cg.deps[i],
+            pad: [0u8; 3],
+            p0: nd.p0,
+            p1: nd.p1,
+            p2: nd.p2,
+            p3: nd.p3,
+            const_val: cg.const_vals[i],
+        }
+        i += 1u64
+    }
+    let j: u64 = 0u64
+    while j < cg.xz_ops.len() { desc.xz_ops[j] = cg.xz_ops[j]; j += 1u64 }
+    let k: u64 = 0u64
+    while k < cg.y_ops.len() { desc.y_ops[k] = cg.y_ops[k]; k += 1u64 }
+    let m: u64 = 0u64
+    while m < cg.xyz_ops.len() { desc.xyz_ops[m] = cg.xyz_ops[m]; m += 1u64 }
+
+    let ni: u64 = 0u64
+    while ni < cg.noises.len() {
+        desc.noises[ni] = pack_normal_noise(cg.noises[ni], cg.noise_max_vals[ni])
+        ni += 1u64
+    }
+
+    let si: u64 = 0u64
+    while si < cg.splines.len() {
+        let sp: noise.CubicSpline = cg.splines[si]
+        if sp.knots.len() > 32u64 { return .None }
+        let (sl, sh): (f64, f64) = cg.spline_bounds[si]
+        desc.splines[si].count = sp.knots.len().to_u32()
+        desc.splines[si].min_bound = sl
+        desc.splines[si].max_bound = sh
+        let ki: u64 = 0u64
+        while ki < sp.knots.len() {
+            let kn: noise.SplineKnot = sp.knots[ki]
+            desc.splines[si].knots[ki] = CtSplineKnotDesc { loc: kn.loc, val: kn.val, deriv: kn.deriv }
+            ki += 1u64
+        }
+        si += 1u64
+    }
+
+    let bi: u64 = 0u64
+    while bi < cfg.biomes.targets.len() {
+        let bt: noise.BiomeTarget = cfg.biomes.targets[bi]
+        desc.biome_targets[bi] = CtBiomeTargetDesc {
+            temp_min: bt.range.temp.min, temp_max: bt.range.temp.max,
+            humid_min: bt.range.humid.min, humid_max: bt.range.humid.max,
+            cont_min: bt.range.cont.min, cont_max: bt.range.cont.max,
+            erosion_min: bt.range.erosion.min, erosion_max: bt.range.erosion.max,
+            depth_min: bt.range.depth.min, depth_max: bt.range.depth.max,
+            weird_min: bt.range.weird.min, weird_max: bt.range.weird.max,
+            offset: bt.range.offset,
+            biome_id: bt.biome_id,
+            pad: 0u16,
+        }
+        bi += 1u64
+    }
+
+    let ri: u64 = 0u64
+    while ri < cfg.surface.rules.len() {
+        desc.surface_rules[ri] = match cfg.surface.rules[ri] {
+            .State(sid) => CtSurfaceRuleDesc {
+                tag: 0u32, i_param: 0i32, u_param: sid, then_rule: 0u32, min_noise: 0.0f64, max_noise: 0.0f64,
+            },
+            .AboveY { offset, anchor, then_rule } => CtSurfaceRuleDesc {
+                tag: 1u32, i_param: offset, u_param: anchor_to_u32(anchor), then_rule: then_rule, min_noise: 0.0f64, max_noise: 0.0f64,
+            },
+            .BelowY { offset, anchor, then_rule } => CtSurfaceRuleDesc {
+                tag: 2u32, i_param: offset, u_param: anchor_to_u32(anchor), then_rule: then_rule, min_noise: 0.0f64, max_noise: 0.0f64,
+            },
+            .BiomeIs { biome_id, then_rule } => CtSurfaceRuleDesc {
+                tag: 3u32, i_param: biome_id.to_i32(), u_param: 0u32, then_rule: then_rule, min_noise: 0.0f64, max_noise: 0.0f64,
+            },
+            .StoneDepth { max_depth, below, then_rule } => CtSurfaceRuleDesc {
+                tag: 4u32, i_param: max_depth, u_param: if below { 1u32 } else { 0u32 }, then_rule: then_rule, min_noise: 0.0f64, max_noise: 0.0f64,
+            },
+            .NoiseThreshold { min, max, then_rule } => CtSurfaceRuleDesc {
+                tag: 5u32, i_param: 0i32, u_param: 0u32, then_rule: then_rule, min_noise: min, max_noise: max,
+            },
+        }
+        ri += 1u64
+    }
+
+    let rti: u64 = 0u64
+    while rti < cfg.surface.roots.len() {
+        desc.surface_roots[rti] = cfg.surface.roots[rti]
+        rti += 1u64
+    }
+
+    // Build compact u8 palette for 12x-16x faster height-trimmed PCIe D2H transfers!
+    let plen: u32 = 0u32
+    let ok_pal: bool = true
+    let (ok0, l0): (bool, u32) = intern_compact_pal(mut desc.compact_palette, mut plen, cfg.air_state)
+    ok_pal = ok_pal && ok0; plen = l0
+    let (ok1, l1): (bool, u32) = intern_compact_pal(mut desc.compact_palette, mut plen, cfg.stone_state)
+    ok_pal = ok_pal && ok1; plen = l1
+    let (ok2, l2): (bool, u32) = intern_compact_pal(mut desc.compact_palette, mut plen, cfg.deepslate_state)
+    ok_pal = ok_pal && ok2; plen = l2
+    let (ok3, l3): (bool, u32) = intern_compact_pal(mut desc.compact_palette, mut plen, cfg.water_state)
+    ok_pal = ok_pal && ok3; plen = l3
+    let (ok4, l4): (bool, u32) = intern_compact_pal(mut desc.compact_palette, mut plen, cfg.bedrock_state)
+    ok_pal = ok_pal && ok4; plen = l4
+    let pri: u64 = 0u64
+    while pri < cfg.surface.rules.len() && ok_pal {
+        if cfg.surface.rules[pri] is .State(sid) {
+            let (oks, ls): (bool, u32) = intern_compact_pal(mut desc.compact_palette, mut plen, sid)
+            ok_pal = ok_pal && oks
+            plen = ls
+        }
+        pri += 1u64
+    }
+    desc.compact_palette_len = if ok_pal { plen } else { 0u32 }
+
+    .Some(move desc)
+}
+
+/// Result of `HybridContext.generate_batch_full`, reporting the exact backend
+/// that actually executed the batch and any error code (never hiding failures silently).
+pub struct BatchRunResult {
+    /// Backend that actually executed this batch.
+    pub actual_backend: Backend
+    /// `0` on success; non-zero error code if an explicitly requested CUDA backend failed or was unavailable.
+    pub error_code: i32
+    /// Per-chunk summary digests (empty when `error_code != 0`).
+    pub results: Vec<chunk_turbo_lib.ChunkResultDigest>
+}
+
+/// Persistent GPU + CPU hybrid context bound to one encapsulated `worldgen.GenConfig`.
+/// All internal descriptors, dimensions, and native staging buffers are private so callers
+/// cannot desynchronize GPU allocations from host destination buffer sizes.
+pub struct HybridContext {
+    /// Encapsulated generator configuration bound to this context.
+    priv cfg: worldgen.GenConfig
+    /// Compiled CPU config (always available).
+    priv compiled: chunk_turbo_lib.CompiledGenConfig
+    /// Opaque CUDA handle (`0` when running on CPU-only host or config exceeded GPU limits).
+    priv cuda_handle: u64
+    /// Maximum batch size allocated on GPU.
+    priv max_batch: u32
+    /// Chunk voxel volume (`256 * height`).
+    priv chunk_voxels: u64
+    /// Chunk biome quart volume (`16 * ceil(height / 4)`).
+    priv chunk_biomes: u64
+    /// Reusable flat host output buffer for GPU voxel batches (`max_batch * chunk_voxels`).
+    priv host_voxels: Vec<u32>
+    /// Reusable flat host output buffer for GPU biome batches (`max_batch * chunk_biomes`).
+    priv host_biomes: Vec<u16>
+    /// Reusable flat host output buffer for GPU `max_non_empty_ry` (`max_batch`).
+    priv host_max_ne: Vec<i32>
+    /// Reusable flat `(cx, cz)` coordinate staging buffer (`max_batch * 2`).
+    priv host_coords: Vec<i32>
+}
+
+/// Returns `true` when this context has an active CUDA GPU descriptor uploaded.
+pub fn HybridContext.has_cuda(ctx: HybridContext) -> bool {
+    ctx.cuda_handle != 0u64
+}
+
+/// Returns the chunk voxel count (`256 * height`) bound to this context.
+pub fn HybridContext.chunk_voxel_count(ctx: HybridContext) -> u64 {
+    ctx.chunk_voxels
+}
+
+/// Returns the bound generator's `min_y`.
+pub fn HybridContext.min_y(ctx: HybridContext) -> i16 {
+    ctx.cfg.min_y
+}
+
+/// Returns the bound generator's `height`.
+pub fn HybridContext.height(ctx: HybridContext) -> u16 {
+    ctx.cfg.height
+}
+
+/// Returns the maximum batch size supported by this context's GPU staging buffers.
+pub fn HybridContext.max_batch_size(ctx: HybridContext) -> u32 {
+    ctx.max_batch
+}
+
+/// Read-only view of the flat GPU host voxel staging buffer populated by `run_cuda_terrain_stage`.
+pub fn HybridContext.host_voxel_at(ctx: HybridContext, idx: u64) -> Option<u32> {
+    if idx < ctx.host_voxels.len() {
+        .Some(ctx.host_voxels[idx])
+    } else {
+        .None
+    }
+}
+
+/// Generates a single chunk on CPU using the context's bound `cfg` and `compiled` tables.
+pub fn HybridContext.generate_chunk_cpu(
+    ctx: HybridContext,
+    mut work: worldgen.ChunkWork,
+    mut scratch: chunk_turbo_lib.ChunkScratch,
+) {
+    chunk_turbo_lib.generate_chunk_fast(mut work, ctx.cfg, ctx.compiled, mut scratch)
+}
+
+/// Creates a reusable `ChunkScratch` sized for this context's compiled config.
+pub fn HybridContext.new_scratch(ctx: HybridContext) -> chunk_turbo_lib.ChunkScratch {
+    chunk_turbo_lib.ChunkScratch.new(ctx.compiled)
+}
+
+/// Creates a `HybridContext` for `cfg`, automatically uploading to CUDA if available.
+pub fn HybridContext.new(move cfg: worldgen.GenConfig, max_batch: u32) -> HybridContext needs { CudaShim } {
+    let compiled: chunk_turbo_lib.CompiledGenConfig = chunk_turbo_lib.CompiledGenConfig.compile(cfg)
+    let cv: u64 = worldgen.CHUNK_COLUMNS * cfg.height.to_u64()
+    let cb: u64 = worldgen.QUARTS_PER_LAYER * worldgen.quart_layers_for(cfg.height)
+    let handle: u64 = 0u64
+    if cuda_available() && max_batch > 0u32 {
+        if pack_config_desc(cfg, compiled) is .Some(desc) {
+            handle = CudaShim.config_create(desc, max_batch)
+        }
+    }
+    let alloc_b: u64 = if handle != 0u64 { max_batch.to_u64() } else { 0u64 }
+    HybridContext {
+        cfg: move cfg,
+        compiled: move compiled,
+        cuda_handle: handle,
+        max_batch: max_batch,
+        chunk_voxels: cv,
+        chunk_biomes: cb,
+        host_voxels: Vec.filled<u32>(alloc_b * cv, 0u32),
+        host_biomes: Vec.filled<u16>(alloc_b * cb, 0u16),
+        host_max_ne: Vec.filled<i32>(alloc_b, -1i32),
+        host_coords: Vec.filled<i32>(alloc_b * 2u64, 0i32),
+    }
+}
+
+/// Releases any GPU device and pinned host buffers held by `ctx`.
+pub fn HybridContext.close(mut ctx: HybridContext) needs { CudaShim } {
+    if ctx.cuda_handle != 0u64 {
+        CudaShim.config_destroy(ctx.cuda_handle)
+        ctx.cuda_handle = 0u64
+    }
+}
+
+/// Executes Noise + Biomes + Surface + Carve on GPU (kernel + optional D2H), returning `0` on success.
+pub fn HybridContext.run_cuda_terrain_stage(
+    mut ctx: HybridContext,
+    mode: i32,
+    seed: u64,
+    coords: [chunk_turbo_lib.ChunkCoord],
+) -> i32 needs { CudaShim } {
+    if ctx.cuda_handle == 0u64 || coords.len() == 0u64 || coords.len() > ctx.max_batch.to_u64() {
+        return -1i32
+    }
+    let n: u64 = coords.len()
+    let i: u64 = 0u64
+    while i < n {
+        ctx.host_coords[i * 2u64] = coords[i].cx
+        ctx.host_coords[i * 2u64 + 1u64] = coords[i].cz
+        i += 1u64
+    }
+    let v_len: u64 = ctx.host_voxels.len()
+    let b_len: u64 = ctx.host_biomes.len()
+    let m_len: u64 = ctx.host_max_ne.len()
+    CudaShim.generate_batch(
+        ctx.cuda_handle,
+        mode,
+        seed,
+        ctx.host_coords.view_of(),
+        n.to_u32(),
+        mut ctx.host_voxels.view_of_mut(),
+        std.ffi.CSize.from_u64(v_len),
+        mut ctx.host_biomes.view_of_mut(),
+        std.ffi.CSize.from_u64(b_len),
+        mut ctx.host_max_ne.view_of_mut(),
+        std.ffi.CSize.from_u64(m_len),
+    )
+}
+
+/// Executes compact height-trimmed palette-packed Noise + Biomes + Surface + Carve on GPU,
+/// leaving packed buffers in pinned host memory for zero-double-copy parallel CPU unpack!
+/// Returns `(rc, packed_layers)`.
+pub fn HybridContext.run_cuda_terrain_compact(
+    mut ctx: HybridContext,
+    mode: i32,
+    seed: u64,
+    coords: [chunk_turbo_lib.ChunkCoord],
+) -> (i32, i32) needs { CudaShim } {
+    if ctx.cuda_handle == 0u64 || coords.len() == 0u64 || coords.len() > ctx.max_batch.to_u64() {
+        return (-1i32, 0i32)
+    }
+    let n: u64 = coords.len()
+    let i: u64 = 0u64
+    while i < n {
+        ctx.host_coords[i * 2u64] = coords[i].cx
+        ctx.host_coords[i * 2u64 + 1u64] = coords[i].cz
+        i += 1u64
+    }
+    let packed_layers: i32 = 0i32
+    let rc: i32 = CudaShim.generate_batch_compact(
+        ctx.cuda_handle,
+        mode,
+        seed,
+        ctx.host_coords.view_of(),
+        n.to_u32(),
+        mut packed_layers,
+    )
+    (rc, packed_layers)
+}
+
+priv fn record_unpack_err(shared: std.sync.Shared<std.sync.Mutex<i32>>, rc: i32) {
+    std.sync.Shared.with_mutex<i32, ()>(shared, |mut e: i32| {
+        if e == 0i32 { e = rc }
+    })
+}
+
+/// Full end-to-end batch generation (Noise + Biomes + Surface + Carve + Decorate + Heightmaps)
+/// using the context's bound `ctx.cfg` and selected `backend`.
+///
+/// - `.Auto`: uses CUDA Exact FP64 when available and `16 <= n <= max_batch`, otherwise falls
+///   back cleanly to `.CpuMulti` and reports `actual_backend: .CpuMulti`.
+/// - `.CudaExactF64` / `.CudaFastF32`: strictly requires CUDA; never silently falls back to CPU
+///   (returns non-zero `error_code` and empty `results` if CUDA is unavailable or fails).
+pub fn HybridContext.generate_batch_full(
+    mut ctx: HybridContext,
+    seed: u64,
+    coords: [chunk_turbo_lib.ChunkCoord],
+    backend: Backend,
+    compute_digest: bool,
+) -> BatchRunResult needs { std.tasks.Tasks, CudaShim } {
+    let n: u64 = coords.len()
+    let cfg: worldgen.GenConfig = ctx.cfg
+
+    if backend is .CpuSingle {
+        let out: Vec<chunk_turbo_lib.ChunkResultDigest> = Vec.with_capacity<chunk_turbo_lib.ChunkResultDigest>(n)
+        let work: worldgen.ChunkWork = worldgen.ChunkWork.new(cfg.min_y, cfg.height)
+        let scratch: chunk_turbo_lib.ChunkScratch = chunk_turbo_lib.ChunkScratch.new(ctx.compiled)
+        let i: u64 = 0u64
+        while i < n {
+            let c: chunk_turbo_lib.ChunkCoord = coords[i]
+            work.reset(c.cx, c.cz, seed)
+            chunk_turbo_lib.generate_chunk_fast(mut work, cfg, ctx.compiled, mut scratch)
+            let dig: [u8; 32] = if compute_digest { work.blake3_digest() } else { [0u8; 32] }
+            let layers: u32 = if scratch.max_non_empty_ry >= 0i32 { (scratch.max_non_empty_ry + 1i32).to_u32() } else { 0u32 }
+            let hcs: u64 = chunk_turbo_lib.compute_heightmap_checksum(work)
+            out.push(chunk_turbo_lib.ChunkResultDigest {
+                cx: c.cx,
+                cz: c.cz,
+                digest: dig,
+                active_height_layers: layers,
+                heightmap_checksum: hcs,
+            })
+            i += 1u64
+        }
+        return BatchRunResult { actual_backend: .CpuSingle, error_code: 0i32, results: move out }
+    }
+
+    if backend is .CpuMulti {
+        let res: Vec<chunk_turbo_lib.ChunkResultDigest> = chunk_turbo_lib.generate_batch_par(
+            cfg, ctx.compiled, seed, coords, compute_digest,
+        )
+        return BatchRunResult { actual_backend: .CpuMulti, error_code: 0i32, results: move res }
+    }
+
+    let explicit_cuda: bool = (backend is .CudaExactF64) || (backend is .CudaFastF32)
+    let can_cuda: bool = if explicit_cuda {
+        ctx.cuda_handle != 0u64 && n > 0u64 && n <= ctx.max_batch.to_u64()
+    } else {
+        ctx.cuda_handle != 0u64 && n >= 16u64 && n <= ctx.max_batch.to_u64()
+    }
+
+    if !can_cuda {
+        if explicit_cuda {
+            if n == 0u64 {
+                return BatchRunResult {
+                    actual_backend: backend,
+                    error_code: 0i32,
+                    results: Vec.new<chunk_turbo_lib.ChunkResultDigest>(),
+                }
+            }
+            return BatchRunResult {
+                actual_backend: backend,
+                error_code: -1i32,
+                results: Vec.new<chunk_turbo_lib.ChunkResultDigest>(),
+            }
+        }
+        let res: Vec<chunk_turbo_lib.ChunkResultDigest> = chunk_turbo_lib.generate_batch_par(
+            cfg, ctx.compiled, seed, coords, compute_digest,
+        )
+        return BatchRunResult { actual_backend: .CpuMulti, error_code: 0i32, results: move res }
+    }
+
+    let mode: i32 = if backend is .CudaFastF32 { CUDA_MODE_FAST_F32 } else { CUDA_MODE_EXACT_F64 }
+    let chosen_backend: Backend = if backend is .CudaFastF32 { .CudaFastF32 } else { .CudaExactF64 }
+    let (rc, packed_layers): (i32, i32) = ctx.run_cuda_terrain_compact(mode, seed, coords)
+    if rc != 0i32 {
+        if explicit_cuda {
+            return BatchRunResult {
+                actual_backend: chosen_backend,
+                error_code: rc,
+                results: Vec.new<chunk_turbo_lib.ChunkResultDigest>(),
+            }
+        }
+        let res: Vec<chunk_turbo_lib.ChunkResultDigest> = chunk_turbo_lib.generate_batch_par(
+            cfg, ctx.compiled, seed, coords, compute_digest,
+        )
+        return BatchRunResult { actual_backend: .CpuMulti, error_code: 0i32, results: move res }
+    }
+
+    // Parallel CPU finish: each worker thread unpacks directly from pinned GPU memory
+    // (zero single-threaded memcpy!), runs `stage_decorate_fast` + `recompute_heightmaps_fast`!
+    let empty_digest: [u8; 32] = [0u8; 32]
+    let results: Vec<chunk_turbo_lib.ChunkResultDigest> = Vec.filled<chunk_turbo_lib.ChunkResultDigest>(
+        n,
+        chunk_turbo_lib.ChunkResultDigest {
+            cx: 0i32,
+            cz: 0i32,
+            digest: empty_digest,
+            active_height_layers: 0u32,
+            heightmap_checksum: 0u64,
+        },
+    )
+    let width: u64 = std.tasks.Tasks.width()
+    let chunk_len: u64 = if width > 1u64 {
+        let raw: u64 = (n + width * 2u64 - 1u64) / (width * 2u64)
+        if raw < 1u64 { 1u64 } else { raw }
+    } else {
+        n
+    }
+    let handle: u64 = ctx.cuda_handle
+    let pl_u32: u32 = if packed_layers > 0i32 { packed_layers.to_u32() } else { 0u32 }
+    // When `air_state != 0`, a freshly allocated `ChunkWork` holds `0u32` (not `air_state`),
+    // so the first chunk on each worker must fill `[packed_layers .. height)` with `air_state`!
+    let init_dirty: u32 = if cfg.air_state != 0u32 { cfg.height.to_u32() } else { 0u32 }
+    let unpack_err_shared: std.sync.Shared<std.sync.Mutex<i32>> = std.sync.Shared.new_mutex<i32>(0i32)
+
+    std.tasks.par_for_chunks_mut<chunk_turbo_lib.ChunkResultDigest>(
+        mut results.view_of_mut(),
+        chunk_len,
+        |chunk_idx: u64, mut out_slice: [chunk_turbo_lib.ChunkResultDigest]| {
+            let start: u64 = chunk_idx * chunk_len
+            let work: worldgen.ChunkWork = worldgen.ChunkWork.new(cfg.min_y, cfg.height)
+            let scratch: chunk_turbo_lib.ChunkScratch = chunk_turbo_lib.ChunkScratch.new(ctx.compiled)
+            let prev_dirty: u32 = init_dirty
+            let i: u64 = 0u64
+            while i < out_slice.len() {
+                let gi: u64 = start + i
+                let c: chunk_turbo_lib.ChunkCoord = coords[gi]
+                work.cx = c.cx
+                work.cz = c.cz
+                work.seed = seed
+                work.dim_hash = cfg.dim_hash
+                work.sea_level = cfg.sea_level
+                work.flags = worldgen.CHUNK_FLAG_OWNS_GEN | worldgen.CHUNK_FLAG_DIRTY_VOXELS | worldgen.CHUNK_FLAG_DIRTY_BIOMES
+                work.overflow.clear()
+                work.spawn_stamps.clear()
+                work.block_entities.clear()
+
+                let max_ne: i32 = -1i32
+                let v_len: u64 = work.voxels.len()
+                let b_len: u64 = work.biomes.len()
+                let u_rc: i32 = CudaShim.unpack_pinned_chunk(
+                    handle,
+                    gi.to_u32(),
+                    pl_u32,
+                    prev_dirty,
+                    mut work.voxels.view_of_mut(),
+                    std.ffi.CSize.from_u64(v_len),
+                    mut work.biomes.view_of_mut(),
+                    std.ffi.CSize.from_u64(b_len),
+                    mut max_ne,
+                )
+                if u_rc != 0i32 {
+                    record_unpack_err(unpack_err_shared, u_rc)
+                    i += 1u64
+                    continue
+                }
+                scratch.max_non_empty_ry = max_ne
+
+                chunk_turbo_lib.stage_decorate_fast(mut work, cfg, mut scratch)
+                chunk_turbo_lib.recompute_heightmaps_fast(mut work, cfg, ctx.compiled, scratch.max_non_empty_ry)
+                prev_dirty = if scratch.max_non_empty_ry >= 0i32 {
+                    (scratch.max_non_empty_ry + 1i32).to_u32()
+                } else {
+                    0u32
+                }
+
+                let dig: [u8; 32] = if compute_digest { work.blake3_digest() } else { [0u8; 32] }
+                let hcs: u64 = chunk_turbo_lib.compute_heightmap_checksum(work)
+                out_slice[i] = chunk_turbo_lib.ChunkResultDigest {
+                    cx: c.cx,
+                    cz: c.cz,
+                    digest: dig,
+                    active_height_layers: prev_dirty,
+                    heightmap_checksum: hcs,
+                }
+                i += 1u64
+            }
+        },
+    )
+
+    let final_err: i32 = std.sync.Shared.with_mutex<i32, i32>(unpack_err_shared, |mut e: i32| -> i32 { e })
+    std.sync.Shared.release_mutex<i32>(move unpack_err_shared)
+    if final_err != 0i32 {
+        if !explicit_cuda {
+            let res: Vec<chunk_turbo_lib.ChunkResultDigest> = chunk_turbo_lib.generate_batch_par(
+                cfg, ctx.compiled, seed, coords, compute_digest,
+            )
+            return BatchRunResult { actual_backend: .CpuMulti, error_code: 0i32, results: move res }
+        }
+        return BatchRunResult {
+            actual_backend: chosen_backend,
+            error_code: final_err,
+            results: Vec.new<chunk_turbo_lib.ChunkResultDigest>(),
+        }
+    }
+    BatchRunResult { actual_backend: chosen_backend, error_code: 0i32, results: move results }
+}

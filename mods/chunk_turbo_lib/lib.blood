@@ -1,0 +1,18 @@
+namespace chunk_turbo_lib
+
+// ChunkTurbo: Bit-exact, zero-allocation SIMD + multi-core chunk generation
+// accelerator for Marrow's `worldgen` pipeline (`caps: []`, sandbox-clean).
+//
+// Modules:
+// - `fast_noise.blood`: pre-baked octave tables, duplicated perm512, branchless
+//   gradient dot products, and 4-wide `std.simd.f64x4` row-invariant Perlin2D/3D.
+// - `compiled_graph.blood`: static `DensityGraph` compiler with constant folding
+//   and Y-dependency tiering (`Const`, `YOnly`, `Column2D`, `Full3D`).
+// - `pipeline_fast.blood`: compiled `GenConfig` analysis, sign-homogeneous 4x4x4
+//   trilinear fill, depth-invariant biome quarts, 16-wide cache-line surface and
+//   heightmap sweeps, height-culled carver, and fast decoration.
+// - `batch_scheduler.blood`: shared-border region lattice caching, C2ME-style
+//   focus-ring priority ordering, and `std.tasks` multi-core parallel batches.
+
+/// Library contract version.
+pub const CHUNK_TURBO_VERSION: u32 = 1u32

@@ -1,0 +1,28 @@
+Package {
+    name: "chunk_turbo_gpu"
+    caps: [.Scheduler]
+    ffi: Ffi {
+        symbols: [
+            "ct_shim_available",
+            "ct_shim_device_info",
+            "ct_shim_config_create",
+            "ct_shim_config_destroy",
+            "ct_shim_generate_batch",
+            "ct_shim_generate_batch_compact",
+            "ct_shim_unpack_pinned_chunk",
+        ]
+        linux: Link {
+            c_sources: ["cuda_loader.c"]
+            libs: ["dl", "pthread"]
+        }
+    }
+    deps: [
+        Dep { name: "prim", caps: [] },
+        Dep { name: "wire", caps: [] },
+        Dep { name: "math", caps: [] },
+        Dep { name: "noise", caps: [] },
+        Dep { name: "schematic", caps: [] },
+        Dep { name: "worldgen", caps: [] },
+        Dep { name: "chunk_turbo_lib", caps: [] },
+    ]
+}

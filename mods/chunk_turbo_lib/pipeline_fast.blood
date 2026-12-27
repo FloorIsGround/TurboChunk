@@ -1,0 +1,1554 @@
+namespace chunk_turbo_lib
+
+// Accelerated, zero-allocation, bit-exact (`BLAKE3`-identical) implementation
+// of Marrow's four-stage `worldgen` pipeline:
+//   1. `stage_noise_fast`: column-hoisted `CompiledDensityGraph`, 4-wide SIMD
+//      row-invariant Perlin, sign-homogeneous `4x4x4` trilinear early-out, and
+//      depth-invariant 6D biome quart filling.
+//   2. `stage_surface_fast`: 16-wide Z-row cache-line sweep, static rule pruning
+//      (`needs_depth_below`, `needs_surface_noise`, `max_depth_above`), and
+//      `max_carvable_y` tracking.
+//   3. `stage_carve_fast`: `max_carvable_y` sky culling, 4-wide SIMD cave slabs,
+//      and `4x4x4` max-corner threshold early-out.
+//   4. `stage_decorate_fast` & `recompute_heightmaps_fast`: height-bounded column
+//      scans and 16-wide cache-line heightmap sweeps with 16-bit early-exit masks.
+
+priv const SALT_BEDROCK: u64 = 0x42454452_3C6EF372u64
+priv const POS_SALT_Z: u64 = 0x165667B19E3779F9u64
+priv const SALT_ORE: u64 = 0x4F524553_9E3779B9u64
+priv const SALT_TREE: u64 = 0x54524545_6A09E667u64
+priv const SALT_STRUCT: u64 = 0x53545255_BB67AE85u64
+
+priv const SIGN_EPS: f64 = 1.0e-12f64
+priv const MAX_INLINE_SURFACE_HEIGHT: u64 = 512u64
+priv const MAX_FAST_STATE_TABLE: u64 = 64u64
+
+@inline(always)
+priv fn lerp_f64(a: f64, b: f64, t: f64) -> f64 {
+    a + (b - a) * t
+}
+
+@overflow(wrap)
+@inline(always)
+priv fn hash_block_pos_i64(x: i64, y: i32, z: i64) -> u64 {
+    let ux: u64 = x.to_u64()
+    let uy: u64 = y.to_i64().to_u64()
+    let uz: u64 = z.to_u64()
+    let h0: u64 = noise.mix_stafford_13(ux + noise.SILVER_RATIO_64)
+    let h1: u64 = noise.mix_stafford_13((h0 ^ uy) + noise.GOLDEN_RATIO_64)
+    noise.mix_stafford_13((h1 ^ uz) + POS_SALT_Z)
+}
+
+@inline(always)
+priv fn bedrock_rolls(seed: u64, wx: i64, wy: i32, wz: i64, denom: u64) -> bool {
+    let h: u64 = noise.mix_stafford_13(seed ^ SALT_BEDROCK ^ hash_block_pos_i64(wx, wy, wz))
+    (h % denom) == 0u64
+}
+
+priv fn fork_feature_rng(seed: u64, dim_hash: u64, cx: i32, cz: i32, salt: u64) -> noise.Xoroshiro128pp {
+    noise.Xoroshiro128pp.from_seed(seed)
+        .fork_hash(dim_hash)
+        .fork_pos(cx, 0i32, cz)
+        .fork_hash(salt)
+}
+
+priv fn clamp_i16(v: i32) -> i16 {
+    if v < -32768i32 {
+        -32768i16
+    } else if v > 32767i32 {
+        32767i16
+    } else {
+        v.to_i16()
+    }
+}
+
+/// Static analysis & pre-baked fast evaluators derived once from a `worldgen.GenConfig`.
+pub struct CompiledGenConfig {
+    /// Compiled, dependency-tiered density graph.
+    pub density: CompiledDensityGraph
+    /// Pre-baked fast cave noise sampler.
+    pub cave_noise: FastNormalNoise
+    /// True when `density.noises.len() > 0` (continentalness sampled from `density.noises[0]`).
+    pub has_density_noise: bool
+    /// True when every `BiomeTarget` spans the entire possible `depth` range for `(min_y, height, sea_level)`.
+    pub biomes_depth_invariant: bool
+    /// True when `surface.roots.len() > 0`.
+    pub has_surface_rules: bool
+    /// True when any reachable `SurfaceRule` inspects `StoneDepth { below: true }`.
+    pub needs_depth_below: bool
+    /// True when any reachable `SurfaceRule` inspects `NoiseThreshold`.
+    pub needs_surface_noise: bool
+    /// True when every root chain has a finite `StoneDepth { below: false, max_depth }` cap.
+    pub has_depth_cap: bool
+    /// Maximum `depth_above` that can match any root chain when `has_depth_cap` is true.
+    pub max_depth_above: i32
+    /// Pre-computed heightmap classification masks for small state IDs `0..64`.
+    pub fast_state_masks: [u8; 64]
+    /// True when `cfg.trees` has any leaf state `>= 64` (falls back to full loop check for `st >= 64`).
+    pub has_high_leaf_state: bool
+}
+
+priv fn analyze_surface_rules(surf: noise.SurfaceRuleSet) -> (bool, bool, bool, i32) {
+    let n_rules: u64 = surf.rules.len()
+    let n_roots: u64 = surf.roots.len()
+    if n_roots == 0u64 {
+        return (false, false, true, -1i32)
+    }
+    let needs_below: bool = false
+    let needs_noise: bool = false
+    let all_capped: bool = true
+    let global_max_depth: i32 = -1i32
+
+    let ri: u64 = 0u64
+    while ri < n_roots {
+        let cur: u64 = surf.roots[ri].to_u64()
+        let steps: u64 = 0u64
+        let chain_capped: bool = false
+        let chain_min_depth: i32 = 2147483647i32
+        while cur < n_rules && steps < n_rules {
+            steps += 1u64
+            match surf.rules[cur] {
+                .State(_) => break,
+                .AboveY { offset: _, anchor: _, then_rule } => {
+                    cur = then_rule.to_u64()
+                },
+                .BelowY { offset: _, anchor: _, then_rule } => {
+                    cur = then_rule.to_u64()
+                },
+                .BiomeIs { biome_id: _, then_rule } => {
+                    cur = then_rule.to_u64()
+                },
+                .StoneDepth { max_depth, below, then_rule } => {
+                    if below {
+                        needs_below = true
+                    } else {
+                        chain_capped = true
+                        if max_depth < chain_min_depth {
+                            chain_min_depth = max_depth
+                        }
+                    }
+                    cur = then_rule.to_u64()
+                },
+                .NoiseThreshold { min: _, max: _, then_rule } => {
+                    needs_noise = true
+                    cur = then_rule.to_u64()
+                },
+            }
+        }
+        if !chain_capped {
+            all_capped = false
+        } else if chain_min_depth > global_max_depth {
+            global_max_depth = chain_min_depth
+        }
+        ri += 1u64
+    }
+    (needs_below, needs_noise, all_capped, global_max_depth)
+}
+
+priv fn check_biomes_depth_invariant(cfg: worldgen.GenConfig) -> bool {
+    let n: u64 = cfg.biomes.targets.len()
+    if n == 0u64 {
+        return true
+    }
+    let layers: u64 = worldgen.quart_layers_for(cfg.height)
+    if layers <= 1u64 {
+        return true
+    }
+    let h_f: f64 = if cfg.height > 0u16 { cfg.height.to_f64() } else { 1.0f64 }
+    let min_y_f: f64 = cfg.min_y.to_f64()
+    let sea_f: f64 = cfg.sea_level.to_f64()
+    let wy_lo: f64 = min_y_f + 2.0f64
+    let wy_hi: f64 = min_y_f + ((layers - 1u64).to_f64() * 4.0f64) + 2.0f64
+    let d_hi: i32 = noise.quantize_climate((sea_f - wy_lo) / h_f)
+    let d_lo: i32 = noise.quantize_climate((sea_f - wy_hi) / h_f)
+    let lo: i32 = if d_lo <= d_hi { d_lo } else { d_hi }
+    let hi: i32 = if d_lo <= d_hi { d_hi } else { d_lo }
+
+    let i: u64 = 0u64
+    while i < n {
+        let sp: noise.ClimateSpan = cfg.biomes.targets[i].range.depth
+        if sp.min > lo || sp.max < hi {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Compiles `cfg` into a reusable `CompiledGenConfig`.
+pub fn CompiledGenConfig.compile(cfg: worldgen.GenConfig) -> CompiledGenConfig {
+    let cd: CompiledDensityGraph = CompiledDensityGraph.compile(cfg.density)
+    let cave: FastNormalNoise = FastNormalNoise.from_normal(cfg.cave_noise)
+    let has_dn: bool = cd.noises.len() > 0u64
+    let depth_inv: bool = check_biomes_depth_invariant(cfg)
+    let (needs_below, needs_noise, has_cap, max_cap): (bool, bool, bool, i32) = analyze_surface_rules(cfg.surface)
+
+    let masks: [u8; 64] = [worldgen.BLOCK_MASK_SOLID; 64]
+    if cfg.air_state.to_u64() < MAX_FAST_STATE_TABLE {
+        masks[cfg.air_state.to_u64()] = 0u8
+    }
+    if cfg.water_state != cfg.air_state && cfg.water_state.to_u64() < MAX_FAST_STATE_TABLE {
+        masks[cfg.water_state.to_u64()] = worldgen.BLOCK_MASK_FLUID
+    }
+    let high_leaf: bool = false
+    let ti: u64 = 0u64
+    while ti < cfg.trees.len() {
+        let ls: u32 = cfg.trees[ti].leaf_state
+        if ls != cfg.air_state && !(cfg.water_state != cfg.air_state && ls == cfg.water_state) {
+            if ls.to_u64() < MAX_FAST_STATE_TABLE {
+                masks[ls.to_u64()] = worldgen.BLOCK_MASK_LEAF
+            } else {
+                high_leaf = true
+            }
+        }
+        ti += 1u64
+    }
+
+    CompiledGenConfig {
+        density: move cd,
+        cave_noise: move cave,
+        has_density_noise: has_dn,
+        biomes_depth_invariant: depth_inv,
+        has_surface_rules: cfg.surface.roots.len() > 0u64,
+        needs_depth_below: needs_below,
+        needs_surface_noise: needs_noise,
+        has_depth_cap: has_cap,
+        max_depth_above: max_cap,
+        fast_state_masks: masks,
+        has_high_leaf_state: high_leaf,
+    }
+}
+
+/// Reusable per-worker scratch workspace for zero-allocation chunk generation.
+pub struct ChunkScratch {
+    /// Density graph node evaluation scratch.
+    pub density: DensitySlabScratch
+    /// Highest relative Y (`0..height`) containing a non-air voxel after noise/surface/decorate (`-1` if empty).
+    pub max_non_empty_ry: i32
+    /// Highest relative Y (`0..height`) containing a carvable stone/deepslate voxel (`-1` if none).
+    pub max_carvable_ry: i32
+    /// Highest relative Y (`0..height`) below which EVERY voxel `[0..=solid_floor_ry]` is
+    /// mathematically proven solid stone/deepslate with zero air/water (`-1` if none).
+    pub solid_floor_ry: i32
+}
+
+/// Allocates a reusable `ChunkScratch` sized for `compiled`.
+pub fn ChunkScratch.new(compiled: CompiledGenConfig) -> ChunkScratch {
+    ChunkScratch {
+        density: DensitySlabScratch.new(compiled.density),
+        max_non_empty_ry: -1i32,
+        max_carvable_ry: -1i32,
+        solid_floor_ry: -1i32,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Stage 1: NOISE (column-hoisted SIMD density + fast biomes + sign-homogeneous fill)
+// ---------------------------------------------------------------------------
+
+priv fn fill_biome_quarts_fast(
+    mut work: worldgen.ChunkWork,
+    cfg: worldgen.GenConfig,
+    compiled: CompiledGenConfig,
+    wx0: i64,
+    wz0: i64,
+) {
+    let layers: u64 = worldgen.quart_layers_for(work.height)
+    if layers == 0u64 {
+        return
+    }
+    let h_f: f64 = if work.height > 0u16 { work.height.to_f64() } else { 1.0f64 }
+    let min_y_f: f64 = work.min_y.to_f64()
+    let sea_f: f64 = cfg.sea_level.to_f64()
+
+    // Check if the runtime work height/min_y matches compiled depth invariance.
+    let depth_inv: bool = compiled.biomes_depth_invariant
+        && work.min_y == cfg.min_y
+        && work.height == cfg.height
+
+    let xs_raw: [f64; 5] = [
+        (wx0 + 2i64).to_f64(),
+        (wx0 + 6i64).to_f64(),
+        (wx0 + 10i64).to_f64(),
+        (wx0 + 14i64).to_f64(),
+        (wx0 + 14i64).to_f64(),
+    ]
+    let xs_temp: [f64; 5] = [
+        (xs_raw[0u64] + 1137.0f64) * 0.12f64,
+        (xs_raw[1u64] + 1137.0f64) * 0.12f64,
+        (xs_raw[2u64] + 1137.0f64) * 0.12f64,
+        (xs_raw[3u64] + 1137.0f64) * 0.12f64,
+        (xs_raw[4u64] + 1137.0f64) * 0.12f64,
+    ]
+    let xs_hum: [f64; 5] = [
+        (xs_raw[0u64] - 3917.0f64) * 0.12f64,
+        (xs_raw[1u64] - 3917.0f64) * 0.12f64,
+        (xs_raw[2u64] - 3917.0f64) * 0.12f64,
+        (xs_raw[3u64] - 3917.0f64) * 0.12f64,
+        (xs_raw[4u64] - 3917.0f64) * 0.12f64,
+    ]
+    let xs_cont_fb: [f64; 5] = [
+        (xs_raw[0u64] + 503.0f64) * 0.08f64,
+        (xs_raw[1u64] + 503.0f64) * 0.08f64,
+        (xs_raw[2u64] + 503.0f64) * 0.08f64,
+        (xs_raw[3u64] + 503.0f64) * 0.08f64,
+        (xs_raw[4u64] + 503.0f64) * 0.08f64,
+    ]
+    let xs_ero: [f64; 5] = [
+        (xs_raw[0u64] + 7129.0f64) * 0.09f64,
+        (xs_raw[1u64] + 7129.0f64) * 0.09f64,
+        (xs_raw[2u64] + 7129.0f64) * 0.09f64,
+        (xs_raw[3u64] + 7129.0f64) * 0.09f64,
+        (xs_raw[4u64] + 7129.0f64) * 0.09f64,
+    ]
+    let xs_weird: [f64; 5] = [
+        (xs_raw[0u64] - 823.0f64) * 0.15f64,
+        (xs_raw[1u64] - 823.0f64) * 0.15f64,
+        (xs_raw[2u64] - 823.0f64) * 0.15f64,
+        (xs_raw[3u64] - 823.0f64) * 0.15f64,
+        (xs_raw[4u64] - 823.0f64) * 0.15f64,
+    ]
+
+    let blen: u64 = work.biomes.len()
+    let qz: u64 = 0u64
+    while qz < 4u64 {
+        let wz: f64 = (wz0 + qz.to_i64() * 4i64 + 2i64).to_f64()
+        let temps: [f64; 5] = compiled.cave_noise.sample2_row5(xs_temp, (wz - 2741.0f64) * 0.12f64)
+        let hums: [f64; 5] = compiled.cave_noise.sample2_row5(xs_hum, (wz + 1861.0f64) * 0.12f64)
+        let conts: [f64; 5] = if compiled.has_density_noise {
+            compiled.density.noises[0u64].sample2_row5(xs_raw, wz)
+        } else {
+            compiled.cave_noise.sample2_row5(xs_cont_fb, (wz + 911.0f64) * 0.08f64)
+        }
+        let eros: [f64; 5] = compiled.cave_noise.sample2_row5(xs_ero, (wz + 421.0f64) * 0.09f64)
+        let weirds: [f64; 5] = compiled.cave_noise.sample2_row5(xs_weird, (wz - 6311.0f64) * 0.15f64)
+
+        if depth_inv {
+            let bids: [u16; 4] = [0u16; 4]
+            let qx: u64 = 0u64
+            while qx < 4u64 {
+                let wy0: f64 = min_y_f + 2.0f64
+                let pt: noise.ClimatePoint = noise.ClimatePoint.from_f64(
+                    temps[qx], hums[qx], conts[qx], eros[qx], (sea_f - wy0) / h_f, weirds[qx], 0.0f64,
+                )
+                bids[qx] = cfg.biomes.find(pt)
+                qx += 1u64
+            }
+            let qy: u64 = 0u64
+            while qy < layers {
+                let base: u64 = (qy * 4u64 + qz) * 4u64
+                if base + 3u64 < blen {
+                    work.biomes[base] = bids[0u64]
+                    work.biomes[base + 1u64] = bids[1u64]
+                    work.biomes[base + 2u64] = bids[2u64]
+                    work.biomes[base + 3u64] = bids[3u64]
+                }
+                qy += 1u64
+            }
+        } else {
+            let qx: u64 = 0u64
+            while qx < 4u64 {
+                let qt: i32 = noise.quantize_climate(temps[qx])
+                let qh: i32 = noise.quantize_climate(hums[qx])
+                let qc: i32 = noise.quantize_climate(conts[qx])
+                let qe: i32 = noise.quantize_climate(eros[qx])
+                let qw: i32 = noise.quantize_climate(weirds[qx])
+                let qy: u64 = 0u64
+                while qy < layers {
+                    let wy: f64 = min_y_f + (qy.to_f64() * 4.0f64) + 2.0f64
+                    let pt: noise.ClimatePoint = noise.ClimatePoint {
+                        temp: qt,
+                        humid: qh,
+                        cont: qc,
+                        erosion: qe,
+                        depth: noise.quantize_climate((sea_f - wy) / h_f),
+                        weird: qw,
+                        offset: 0i32,
+                    }
+                    let idx: u64 = (qy * 4u64 + qz) * 4u64 + qx
+                    if idx < blen {
+                        work.biomes[idx] = cfg.biomes.find(pt)
+                    }
+                    qy += 1u64
+                }
+                qx += 1u64
+            }
+        }
+        qz += 1u64
+    }
+    work.flags = work.flags | worldgen.CHUNK_FLAG_DIRTY_BIOMES
+}
+
+/// Fills one `16x4x16` horizontal layer of `work.voxels` from `bot[25]` and `top[25]`
+/// using sign-homogeneous early-out on each `4x4x4` cell. Returns the highest relative Y
+/// written with a non-air state (or `prev_max_ry`).
+pub fn fill_noise_layer_from_slabs(
+    mut work: worldgen.ChunkWork,
+    cfg: worldgen.GenConfig,
+    y0: i32,
+    h: i32,
+    min_y: i32,
+    sea_y: i32,
+    has_water: bool,
+    has_deepslate: bool,
+    bot: [f64; 25],
+    top: [f64; 25],
+    prev_max_ry: i32,
+    prev_max_carvable: i32,
+) -> (i32, i32) {
+    let vlen: u64 = work.voxels.len()
+    let max_ry: i32 = prev_max_ry
+    let max_carv: i32 = prev_max_carvable
+    let rows: i32 = if y0 + 4i32 <= h { 4i32 } else { h - y0 }
+
+    let gz: u64 = 0u64
+    while gz < 4u64 {
+        let gx: u64 = 0u64
+        while gx < 4u64 {
+            let c00: u64 = gz * 5u64 + gx
+            let c10: u64 = c00 + 1u64
+            let c01: u64 = c00 + 5u64
+            let c11: u64 = c01 + 1u64
+
+            let b00: f64 = bot[c00]
+            let b10: f64 = bot[c10]
+            let b01: f64 = bot[c01]
+            let b11: f64 = bot[c11]
+            let t00: f64 = top[c00]
+            let t10: f64 = top[c10]
+            let t01: f64 = top[c01]
+            let t11: f64 = top[c11]
+
+            // Compute exact 8-corner min and max for convex-combination sign-homogeneity test.
+            let mn: f64 = b00
+            let mx: f64 = b00
+            if b10 < mn { mn = b10 } else if b10 > mx { mx = b10 }
+            if b01 < mn { mn = b01 } else if b01 > mx { mx = b01 }
+            if b11 < mn { mn = b11 } else if b11 > mx { mx = b11 }
+            if t00 < mn { mn = t00 } else if t00 > mx { mx = t00 }
+            if t10 < mn { mn = t10 } else if t10 > mx { mx = t10 }
+            if t01 < mn { mn = t01 } else if t01 > mx { mx = t01 }
+            if t11 < mn { mn = t11 } else if t11 > mx { mx = t11 }
+
+            let x_off: u64 = gx * 4u64
+            let z_off: u64 = gz * 4u64
+
+            if mn > SIGN_EPS {
+                // ALL 64 voxels in this 4x4x4 cell are strictly solid!
+                let cy: i32 = 0i32
+                while cy < rows {
+                    let ry: i32 = y0 + cy
+                    let wy: i32 = min_y + ry
+                    let solid_state: u32 = if wy < 0i32 && has_deepslate {
+                        cfg.deepslate_state
+                    } else {
+                        cfg.stone_state
+                    }
+                    if solid_state != cfg.air_state {
+                        if ry > max_ry { max_ry = ry }
+                        if solid_state == cfg.stone_state || (has_deepslate && solid_state == cfg.deepslate_state) {
+                            if ry > max_carv { max_carv = ry }
+                        }
+                    }
+                    let y_base: u64 = ry.to_u64() * worldgen.CHUNK_COLUMNS
+                    let dz: u64 = 0u64
+                    while dz < 4u64 {
+                        let rb: u64 = y_base + (z_off + dz) * worldgen.CHUNK_SIZE_X + x_off
+                        if rb + 3u64 < vlen {
+                            work.voxels[rb] = solid_state
+                            work.voxels[rb + 1u64] = solid_state
+                            work.voxels[rb + 2u64] = solid_state
+                            work.voxels[rb + 3u64] = solid_state
+                        }
+                        dz += 1u64
+                    }
+                    cy += 1i32
+                }
+            } else if mx < -SIGN_EPS {
+                // ALL 64 voxels in this 4x4x4 cell are strictly open (air or water)!
+                let cy: i32 = 0i32
+                while cy < rows {
+                    let ry: i32 = y0 + cy
+                    let wy: i32 = min_y + ry
+                    let open_state: u32 = if has_water && wy < sea_y {
+                        cfg.water_state
+                    } else {
+                        cfg.air_state
+                    }
+                    if open_state != cfg.air_state && ry > max_ry {
+                        max_ry = ry
+                    }
+                    let y_base: u64 = ry.to_u64() * worldgen.CHUNK_COLUMNS
+                    let dz: u64 = 0u64
+                    while dz < 4u64 {
+                        let rb: u64 = y_base + (z_off + dz) * worldgen.CHUNK_SIZE_X + x_off
+                        if rb + 3u64 < vlen {
+                            work.voxels[rb] = open_state
+                            work.voxels[rb + 1u64] = open_state
+                            work.voxels[rb + 2u64] = open_state
+                            work.voxels[rb + 3u64] = open_state
+                        }
+                        dz += 1u64
+                    }
+                    cy += 1i32
+                }
+            } else {
+                // Straddling zero surface: exact bit-for-bit trilinear interpolation.
+                let cy: i32 = 0i32
+                while cy < rows {
+                    let ry: i32 = y0 + cy
+                    let wy: i32 = min_y + ry
+                    let ty: f64 = cy.to_f64() * 0.25f64
+                    let solid_state: u32 = if wy < 0i32 && has_deepslate {
+                        cfg.deepslate_state
+                    } else {
+                        cfg.stone_state
+                    }
+                    let open_state: u32 = if has_water && wy < sea_y {
+                        cfg.water_state
+                    } else {
+                        cfg.air_state
+                    }
+                    let d00: f64 = lerp_f64(b00, t00, ty)
+                    let d10: f64 = lerp_f64(b10, t10, ty)
+                    let d01: f64 = lerp_f64(b01, t01, ty)
+                    let d11: f64 = lerp_f64(b11, t11, ty)
+                    let y_base: u64 = ry.to_u64() * worldgen.CHUNK_COLUMNS
+                    let dz: u64 = 0u64
+                    while dz < 4u64 {
+                        let tz: f64 = dz.to_f64() * 0.25f64
+                        let dx0: f64 = lerp_f64(d00, d01, tz)
+                        let dx1: f64 = lerp_f64(d10, d11, tz)
+                        let rb: u64 = y_base + (z_off + dz) * worldgen.CHUNK_SIZE_X + x_off
+                        if rb + 3u64 < vlen {
+                            let s0: u32 = if dx0 > 0.0f64 { solid_state } else { open_state }
+                            let s1: u32 = if lerp_f64(dx0, dx1, 0.25f64) > 0.0f64 { solid_state } else { open_state }
+                            let s2: u32 = if lerp_f64(dx0, dx1, 0.5f64) > 0.0f64 { solid_state } else { open_state }
+                            let s3: u32 = if lerp_f64(dx0, dx1, 0.75f64) > 0.0f64 { solid_state } else { open_state }
+                            work.voxels[rb] = s0
+                            work.voxels[rb + 1u64] = s1
+                            work.voxels[rb + 2u64] = s2
+                            work.voxels[rb + 3u64] = s3
+                            if s0 != cfg.air_state || s1 != cfg.air_state || s2 != cfg.air_state || s3 != cfg.air_state {
+                                if ry > max_ry { max_ry = ry }
+                                if s0 == solid_state || s1 == solid_state || s2 == solid_state || s3 == solid_state {
+                                    if ry > max_carv { max_carv = ry }
+                                }
+                            }
+                        }
+                        dz += 1u64
+                    }
+                    cy += 1i32
+                }
+            }
+            gx += 1u64
+        }
+        gz += 1u64
+    }
+    (max_ry, max_carv)
+}
+
+/// Accelerated Stage 1 (`NOISE`): bit-exact with `worldgen.stage_noise`, zero heap allocations.
+/// Uses exact conservative interval arithmetic (`classify_slab_sign`) to skip ALL 3D noise
+/// evaluations on slabs proven strictly solid or strictly open!
+pub fn stage_noise_fast(
+    mut work: worldgen.ChunkWork,
+    cfg: worldgen.GenConfig,
+    compiled: CompiledGenConfig,
+    mut scratch: ChunkScratch,
+) {
+    let h: i32 = work.height.to_i32()
+    if h <= 0i32 || work.voxels.len() == 0u64 {
+        scratch.max_non_empty_ry = -1i32
+        scratch.max_carvable_ry = -1i32
+        return
+    }
+    work.dim_hash = cfg.dim_hash
+    work.sea_level = cfg.sea_level
+    let wx0: i64 = work.cx.to_i64() * 16i64
+    let wz0: i64 = work.cz.to_i64() * 16i64
+    let min_y: i32 = work.min_y.to_i32()
+    let sea_y: i32 = cfg.sea_level.to_i32()
+    let has_water: bool = cfg.water_state != cfg.air_state
+    let has_deepslate: bool = cfg.deepslate_state != cfg.air_state
+    let vlen: u64 = work.voxels.len()
+
+    fill_biome_quarts_fast(mut work, cfg, compiled, wx0, wz0)
+
+    // Evaluate all 2D/XZ density subgraphs ONCE for the whole chunk (also populates exact [min, max])!
+    compiled.density.prepare_chunk_2d(wx0, wz0, mut scratch.density)
+
+    let bot: [f64; 25] = [0.0f64; 25]
+    let top: [f64; 25] = [0.0f64; 25]
+    let bot_sign: u8 = compiled.density.classify_slab_sign(min_y.to_f64(), mut scratch.density)
+    let bot_evaled: bool = false
+    if bot_sign == SLAB_MIXED {
+        bot = compiled.density.eval_slab(wx0, wz0, min_y.to_f64(), mut scratch.density, mut bot)
+        bot_evaled = true
+    }
+
+    let max_ry: i32 = -1i32
+    let max_carv: i32 = -1i32
+    let solid_floor_ry: i32 = -1i32
+    let floor_intact: bool = true
+
+    let y0: i32 = 0i32
+    while y0 < h {
+        let wy_top: f64 = (min_y + y0 + 4i32).to_f64()
+        let top_sign: u8 = compiled.density.classify_slab_sign(wy_top, mut scratch.density)
+        let rows: i32 = if y0 + 4i32 <= h { 4i32 } else { h - y0 }
+
+        if bot_sign == SLAB_ALL_POS && top_sign == SLAB_ALL_POS {
+            // Entire 16x4x16 layer is mathematically proven 100% solid! Zero 3D noise calls!
+            if floor_intact && cfg.stone_state != cfg.air_state && cfg.stone_state != cfg.water_state {
+                solid_floor_ry = y0 + rows - 1i32
+            }
+            let cy: i32 = 0i32
+            while cy < rows {
+                let ry: i32 = y0 + cy
+                let wy: i32 = min_y + ry
+                let solid_state: u32 = if wy < 0i32 && has_deepslate {
+                    cfg.deepslate_state
+                } else {
+                    cfg.stone_state
+                }
+                if solid_state != cfg.air_state {
+                    if ry > max_ry { max_ry = ry }
+                    if solid_state == cfg.stone_state || (has_deepslate && solid_state == cfg.deepslate_state) {
+                        if ry > max_carv { max_carv = ry }
+                    }
+                }
+                let start: u64 = ry.to_u64() * worldgen.CHUNK_COLUMNS
+                if start + 255u64 < vlen {
+                    let k: u64 = 0u64
+                    while k < 256u64 {
+                        work.voxels[start + k] = solid_state
+                        k += 1u64
+                    }
+                }
+                cy += 1i32
+            }
+            bot_sign = SLAB_ALL_POS
+            bot_evaled = false
+        } else if bot_sign == SLAB_ALL_NEG && top_sign == SLAB_ALL_NEG {
+            floor_intact = false
+            // Entire 16x4x16 layer is mathematically proven 100% open (air or water)! Zero 3D noise calls!
+            let cy: i32 = 0i32
+            while cy < rows {
+                let ry: i32 = y0 + cy
+                let wy: i32 = min_y + ry
+                let open_state: u32 = if has_water && wy < sea_y {
+                    cfg.water_state
+                } else {
+                    cfg.air_state
+                }
+                if open_state != cfg.air_state {
+                    if ry > max_ry { max_ry = ry }
+                }
+                // Note: if open_state == 0u32 and work.voxels was reset to 0u32, we only need
+                // to write if non-zero OR if work wasn't guaranteed zeroed; writing 256 u32s
+                // is ~20 ns, or skip when open_state == 0 and caller zeroed via reset.
+                if open_state != 0u32 || (work.flags & worldgen.CHUNK_FLAG_DIRTY_VOXELS) != 0u32 {
+                    let start: u64 = ry.to_u64() * worldgen.CHUNK_COLUMNS
+                    if start + 255u64 < vlen {
+                        let k: u64 = 0u64
+                        while k < 256u64 {
+                            work.voxels[start + k] = open_state
+                            k += 1u64
+                        }
+                    }
+                }
+                cy += 1i32
+            }
+            bot_sign = SLAB_ALL_NEG
+            bot_evaled = false
+        } else {
+            floor_intact = false
+            // Transition or mixed layer: lazily evaluate `bot` if it was deferred, and evaluate `top`.
+            if !bot_evaled {
+                bot = compiled.density.eval_slab(wx0, wz0, (min_y + y0).to_f64(), mut scratch.density, mut bot)
+            }
+            top = compiled.density.eval_slab(wx0, wz0, wy_top, mut scratch.density, mut top)
+            let (mr, mc): (i32, i32) = fill_noise_layer_from_slabs(
+                mut work, cfg, y0, h, min_y, sea_y, has_water, has_deepslate, bot, top, max_ry, max_carv,
+            )
+            max_ry = mr
+            max_carv = mc
+            bot = top
+            bot_sign = top_sign
+            bot_evaled = true
+        }
+        y0 += 4i32
+    }
+    scratch.max_non_empty_ry = max_ry
+    scratch.max_carvable_ry = max_carv
+    scratch.solid_floor_ry = solid_floor_ry
+    work.flags = work.flags | worldgen.CHUNK_FLAG_OWNS_GEN | worldgen.CHUNK_FLAG_DIRTY_VOXELS
+}
+
+// ---------------------------------------------------------------------------
+// Stage 2: SURFACE (16-wide cache-line Z-row sweep + static rule pruning)
+// ---------------------------------------------------------------------------
+
+/// Accelerated Stage 2 (`SURFACE`): bit-exact with `worldgen.stage_surface`, zero heap allocations.
+pub fn stage_surface_fast(
+    mut work: worldgen.ChunkWork,
+    cfg: worldgen.GenConfig,
+    compiled: CompiledGenConfig,
+    mut scratch: ChunkScratch,
+) {
+    let h: u64 = work.height.to_u64()
+    if h == 0u64 || work.voxels.len() == 0u64 {
+        return
+    }
+    let min_y: i32 = work.min_y.to_i32()
+    let wx0: i64 = work.cx.to_i64() * 16i64
+    let wz0: i64 = work.cz.to_i64() * 16i64
+    let sea_y: i32 = cfg.sea_level.to_i32()
+    let has_bedrock: bool = cfg.bedrock_state != cfg.air_state
+    let has_rules: bool = compiled.has_surface_rules
+    let needs_below: bool = has_rules && compiled.needs_depth_below
+    let needs_noise: bool = has_rules && compiled.needs_surface_noise
+    let has_cap: bool = has_rules && compiled.has_depth_cap
+    let max_cap: i32 = compiled.max_depth_above
+    let has_deepslate: bool = cfg.deepslate_state != cfg.air_state
+    let vlen: u64 = work.voxels.len()
+    let below_cap: u64 = if h < MAX_INLINE_SURFACE_HEIGHT { h } else { MAX_INLINE_SURFACE_HEIGHT }
+
+    // If `needs_depth_below` is true, we use a per-column stack buffer (rare path).
+    if needs_below {
+        let depth_below_buf: [i16; 512] = [0i16; 512]
+        let max_carv: i32 = -1i32
+        let max_ne: i32 = scratch.max_non_empty_ry
+        let lz: i32 = 0i32
+        while lz < 16i32 {
+            let wz: i64 = wz0 + lz.to_i64()
+            let lx: i32 = 0i32
+            while lx < 16i32 {
+                let wx: i64 = wx0 + lx.to_i64()
+                let col: u64 = lz.to_u64() * worldgen.CHUNK_SIZE_X + lx.to_u64()
+                let d_up: i32 = 0i32
+                let yu: u64 = 0u64
+                while yu < below_cap {
+                    let idx: u64 = yu * worldgen.CHUNK_COLUMNS + col
+                    let st: u32 = if idx < vlen { work.voxels[idx] } else { cfg.air_state }
+                    if st == cfg.air_state || st == cfg.water_state {
+                        depth_below_buf[yu] = 0i16
+                        d_up = 0i32
+                    } else {
+                        depth_below_buf[yu] = if d_up > 32767i32 { 32767i16 } else { d_up.to_i16() }
+                        d_up += 1i32
+                    }
+                    yu += 1u64
+                }
+                let surf_noise: f64 = if needs_noise {
+                    compiled.cave_noise.sample2(wx.to_f64() * 0.5f64, wz.to_f64() * 0.5f64)
+                } else {
+                    0.0f64
+                }
+                let surface_y: i32 = min_y
+                let saw_surface: bool = false
+                let d_down: i32 = 0i32
+                let y_off: u64 = h
+                while y_off > 0u64 {
+                    y_off -= 1u64
+                    let idx: u64 = y_off * worldgen.CHUNK_COLUMNS + col
+                    if idx >= vlen { continue }
+                    let wy: i32 = min_y + y_off.to_i32()
+                    if has_bedrock && y_off == 0u64 {
+                        work.voxels[idx] = cfg.bedrock_state
+                        if 0i32 > max_ne { max_ne = 0i32 }
+                        d_down += 1i32
+                        continue
+                    }
+                    if has_bedrock && y_off < 4u64 && bedrock_rolls(work.seed, wx, wy, wz, y_off + 1u64) {
+                        work.voxels[idx] = cfg.bedrock_state
+                        if y_off.to_i32() > max_ne { max_ne = y_off.to_i32() }
+                        d_down += 1i32
+                        continue
+                    }
+                    let cur: u32 = work.voxels[idx]
+                    if cur == cfg.air_state || cur == cfg.water_state {
+                        d_down = 0i32
+                        continue
+                    }
+                    if !saw_surface {
+                        surface_y = wy
+                        saw_surface = true
+                    }
+                    let db: i32 = if y_off < below_cap { depth_below_buf[y_off].to_i32() } else { 0i32 }
+                    let bid: u16 = work.biome_at_block(lx, wy, lz)
+                    let scol: noise.SurfaceColumn = noise.SurfaceColumn {
+                        y: wy,
+                        surface_y: surface_y,
+                        depth_above: d_down,
+                        depth_below: db,
+                        biome: bid,
+                        water_y: sea_y,
+                        noise: surf_noise,
+                    }
+                    let final_st: u32 = if cfg.surface.eval(scol) is .Some(repl) {
+                        work.voxels[idx] = repl
+                        repl
+                    } else {
+                        cur
+                    }
+                    if final_st != cfg.air_state {
+                        if y_off.to_i32() > max_ne { max_ne = y_off.to_i32() }
+                        if final_st == cfg.stone_state || (has_deepslate && final_st == cfg.deepslate_state) {
+                            if y_off.to_i32() > max_carv { max_carv = y_off.to_i32() }
+                        }
+                    }
+                    d_down += 1i32
+                }
+                lx += 1i32
+            }
+            lz += 1i32
+        }
+        scratch.max_non_empty_ry = max_ne
+        scratch.max_carvable_ry = max_carv
+        work.flags = work.flags | worldgen.CHUNK_FLAG_DIRTY_VOXELS
+        return
+    }
+
+    // FAST PATH (common case: no `StoneDepth { below: true }`):
+    // Process 16 columns at a time along each contiguous Z-row (64-byte cache-line aligned!).
+    // Start sweeping down from `top_start` (skipping sky air when `max_non_empty_ry` is known).
+    let top_start: u64 = if scratch.max_non_empty_ry >= 0i32 {
+        let candidate: u64 = (scratch.max_non_empty_ry + 1i32).to_u64()
+        let min_bed: u64 = if has_bedrock { 4u64 } else { 0u64 }
+        let base_top: u64 = if candidate > min_bed { candidate } else { min_bed }
+        if base_top < h { base_top } else { h }
+    } else {
+        h
+    }
+
+    let max_carv: i32 = -1i32
+    let max_ne: i32 = scratch.max_non_empty_ry
+    let blen: u64 = work.biomes.len()
+    let layers: u64 = worldgen.quart_layers_for(work.height)
+    let floor_jump_cap: u64 = if scratch.solid_floor_ry >= 4i32 && (!has_rules || has_cap) {
+        (scratch.solid_floor_ry + 1i32).to_u64()
+    } else {
+        0u64
+    }
+
+    let lz: u64 = 0u64
+    while lz < 16u64 {
+        let wz: i64 = wz0 + lz.to_i64()
+        let qz: u64 = lz >> 2u64
+        let surf_noises: [f64; 16] = [0.0f64; 16]
+        if needs_noise {
+            let lx: u64 = 0u64
+            while lx < 16u64 {
+                surf_noises[lx] = compiled.cave_noise.sample2((wx0 + lx.to_i64()).to_f64() * 0.5f64, wz.to_f64() * 0.5f64)
+                lx += 1u64
+            }
+        }
+        let surface_y: [i32; 16] = [min_y; 16]
+        let saw_surface: [u8; 16] = [0u8; 16]
+        let d_down: [i32; 16] = [0i32; 16]
+
+        let y_off: u64 = top_start
+        while y_off > 0u64 {
+            // Solid-floor skip: once inside the proven-solid floor `[0..solid_floor_ry]`
+            // and every column in this Z-row has already exceeded `max_cap`, no air/water
+            // or surface rule can trigger above bedrock (`y_off = 4`)! Jump straight to 4!
+            if y_off > 4u64 && y_off <= floor_jump_cap {
+                let all_past_cap: bool = true
+                if has_rules {
+                    let c_i: u64 = 0u64
+                    while c_i < 16u64 {
+                        if d_down[c_i] <= max_cap {
+                            all_past_cap = false
+                            break
+                        }
+                        c_i += 1u64
+                    }
+                }
+                if all_past_cap {
+                    let top_skipped: i32 = (y_off - 1u64).to_i32()
+                    if top_skipped > max_ne { max_ne = top_skipped }
+                    if top_skipped > max_carv { max_carv = top_skipped }
+                    y_off = if has_bedrock { 4u64 } else { 0u64 }
+                    if y_off == 0u64 {
+                        break
+                    }
+                }
+            }
+            y_off -= 1u64
+            let wy: i32 = min_y + y_off.to_i32()
+            let row_base: u64 = y_off * worldgen.CHUNK_COLUMNS + lz * worldgen.CHUNK_SIZE_X
+            if row_base + 15u64 >= vlen {
+                continue
+            }
+            let qy: u64 = y_off >> 2u64
+            let qy_clamped: u64 = if layers > 0u64 && qy >= layers { layers - 1u64 } else { qy }
+            let biome_row_base: u64 = (qy_clamped * 4u64 + qz) * 4u64
+            let in_bedrock_band: bool = has_bedrock && y_off < 4u64
+
+            let lx: u64 = 0u64
+            while lx < 16u64 {
+                let idx: u64 = row_base + lx
+                if in_bedrock_band {
+                    if y_off == 0u64 || bedrock_rolls(work.seed, wx0 + lx.to_i64(), wy, wz, y_off + 1u64) {
+                        work.voxels[idx] = cfg.bedrock_state
+                        if y_off.to_i32() > max_ne { max_ne = y_off.to_i32() }
+                        d_down[lx] += 1i32
+                        lx += 1u64
+                        continue
+                    }
+                }
+                let cur: u32 = work.voxels[idx]
+                if cur == cfg.air_state || cur == cfg.water_state {
+                    d_down[lx] = 0i32
+                    lx += 1u64
+                    continue
+                }
+                if saw_surface[lx] == 0u8 {
+                    surface_y[lx] = wy
+                    saw_surface[lx] = 1u8
+                }
+                let dd: i32 = d_down[lx]
+                let final_st: u32 = cur
+                if has_rules && (!has_cap || dd <= max_cap) {
+                    let bidx: u64 = biome_row_base + (lx >> 2u64)
+                    let bid: u16 = if bidx < blen { work.biomes[bidx] } else { 0u16 }
+                    let scol: noise.SurfaceColumn = noise.SurfaceColumn {
+                        y: wy,
+                        surface_y: surface_y[lx],
+                        depth_above: dd,
+                        depth_below: 0i32,
+                        biome: bid,
+                        water_y: sea_y,
+                        noise: surf_noises[lx],
+                    }
+                    if cfg.surface.eval(scol) is .Some(repl) {
+                        work.voxels[idx] = repl
+                        final_st = repl
+                    }
+                }
+                if final_st != cfg.air_state {
+                    if y_off.to_i32() > max_ne { max_ne = y_off.to_i32() }
+                    if final_st == cfg.stone_state || (has_deepslate && final_st == cfg.deepslate_state) {
+                        if y_off.to_i32() > max_carv { max_carv = y_off.to_i32() }
+                    }
+                }
+                d_down[lx] = dd + 1i32
+                lx += 1u64
+            }
+        }
+        lz += 1u64
+    }
+    scratch.max_non_empty_ry = max_ne
+    scratch.max_carvable_ry = max_carv
+    work.flags = work.flags | worldgen.CHUNK_FLAG_DIRTY_VOXELS
+}
+
+// ---------------------------------------------------------------------------
+// Stage 3: CARVE (height-culled SIMD 3D cave slabs + max-corner cell culling)
+// ---------------------------------------------------------------------------
+
+priv fn eval_cave_slab_fast(compiled: CompiledGenConfig, wx0: i64, wz0: i64, wy: f64, mut slab: [f64; 25]) -> [f64; 25] {
+    let sy: f64 = wy * 1.35f64
+    let xs: [f64; 5] = [
+        wx0.to_f64(),
+        (wx0 + 4i64).to_f64(),
+        (wx0 + 8i64).to_f64(),
+        (wx0 + 12i64).to_f64(),
+        (wx0 + 16i64).to_f64(),
+    ]
+    let cz: u64 = 0u64
+    while cz < 5u64 {
+        let wz: f64 = (wz0 + cz.to_i64() * 4i64).to_f64()
+        let row: [f64; 5] = compiled.cave_noise.sample3_row5(xs, sy, wz)
+        let rbase: u64 = cz * 5u64
+        slab[rbase] = row[0u64]
+        slab[rbase + 1u64] = row[1u64]
+        slab[rbase + 2u64] = row[2u64]
+        slab[rbase + 3u64] = row[3u64]
+        slab[rbase + 4u64] = row[4u64]
+        cz += 1u64
+    }
+    slab
+}
+
+@inline(always)
+priv fn touches_fluid_fast(work: worldgen.ChunkWork, lx: i32, ry: i32, h: i32, lz: i32, water: u32, idx: u64) -> bool {
+    let vlen: u64 = work.voxels.len()
+    if ry + 1i32 < h {
+        let up: u64 = idx + worldgen.CHUNK_COLUMNS
+        if up < vlen && work.voxels[up] == water { return true }
+    }
+    if lx > 0i32 && work.voxels[idx - 1u64] == water { return true }
+    if lx < 15i32 && idx + 1u64 < vlen && work.voxels[idx + 1u64] == water { return true }
+    if lz > 0i32 && work.voxels[idx - worldgen.CHUNK_SIZE_X] == water { return true }
+    if lz < 15i32 && idx + worldgen.CHUNK_SIZE_X < vlen && work.voxels[idx + worldgen.CHUNK_SIZE_X] == water { return true }
+    false
+}
+
+/// Carves one `16x4x16` horizontal layer from pre-evaluated `bot[25]` and `top[25]` cave slabs.
+pub fn carve_layer_from_slabs(
+    mut work: worldgen.ChunkWork,
+    cfg: worldgen.GenConfig,
+    y0: i32,
+    h: i32,
+    has_water: bool,
+    has_deepslate: bool,
+    has_bedrock: bool,
+    bot: [f64; 25],
+    top: [f64; 25],
+) {
+    let vlen: u64 = work.voxels.len()
+    let thresh: f64 = cfg.cave_thresh
+    let thresh_guard: f64 = thresh - SIGN_EPS
+    let rows: i32 = if y0 + 4i32 <= h { 4i32 } else { h - y0 }
+
+    let gz: u64 = 0u64
+    while gz < 4u64 {
+        let gx: u64 = 0u64
+        while gx < 4u64 {
+            let c00: u64 = gz * 5u64 + gx
+            let c10: u64 = c00 + 1u64
+            let c01: u64 = c00 + 5u64
+            let c11: u64 = c01 + 1u64
+
+            let b00: f64 = bot[c00]
+            let b10: f64 = bot[c10]
+            let b01: f64 = bot[c01]
+            let b11: f64 = bot[c11]
+            let t00: f64 = top[c00]
+            let t10: f64 = top[c10]
+            let t01: f64 = top[c01]
+            let t11: f64 = top[c11]
+
+            // Cell max-corner early-out: skips ~85% of underground cells completely!
+            let mx: f64 = b00
+            if b10 > mx { mx = b10 }
+            if b01 > mx { mx = b01 }
+            if b11 > mx { mx = b11 }
+            if t00 > mx { mx = t00 }
+            if t10 > mx { mx = t10 }
+            if t01 > mx { mx = t01 }
+            if t11 > mx { mx = t11 }
+            if mx < thresh_guard {
+                gx += 1u64
+                continue
+            }
+
+            let cy: i32 = 0i32
+            while cy < rows {
+                let ry: i32 = y0 + cy
+                if !(has_bedrock && ry == 0i32) {
+                    let ty: f64 = cy.to_f64() * 0.25f64
+                    let d00: f64 = lerp_f64(b00, t00, ty)
+                    let d10: f64 = lerp_f64(b10, t10, ty)
+                    let d01: f64 = lerp_f64(b01, t01, ty)
+                    let d11: f64 = lerp_f64(b11, t11, ty)
+                    let y_base: u64 = ry.to_u64() * worldgen.CHUNK_COLUMNS
+                    let dz: i32 = 0i32
+                    while dz < 4i32 {
+                        let lz: i32 = gz.to_i32() * 4i32 + dz
+                        let tz: f64 = dz.to_f64() * 0.25f64
+                        let dx0: f64 = lerp_f64(d00, d01, tz)
+                        let dx1: f64 = lerp_f64(d10, d11, tz)
+                        if dx0 < thresh_guard && dx1 < thresh_guard {
+                            dz += 1i32
+                            continue
+                        }
+                        let row_base: u64 = y_base + lz.to_u64() * worldgen.CHUNK_SIZE_X
+                        let dx: i32 = 0i32
+                        while dx < 4i32 {
+                            let v: f64 = lerp_f64(dx0, dx1, dx.to_f64() * 0.25f64)
+                            if v > thresh {
+                                let lx: i32 = gx.to_i32() * 4i32 + dx
+                                let idx: u64 = row_base + lx.to_u64()
+                                if idx < vlen {
+                                    let cur: u32 = work.voxels[idx]
+                                    let carvable: bool = cur != cfg.air_state
+                                        && (cur == cfg.stone_state || (has_deepslate && cur == cfg.deepslate_state))
+                                    if carvable && cur != cfg.bedrock_state {
+                                        if !has_water || !touches_fluid_fast(work, lx, ry, h, lz, cfg.water_state, idx) {
+                                            work.voxels[idx] = cfg.air_state
+                                        }
+                                    }
+                                }
+                            }
+                            dx += 1i32
+                        }
+                        dz += 1i32
+                    }
+                }
+                cy += 1i32
+            }
+            gx += 1u64
+        }
+        gz += 1u64
+    }
+}
+
+/// Accelerated Stage 3 (`CARVE`): bit-exact with `worldgen.stage_carve`, zero heap allocations.
+pub fn stage_carve_fast(
+    mut work: worldgen.ChunkWork,
+    cfg: worldgen.GenConfig,
+    compiled: CompiledGenConfig,
+    scratch: ChunkScratch,
+) {
+    let h: i32 = work.height.to_i32()
+    if h <= 0i32 || work.voxels.len() == 0u64 || cfg.cave_noise.value_factor == 0.0f64 {
+        return
+    }
+    // Cull all sky slabs strictly above the highest stone/deepslate block!
+    let carve_limit: i32 = if scratch.max_carvable_ry >= 0i32 {
+        let lim: i32 = scratch.max_carvable_ry + 1i32
+        if lim < h { lim } else { h }
+    } else if scratch.max_non_empty_ry >= 0i32 {
+        // Chunk was generated and had ZERO carvable stone/deepslate blocks!
+        return
+    } else {
+        h
+    }
+    if carve_limit <= 0i32 {
+        return
+    }
+
+    let wx0: i64 = work.cx.to_i64() * 16i64
+    let wz0: i64 = work.cz.to_i64() * 16i64
+    let min_y: i32 = work.min_y.to_i32()
+    let has_water: bool = cfg.water_state != cfg.air_state
+    let has_deepslate: bool = cfg.deepslate_state != cfg.air_state
+    let has_bedrock: bool = cfg.bedrock_state != cfg.air_state
+
+    let bot: [f64; 25] = eval_cave_slab_fast(compiled, wx0, wz0, min_y.to_f64(), mut [0.0f64; 25])
+    let top: [f64; 25] = [0.0f64; 25]
+
+    let y0: i32 = 0i32
+    while y0 < carve_limit {
+        top = eval_cave_slab_fast(compiled, wx0, wz0, (min_y + y0 + 4i32).to_f64(), mut top)
+        carve_layer_from_slabs(mut work, cfg, y0, h, has_water, has_deepslate, has_bedrock, bot, top)
+        bot = top
+        y0 += 4i32
+    }
+    work.flags = work.flags | worldgen.CHUNK_FLAG_DIRTY_VOXELS
+}
+
+// ---------------------------------------------------------------------------
+// Stage 4: DECORATE & Heightmaps (bounded top scans + 16-wide cache-line sweep)
+// ---------------------------------------------------------------------------
+
+priv fn top_solid_y_bounded(
+    work: worldgen.ChunkWork,
+    lx: i32,
+    lz: i32,
+    air: u32,
+    water: u32,
+    max_ry_hint: i32,
+) -> Option<i32> {
+    let h: i32 = work.height.to_i32()
+    let start_ry: i32 = if max_ry_hint >= 0i32 && max_ry_hint + 1i32 < h {
+        max_ry_hint + 1i32
+    } else {
+        h
+    }
+    let min_y: i32 = work.min_y.to_i32()
+    let col: u64 = lz.to_u64() * worldgen.CHUNK_SIZE_X + lx.to_u64()
+    let vlen: u64 = work.voxels.len()
+    let ry: i32 = start_ry
+    while ry > 0i32 {
+        ry -= 1i32
+        let idx: u64 = ry.to_u64() * worldgen.CHUNK_COLUMNS + col
+        if idx < vlen {
+            let st: u32 = work.voxels[idx]
+            if st != air && st != water {
+                return .Some(min_y + ry)
+            }
+        }
+    }
+    .None
+}
+
+priv fn place_ore_vein_fast(
+    mut work: worldgen.ChunkWork,
+    rule: worldgen.OreRule,
+    air_state: u32,
+    mut rng: noise.Xoroshiro128pp,
+    ox: i32,
+    oy: i32,
+    oz: i32,
+    prev_max_ne: i32,
+) -> i32 {
+    let vx: i32 = ox
+    let vy: i32 = oy
+    let vz: i32 = oz
+    let placed: u8 = 0u8
+    let attempts: u32 = 0u32
+    let max_attempts: u32 = rule.vein_size.to_u32() * 3u32 + 2u32
+    let min_y: i32 = work.min_y.to_i32()
+    let h: i32 = work.height.to_i32()
+    let vlen: u64 = work.voxels.len()
+    let max_ne: i32 = prev_max_ne
+    while placed < rule.vein_size && attempts < max_attempts {
+        if vx >= 0i32 && vx < 16i32 && vz >= 0i32 && vz < 16i32 {
+            let ry: i32 = vy - min_y
+            if ry >= 0i32 && ry < h {
+                let idx: u64 = ry.to_u64() * worldgen.CHUNK_COLUMNS + vz.to_u64() * worldgen.CHUNK_SIZE_X + vx.to_u64()
+                if idx < vlen && work.voxels[idx] == rule.replace_state {
+                    work.voxels[idx] = rule.block_state
+                    if rule.block_state != air_state && ry > max_ne {
+                        max_ne = ry
+                    }
+                    placed += 1u8
+                }
+            }
+        }
+        let dir: i32 = rng.next_i32_bound(6i32)
+        if dir == 0i32 { vx += 1i32 }
+        else if dir == 1i32 { vx -= 1i32 }
+        else if dir == 2i32 { vy += 1i32 }
+        else if dir == 3i32 { vy -= 1i32 }
+        else if dir == 4i32 { vz += 1i32 }
+        else { vz -= 1i32 }
+        if vx - ox > 3i32 { vx = ox }
+        else if ox - vx > 3i32 { vx = ox }
+        if vy - oy > 3i32 { vy = oy }
+        else if oy - vy > 3i32 { vy = oy }
+        if vz - oz > 3i32 { vz = oz }
+        else if oz - vz > 3i32 { vz = oz }
+        attempts += 1u32
+    }
+    max_ne
+}
+
+priv fn place_tree_canopy_fast(
+    mut work: worldgen.ChunkWork,
+    tx: i32,
+    top_y: i32,
+    tz: i32,
+    rule: worldgen.TreeRule,
+    air: u32,
+    mut rng: noise.Xoroshiro128pp,
+) {
+    let dy: i32 = -2i32
+    while dy <= 1i32 {
+        let rad: i32 = if dy <= -1i32 { 2i32 } else { 1i32 }
+        let ly: i32 = top_y + dy
+        let dz: i32 = -rad
+        while dz <= rad {
+            let adz: i32 = if dz < 0i32 { -dz } else { dz }
+            let dx: i32 = -rad
+            while dx <= rad {
+                let adx: i32 = if dx < 0i32 { -dx } else { dx }
+                let skip_corner: bool = if adx == rad && adz == rad {
+                    dy == 1i32 || rng.next_bool()
+                } else {
+                    false
+                }
+                let is_trunk_axis: bool = dx == 0i32 && dz == 0i32 && dy < 1i32
+                if !skip_corner && !is_trunk_axis {
+                    let lx: i32 = tx + dx
+                    let lz: i32 = tz + dz
+                    if lx >= 0i32 && lx < 16i32 && lz >= 0i32 && lz < 16i32 {
+                        if work.voxel_index(lx, ly, lz) is .Some(idx) {
+                            if work.voxels[idx] == air {
+                                work.voxels[idx] = rule.leaf_state
+                            }
+                        }
+                    } else {
+                        let _ = work.set_or_overflow(lx, ly, lz, rule.leaf_state, worldgen.OVERFLOW_FLAG_TREE_LEAF)
+                    }
+                }
+                dx += 1i32
+            }
+            dz += 1i32
+        }
+        dy += 1i32
+    }
+}
+
+/// Accelerated Stage 4 (`DECORATE`): bit-exact with `worldgen.stage_decorate`, zero heap allocations.
+pub fn stage_decorate_fast(
+    mut work: worldgen.ChunkWork,
+    cfg: worldgen.GenConfig,
+    mut scratch: ChunkScratch,
+) {
+    if work.height == 0u16 || work.voxels.len() == 0u64 {
+        return
+    }
+    let min_y: i32 = work.min_y.to_i32()
+    let max_y: i32 = min_y + work.height.to_i32() - 1i32
+    let max_ne: i32 = scratch.max_non_empty_ry
+
+    // 1. Ores
+    let oi: u64 = 0u64
+    while oi < cfg.ores.len() {
+        let rule: worldgen.OreRule = cfg.ores[oi]
+        if rule.count_per_chunk > 0u8 && rule.vein_size > 0u8 {
+            let y0: i32 = worldgen.resolve_y_anchor(rule.min_y, work.min_y, work.height)
+            let y1: i32 = worldgen.resolve_y_anchor(rule.max_y, work.min_y, work.height)
+            let lo: i32 = if y0 <= y1 { y0 } else { y1 }
+            let hi: i32 = if y0 <= y1 { y1 } else { y0 }
+            let span: i32 = hi - lo
+            let rng: noise.Xoroshiro128pp = fork_feature_rng(
+                work.seed, cfg.dim_hash, work.cx, work.cz, rule.salt ^ SALT_ORE,
+            )
+            let c: u8 = 0u8
+            while c < rule.count_per_chunk {
+                let ox: i32 = rng.next_i32_bound(16i32)
+                let oz: i32 = rng.next_i32_bound(16i32)
+                let oy: i32 = if span <= 0i32 {
+                    lo
+                } else if rule.triangle_peak {
+                    let half_a: i32 = span / 2i32
+                    let half_b: i32 = span - half_a
+                    let a: i32 = rng.next_i32_bound(half_a + 1i32)
+                    let b: i32 = rng.next_i32_bound(half_b + 1i32)
+                    lo + a + b
+                } else {
+                    lo + rng.next_i32_bound(span + 1i32)
+                }
+                let ok_biome: bool = rule.biome_filter < 0i32
+                    || work.biome_at_block(ox, oy, oz).to_i32() == rule.biome_filter
+                if ok_biome {
+                    max_ne = place_ore_vein_fast(mut work, rule, cfg.air_state, mut rng, ox, oy, oz, max_ne)
+                }
+                c += 1u8
+            }
+        }
+        oi += 1u64
+    }
+
+    // 2. Trees (with height-bounded top_solid_y scan)
+    let has_water: bool = cfg.water_state != cfg.air_state
+    let sea_y: i32 = cfg.sea_level.to_i32()
+    let ti: u64 = 0u64
+    while ti < cfg.trees.len() {
+        let rule: worldgen.TreeRule = cfg.trees[ti]
+        if rule.count_per_chunk > 0u8 {
+            let min_h: i32 = if rule.min_h < 2u8 { 2i32 } else { rule.min_h.to_i32() }
+            let max_h: i32 = if rule.max_h.to_i32() < min_h { min_h } else { rule.max_h.to_i32() }
+            let rng: noise.Xoroshiro128pp = fork_feature_rng(
+                work.seed, cfg.dim_hash, work.cx, work.cz, rule.salt ^ SALT_TREE,
+            )
+            let c: u8 = 0u8
+            while c < rule.count_per_chunk {
+                let tx: i32 = rng.next_i32_bound(16i32)
+                let tz: i32 = rng.next_i32_bound(16i32)
+                let trunk_h: i32 = min_h + rng.next_i32_bound(max_h - min_h + 1i32)
+                if top_solid_y_bounded(work, tx, tz, cfg.air_state, cfg.water_state, max_ne) is .Some(gy) {
+                    let above_sea: bool = !has_water || gy >= sea_y
+                    let fits: bool = gy + trunk_h + 1i32 <= max_y
+                    let ground: u32 = work.get(tx, gy, tz)
+                    let valid_ground: bool = ground != cfg.bedrock_state
+                        && ground != rule.log_state
+                        && ground != rule.leaf_state
+                    let ok_biome: bool = rule.biome_filter < 0i32
+                        || work.biome_at_block(tx, gy, tz).to_i32() == rule.biome_filter
+                    if above_sea && fits && valid_ground && ok_biome {
+                        let above: u32 = work.get(tx, gy + 1i32, tz)
+                        if above == cfg.air_state {
+                            let dy: i32 = 1i32
+                            while dy <= trunk_h {
+                                work.set(tx, gy + dy, tz, rule.log_state)
+                                dy += 1i32
+                            }
+                            place_tree_canopy_fast(mut work, tx, gy + trunk_h, tz, rule, cfg.air_state, mut rng)
+                            let top_ry: i32 = (gy + trunk_h + 1i32) - min_y
+                            if top_ry > max_ne {
+                                max_ne = top_ry
+                            }
+                        }
+                    }
+                }
+                c += 1u8
+            }
+        }
+        ti += 1u64
+    }
+
+    // 3. Structures
+    let si: u64 = 0u64
+    while si < cfg.structures.len() {
+        let spacing: i32 = cfg.structures[si].spacing_chunks
+        if spacing > 0i32 {
+            let raw_sep: i32 = cfg.structures[si].separation_chunks
+            let sep: i32 = if raw_sep < 0i32 {
+                0i32
+            } else if raw_sep >= spacing {
+                spacing - 1i32
+            } else {
+                raw_sep
+            }
+            let jitter: i32 = spacing - sep
+            let cell_x: i32 = prim.floor_div_i32(work.cx, spacing)
+            let cell_z: i32 = prim.floor_div_i32(work.cz, spacing)
+            let rng: noise.Xoroshiro128pp = fork_feature_rng(
+                work.seed, cfg.dim_hash, cell_x, cell_z, cfg.structures[si].salt ^ SALT_STRUCT,
+            )
+            let target_cx: i64 = cell_x.to_i64() * spacing.to_i64() + rng.next_i32_bound(jitter).to_i64()
+            let target_cz: i64 = cell_z.to_i64() * spacing.to_i64() + rng.next_i32_bound(jitter).to_i64()
+            if target_cx == work.cx.to_i64() && target_cz == work.cz.to_i64() {
+                let ox: i32 = rng.next_i32_bound(16i32)
+                let oz: i32 = rng.next_i32_bound(16i32)
+                let anchor_opt: Option<i32> = if cfg.structures[si].anchor_surface {
+                    if top_solid_y_bounded(work, ox, oz, cfg.air_state, cfg.water_state, max_ne) is .Some(gy) {
+                        .Some(gy + 1i32 + cfg.structures[si].y_offset.to_i32())
+                    } else {
+                        .None
+                    }
+                } else {
+                    .Some(cfg.structures[si].y_offset.to_i32())
+                }
+                if anchor_opt is .Some(oy) {
+                    let bf: i32 = cfg.structures[si].biome_filter
+                    let ok_biome: bool = bf < 0i32 || work.biome_at_block(ox, oy, oz).to_i32() == bf
+                    if ok_biome {
+                        let placed: u64 = worldgen.stamp_schematic(
+                            mut work,
+                            cfg.structures[si].schem,
+                            cfg.structures[si].palette_map.view_of(),
+                            ox,
+                            oy,
+                            oz,
+                            cfg.structures[si].skip_air,
+                            cfg.air_state,
+                        )
+                        if placed > 0u64 {
+                            // Conservatively bump max_ne to full height if structure stamped voxels.
+                            max_ne = work.height.to_i32() - 1i32
+                        }
+                    }
+                }
+            }
+        }
+        si += 1u64
+    }
+
+    scratch.max_non_empty_ry = max_ne
+    work.flags = work.flags | worldgen.CHUNK_FLAG_DIRTY_VOXELS
+}
+
+@inline(always)
+priv fn classify_fast(st: u32, cfg: worldgen.GenConfig, compiled: CompiledGenConfig) -> u8 {
+    let su: u64 = st.to_u64()
+    if su < MAX_FAST_STATE_TABLE {
+        return compiled.fast_state_masks[su]
+    }
+    if st == cfg.air_state {
+        return 0u8
+    }
+    if cfg.water_state != cfg.air_state && st == cfg.water_state {
+        return worldgen.BLOCK_MASK_FLUID
+    }
+    if compiled.has_high_leaf_state {
+        let ti: u64 = 0u64
+        while ti < cfg.trees.len() {
+            if st == cfg.trees[ti].leaf_state {
+                return worldgen.BLOCK_MASK_LEAF
+            }
+            ti += 1u64
+        }
+    }
+    worldgen.BLOCK_MASK_SOLID
+}
+
+/// 16-wide cache-line-aligned heightmap recomputation descending from `max_ry_hint`
+/// with per-row 16-bit early exit. Bit-exact with `worldgen.generate_chunk_full`'s heightmaps.
+pub fn recompute_heightmaps_fast(
+    mut work: worldgen.ChunkWork,
+    cfg: worldgen.GenConfig,
+    compiled: CompiledGenConfig,
+    max_ry_hint: i32,
+) {
+    let h: u64 = work.height.to_u64()
+    let base: i32 = work.min_y.to_i32()
+    let base16: i16 = work.min_y
+    let vlen: u64 = work.voxels.len()
+    let start_y: u64 = if max_ry_hint >= 0i32 && (max_ry_hint + 1i32).to_u64() < h {
+        (max_ry_hint + 1i32).to_u64()
+    } else {
+        h
+    }
+
+    let lz: u64 = 0u64
+    while lz < 16u64 {
+        let ws: [i16; 16] = [base16; 16]
+        let of: [i16; 16] = [base16; 16]
+        let mb: [i16; 16] = [base16; 16]
+        let nl: [i16; 16] = [base16; 16]
+        let found: [u8; 16] = [0u8; 16]
+        let active_mask: u16 = 0xFFFFu16
+
+        let y_off: u64 = start_y
+        while y_off > 0u64 && active_mask != 0u16 {
+            y_off -= 1u64
+            let row_base: u64 = y_off * worldgen.CHUNK_COLUMNS + lz * worldgen.CHUNK_SIZE_X
+            if row_base + 15u64 >= vlen {
+                continue
+            }
+            let top_y: i16 = clamp_i16(base + y_off.to_i32() + 1i32)
+            let lx: u64 = 0u64
+            while lx < 16u64 {
+                let bit: u16 = 1u16 << lx.to_u16()
+                if (active_mask & bit) != 0u16 {
+                    let st: u32 = work.voxels[row_base + lx]
+                    if st != cfg.air_state {
+                        let mask: u8 = classify_fast(st, cfg, compiled)
+                        if mask != 0u8 {
+                            let f: u8 = found[lx]
+                            let is_solid: bool = (mask & worldgen.BLOCK_MASK_SOLID) != 0u8
+                            let is_fluid: bool = (mask & worldgen.BLOCK_MASK_FLUID) != 0u8
+                            let is_leaf: bool = (mask & worldgen.BLOCK_MASK_LEAF) != 0u8
+                            if (f & 1u8) == 0u8 {
+                                ws[lx] = top_y
+                                f = f | 1u8
+                            }
+                            if (f & 2u8) == 0u8 && is_solid && !is_fluid {
+                                of[lx] = top_y
+                                f = f | 2u8
+                            }
+                            if (f & 4u8) == 0u8 && (is_solid || is_fluid || is_leaf) {
+                                mb[lx] = top_y
+                                f = f | 4u8
+                            }
+                            if (f & 8u8) == 0u8 && !is_leaf && (is_solid || is_fluid) {
+                                nl[lx] = top_y
+                                f = f | 8u8
+                            }
+                            found[lx] = f
+                            if f == 0x0Fu8 {
+                                active_mask = active_mask & (~bit)
+                            }
+                        }
+                    }
+                }
+                lx += 1u64
+            }
+        }
+
+        let col_base: u64 = lz * worldgen.CHUNK_SIZE_X
+        let lx: u64 = 0u64
+        while lx < 16u64 {
+            work.hm_world_surface[col_base + lx] = ws[lx]
+            work.hm_ocean_floor[col_base + lx] = of[lx]
+            work.hm_motion_blocking[col_base + lx] = mb[lx]
+            work.hm_motion_blocking_no_leaves[col_base + lx] = nl[lx]
+            lx += 1u64
+        }
+        lz += 1u64
+    }
+}
+
+/// Executes the complete accelerated `NOISE -> SURFACE -> CARVE -> DECORATE -> HEIGHTMAPS`
+/// pipeline with zero heap allocations and exact `BLAKE3` parity with `worldgen.generate_chunk_full`.
+pub fn generate_chunk_fast(
+    mut work: worldgen.ChunkWork,
+    cfg: worldgen.GenConfig,
+    compiled: CompiledGenConfig,
+    mut scratch: ChunkScratch,
+) {
+    stage_noise_fast(mut work, cfg, compiled, mut scratch)
+    stage_surface_fast(mut work, cfg, compiled, mut scratch)
+    stage_carve_fast(mut work, cfg, compiled, scratch)
+    stage_decorate_fast(mut work, cfg, mut scratch)
+    recompute_heightmaps_fast(mut work, cfg, compiled, scratch.max_non_empty_ry)
+}

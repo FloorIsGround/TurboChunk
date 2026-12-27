@@ -1,0 +1,232 @@
+namespace chunk_turbo_mod
+
+priv fn digests_eq(a: [u8; 32], b: [u8; 32]) -> bool {
+    let i: u64 = 0u64
+    while i < 32u64 {
+        if a[i] != b[i] { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv layer NoCancelJob: marrow.JobCtx {
+    fn cancelled() -> bool { false }
+    fn set_progress(_done: u32, _total: u32) {}
+}
+
+test "simhost_lifecycle_chunk_decorate_streams_all_sections_and_ipc" {
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| {
+        st.rng_seed = 0x51F02026CAFEBEEFu64
+    })
+    provide { marrow.SimHost(s) } {
+        let svc_h: u64 = std.hash.xxh64(SERVICE_ID, 0u64)
+        let req_stats: [u8; 6] = [0u8; 6]
+        wire.put_u32_le(mut req_stats, 0u64, IPC_MAGIC)
+        wire.put_u16_le(mut req_stats, 4u64, IPC_VERSION)
+
+        // Before `on_init`, IPC must return `IPC_STATUS_UNINIT` (never lazily initialize seed 0).
+        let uninit_resp: Vec<u8> = on_service_call(0u32, 0u64, svc_h, IPC_OP_STATS, req_stats)
+        assert uninit_resp.len() == 8u64
+        assert wire.get_u16_le(uninit_resp.view_of(), 6u64) == IPC_STATUS_UNINIT
+
+        on_init()
+        on_server_tick()
+
+        // Verify terrain_preview_config registered DEFAULT_MANAGED_DIM.
+        let tp_info: marrow.TerrainPreviewInfo = marrow.WorldRead.terrain_preview_info(DEFAULT_MANAGED_DIM)
+        assert tp_info.provider_count >= 1u32
+        assert (tp_info.flags & marrow.PREVIEW_INFO_FLAG_REPLACES_DIM) != 0u32
+
+        // Fire `.ChunkDecorate` at CHUNK_STAGE_RAW_GEN and `.ChunkGen` on DEFAULT_MANAGED_DIM.
+        let ev: marrow.EventContext = marrow.event_context_empty()
+        ev.dim = DEFAULT_MANAGED_DIM
+        ev.cx = 2i32
+        ev.cz = -1i32
+        ev.flags = marrow.CHUNK_STAGE_RAW_GEN.to_u32()
+        marrow.sim_set_event_context(s, ev)
+        on_chunk_decorate()
+        on_chunk_gen()
+
+        // Verify ALL 8 vertical sections (including all-air sections) were written into SimHost!
+        let secs_written: u64 = std.sync.Shared.with_mutex<marrow.SimState, u64>(s, |mut st: marrow.SimState| -> u64 {
+            st.worldgen.sections_written
+        })
+        assert secs_written == 8u64
+
+        // Verify IPC `IPC_OP_STATS` (chunks_generated == 1, NOT double-counted by on_chunk_gen!).
+        let resp_stats: Vec<u8> = on_service_call(0u32, 0u64, svc_h, IPC_OP_STATS, req_stats)
+        assert resp_stats.len() == 32u64
+        assert wire.get_u16_le(resp_stats.view_of(), 6u64) == IPC_STATUS_OK
+        assert wire.get_u64_le(resp_stats.view_of(), 8u64) == 1u64
+        assert wire.get_u64_le(resp_stats.view_of(), 16u64) == 8u64
+        assert wire.get_u64_le(resp_stats.view_of(), 24u64) == 1u64
+
+        // Verify IPC `IPC_OP_GEN_DIGEST` matches stock `worldgen.generate_chunk_full` bit-for-bit!
+        let req_dig: [u8; 14] = [0u8; 14]
+        wire.put_u32_le(mut req_dig, 0u64, IPC_MAGIC)
+        wire.put_u16_le(mut req_dig, 4u64, IPC_VERSION)
+        wire.put_i32_le(mut req_dig, 6u64, -3i32)
+        wire.put_i32_le(mut req_dig, 10u64, 4i32)
+        let resp_dig: Vec<u8> = on_service_call(0u32, 0u64, svc_h, IPC_OP_GEN_DIGEST, req_dig)
+        assert resp_dig.len() == 40u64
+        assert wire.get_u16_le(resp_dig.view_of(), 6u64) == IPC_STATUS_OK
+
+        let ref_cfg: worldgen.GenConfig = worldgen.preset_overworld_demo(0x51F02026CAFEBEEFu64)
+        let ref_w: worldgen.ChunkWork = worldgen.ChunkWork.new(ref_cfg.min_y, ref_cfg.height)
+        ref_w.reset(-3i32, 4i32, 0x51F02026CAFEBEEFu64)
+        worldgen.generate_chunk_full(mut ref_w, ref_cfg)
+        let ref_d: [u8; 32] = ref_w.blake3_digest()
+        let got_d: [u8; 32] = [0u8; 32]
+        let k: u64 = 0u64
+        while k < 32u64 {
+            got_d[k] = resp_dig[8u64 + k]
+            k += 1u64
+        }
+        assert digests_eq(ref_d, got_d)
+
+        on_shutdown()
+
+        // After `on_shutdown`, IPC must return `IPC_STATUS_UNINIT` again.
+        let post_shutdown: Vec<u8> = on_service_call(0u32, 0u64, svc_h, IPC_OP_STATS, req_stats)
+        assert wire.get_u16_le(post_shutdown.view_of(), 6u64) == IPC_STATUS_UNINIT
+    }
+    marrow.sim_close(move s)
+}
+
+test "pack_chunk_section_handles_over_64_unique_states_losslessly" {
+    let work: worldgen.ChunkWork = worldgen.ChunkWork.new(0i16, 16u16)
+    let i: u64 = 0u64
+    while i < worldgen.SECTION_VOXELS {
+        // 300 distinct states (> 64, exercising PAL16 range!)
+        work.voxels[i] = 1000u32 + (i % 300u64).to_u32()
+        i += 1u64
+    }
+    let palette: Vec<u32> = Vec.filled<u32>(MAX_SECTION_PALETTE, 0u32)
+    let indices: Vec<u16> = Vec.filled<u16>(worldgen.SECTION_VOXELS, 0u16)
+    let (has_non_air, pal_len, ok): (bool, u64, bool) = pack_chunk_section(
+        work, 0u64, 0u32, mut palette.view_of_mut(), mut indices.view_of_mut(),
+    )
+    assert ok
+    assert has_non_air
+    assert pal_len == 300u64
+    let j: u64 = 0u64
+    while j < worldgen.SECTION_VOXELS {
+        assert palette[indices[j].to_u64()] == work.voxels[j]
+        j += 1u64
+    }
+}
+
+test "terrain_preview_mts1_and_mcs1_full_sections_and_biomes" {
+    let seed: u64 = 0x1234_5678u64
+    let cfg: worldgen.GenConfig = worldgen.preset_overworld_demo(seed)
+    let compiled: chunk_turbo_lib.CompiledGenConfig = chunk_turbo_lib.CompiledGenConfig.compile(cfg)
+
+    let req_mts: marrow.TerrainPreviewReq = marrow.TerrainPreviewReq {
+        seed: seed,
+        dim_key_hash: 0u64,
+        dim: DEFAULT_MANAGED_DIM,
+        origin_x: -128i32,
+        origin_z: -128i32,
+        detail: marrow.TERRAIN_DETAIL_FAST_GRID,
+        step: 16u8,
+        count_x: 16u8,
+        count_z: 16u8,
+        sea_level: cfg.sea_level,
+        min_y: cfg.min_y,
+    }
+    let empty: [u8; 0] = []
+    let mts_out: Vec<u8> = provide { NoCancelJob } {
+        on_terrain_preview(req_mts, empty, empty)
+    }
+    assert marrow.terrain_preview_validate_output(req_mts, mts_out.view_of())
+
+    // Decode MTS1 records via `Mts1Reader` and verify ALL FIVE fields on both dry & submerged columns!
+    let .Ok(mts_r) = marrow.Mts1Reader.open(mts_out.view_of()) else { assert false }
+    assert mts_r.sample_count == 256u32
+    let found_dry: bool = false
+    let found_submerged: bool = false
+    let iz: u16 = 0u16
+    while iz < 16u16 {
+        let ix: u16 = 0u16
+        while ix < 16u16 {
+            let .Some(smp) = mts_r.sample(mts_out.view_of(), ix, iz) else { assert false }
+            // Biome ID must be a valid preset biome (NOT a block state ID!).
+            assert smp.biome_id == worldgen.BIOME_PLAINS.to_u32()
+                || smp.biome_id == worldgen.BIOME_FOREST.to_u32()
+                || smp.biome_id == worldgen.BIOME_DESERT.to_u32()
+                || smp.biome_id == worldgen.BIOME_OCEAN.to_u32()
+                || smp.biome_id == cfg.biomes.default_biome.to_u32()
+            assert smp.surface_y >= smp.floor_y
+            if smp.fluid_state != 0u32 {
+                found_submerged = true
+                assert smp.fluid_state == cfg.water_state
+                assert smp.surface_y == cfg.sea_level - 1i16
+                assert smp.floor_y < cfg.sea_level - 1i16
+                assert smp.top_state == worldgen.STATE_SAND || smp.top_state == 0u32
+            } else {
+                found_dry = true
+                assert smp.surface_y == smp.floor_y
+                assert smp.floor_y >= cfg.sea_level - 1i16
+                assert smp.top_state == worldgen.STATE_GRASS || smp.top_state == worldgen.STATE_SAND
+            }
+            ix += 1u16
+        }
+        iz += 1u16
+    }
+    assert found_dry && found_submerged
+
+    let req_mcs: marrow.TerrainPreviewReq = marrow.TerrainPreviewReq {
+        seed: seed,
+        dim_key_hash: 0u64,
+        dim: DEFAULT_MANAGED_DIM,
+        origin_x: 3i32,
+        origin_z: -2i32,
+        detail: marrow.TERRAIN_DETAIL_TERRAIN,
+        step: 1u8,
+        count_x: 16u8,
+        count_z: 16u8,
+        sea_level: 60i16,
+        min_y: 0i16,
+    }
+    let mcs_out: Vec<u8> = provide { NoCancelJob } {
+        on_terrain_preview(req_mcs, empty, empty)
+    }
+    assert marrow.terrain_preview_validate_output(req_mcs, mcs_out.view_of())
+
+    // Decode MCS1 and verify EVERY section's voxels and biomes match terrain-no-features reference!
+    let ref_w: worldgen.ChunkWork = worldgen.ChunkWork.new(cfg.min_y, cfg.height)
+    let ref_sc: chunk_turbo_lib.ChunkScratch = chunk_turbo_lib.ChunkScratch.new(compiled)
+    ref_w.reset(3i32, -2i32, seed)
+    chunk_turbo_lib.stage_noise_fast(mut ref_w, cfg, compiled, mut ref_sc)
+    chunk_turbo_lib.stage_surface_fast(mut ref_w, cfg, compiled, mut ref_sc)
+    chunk_turbo_lib.stage_carve_fast(mut ref_w, cfg, compiled, ref_sc)
+
+    let .Ok(reader) = marrow.Mcs1Reader.open(mcs_out.view_of()) else { assert false }
+    assert reader.header.section_count == 8u16
+    assert reader.header.accuracy == marrow.MCS1_ACCURACY_TERRAIN_NO_FEATURES
+
+    let unpacked_states: Vec<u32> = Vec.filled<u32>(worldgen.SECTION_VOXELS, 0u32)
+    let unpacked_biomes: Vec<u32> = Vec.filled<u32>(64u64, 0u32)
+    let s: u64 = 0u64
+    while s < 8u64 {
+        let .Ok(.Some(sec)) = reader.next_section(mcs_out.view_of()) else { assert false }
+        assert sec.sy == s.to_i16()
+        assert sec.has_biomes()
+        assert sec.unpack_states(mcs_out.view_of(), mut unpacked_states.view_of_mut())
+        assert sec.copy_biomes(mcs_out.view_of(), mut unpacked_biomes.view_of_mut())
+        let v_off: u64 = s * worldgen.SECTION_VOXELS
+        let vi: u64 = 0u64
+        while vi < worldgen.SECTION_VOXELS {
+            assert unpacked_states[vi] == ref_w.voxels[v_off + vi]
+            vi += 1u64
+        }
+        let b_off: u64 = s * 64u64
+        let qi: u64 = 0u64
+        while qi < 64u64 {
+            assert unpacked_biomes[qi] == ref_w.biomes[b_off + qi].to_u32()
+            qi += 1u64
+        }
+        s += 1u64
+    }
+}
