@@ -635,11 +635,28 @@ pub struct HybridContext {
     priv host_max_ne: Vec<i32>
     /// Reusable flat `(cx, cz)` coordinate staging buffer (`max_batch * 2`).
     priv host_coords: Vec<i32>
+    /// Dynamic CPU thread concurrency budget (defaults to `.Half` = `max(1, Tasks.width() / 2)`).
+    priv thread_budget: chunk_turbo_lib.ThreadBudget
 }
 
 /// Returns `true` when this context has an active CUDA GPU descriptor uploaded.
 pub fn HybridContext.has_cuda(ctx: HybridContext) -> bool {
     ctx.cuda_handle != 0u64
+}
+
+/// Returns the currently configured dynamic CPU thread budget.
+pub fn HybridContext.thread_budget(ctx: HybridContext) -> chunk_turbo_lib.ThreadBudget {
+    ctx.thread_budget
+}
+
+/// Dynamically updates the CPU worker concurrency budget between batches (zero pool teardown).
+pub fn HybridContext.set_thread_budget(mut ctx: HybridContext, budget: chunk_turbo_lib.ThreadBudget) {
+    ctx.thread_budget = budget
+}
+
+/// Resolves the active CPU worker count under `ctx.thread_budget` and the host's `std.tasks.Tasks.width()`.
+pub fn HybridContext.effective_workers(ctx: HybridContext) -> u64 needs { std.tasks.Tasks } {
+    chunk_turbo_lib.resolve_thread_budget(ctx.thread_budget, std.tasks.Tasks.width())
 }
 
 /// Returns the chunk voxel count (`256 * height`) bound to this context.
@@ -708,6 +725,7 @@ pub fn HybridContext.new(move cfg: worldgen.GenConfig, max_batch: u32) -> Hybrid
         host_biomes: Vec.filled<u16>(alloc_b * cb, 0u16),
         host_max_ne: Vec.filled<i32>(alloc_b, -1i32),
         host_coords: Vec.filled<i32>(alloc_b * 2u64, 0i32),
+        thread_budget: .Half,
     }
 }
 
@@ -833,8 +851,8 @@ pub fn HybridContext.generate_batch_full(
     }
 
     if backend is .CpuMulti {
-        let res: Vec<chunk_turbo_lib.ChunkResultDigest> = chunk_turbo_lib.generate_batch_par(
-            cfg, ctx.compiled, seed, coords, compute_digest,
+        let res: Vec<chunk_turbo_lib.ChunkResultDigest> = chunk_turbo_lib.generate_batch_par_budgeted(
+            cfg, ctx.compiled, seed, coords, compute_digest, ctx.thread_budget,
         )
         return BatchRunResult { actual_backend: .CpuMulti, error_code: 0i32, results: move res }
     }
@@ -861,8 +879,8 @@ pub fn HybridContext.generate_batch_full(
                 results: Vec.new<chunk_turbo_lib.ChunkResultDigest>(),
             }
         }
-        let res: Vec<chunk_turbo_lib.ChunkResultDigest> = chunk_turbo_lib.generate_batch_par(
-            cfg, ctx.compiled, seed, coords, compute_digest,
+        let res: Vec<chunk_turbo_lib.ChunkResultDigest> = chunk_turbo_lib.generate_batch_par_budgeted(
+            cfg, ctx.compiled, seed, coords, compute_digest, ctx.thread_budget,
         )
         return BatchRunResult { actual_backend: .CpuMulti, error_code: 0i32, results: move res }
     }
@@ -878,8 +896,8 @@ pub fn HybridContext.generate_batch_full(
                 results: Vec.new<chunk_turbo_lib.ChunkResultDigest>(),
             }
         }
-        let res: Vec<chunk_turbo_lib.ChunkResultDigest> = chunk_turbo_lib.generate_batch_par(
-            cfg, ctx.compiled, seed, coords, compute_digest,
+        let res: Vec<chunk_turbo_lib.ChunkResultDigest> = chunk_turbo_lib.generate_batch_par_budgeted(
+            cfg, ctx.compiled, seed, coords, compute_digest, ctx.thread_budget,
         )
         return BatchRunResult { actual_backend: .CpuMulti, error_code: 0i32, results: move res }
     }
@@ -898,12 +916,7 @@ pub fn HybridContext.generate_batch_full(
         },
     )
     let width: u64 = std.tasks.Tasks.width()
-    let chunk_len: u64 = if width > 1u64 {
-        let raw: u64 = (n + width * 2u64 - 1u64) / (width * 2u64)
-        if raw < 1u64 { 1u64 } else { raw }
-    } else {
-        n
-    }
+    let chunk_len: u64 = chunk_turbo_lib.compute_chunk_len_for_budget(n, ctx.thread_budget, width)
     let handle: u64 = ctx.cuda_handle
     let pl_u32: u32 = if packed_layers > 0i32 { packed_layers.to_u32() } else { 0u32 }
     // When `air_state != 0`, a freshly allocated `ChunkWork` holds `0u32` (not `air_state`),
@@ -980,8 +993,8 @@ pub fn HybridContext.generate_batch_full(
     std.sync.Shared.release_mutex<i32>(move unpack_err_shared)
     if final_err != 0i32 {
         if !explicit_cuda {
-            let res: Vec<chunk_turbo_lib.ChunkResultDigest> = chunk_turbo_lib.generate_batch_par(
-                cfg, ctx.compiled, seed, coords, compute_digest,
+            let res: Vec<chunk_turbo_lib.ChunkResultDigest> = chunk_turbo_lib.generate_batch_par_budgeted(
+                cfg, ctx.compiled, seed, coords, compute_digest, ctx.thread_budget,
             )
             return BatchRunResult { actual_backend: .CpuMulti, error_code: 0i32, results: move res }
         }
@@ -1212,12 +1225,7 @@ pub fn HybridContext.generate_batches_pipelined(
         // 3. Parallel CPU unpack + decorate + heightmaps for Batch `b` while GPU runs Batch `b + 1`!
         let b_off: u64 = batch_offs[b]
         let b_sz: u64 = batch_sizes[b].to_u64()
-        let chunk_len: u64 = if width > 1u64 {
-            let raw: u64 = (b_sz + width * 2u64 - 1u64) / (width * 2u64)
-            if raw < 1u64 { 1u64 } else { raw }
-        } else {
-            b_sz
-        }
+        let chunk_len: u64 = chunk_turbo_lib.compute_chunk_len_for_budget(b_sz, ctx.thread_budget, width)
         let unpack_err_shared: std.sync.Shared<std.sync.Mutex<i32>> = std.sync.Shared.new_mutex<i32>(0i32)
         let batch_out: Vec<chunk_turbo_lib.ChunkResultDigest> = Vec.filled<chunk_turbo_lib.ChunkResultDigest>(
             b_sz,
