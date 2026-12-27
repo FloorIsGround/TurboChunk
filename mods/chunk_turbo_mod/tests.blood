@@ -14,18 +14,128 @@ priv layer NoCancelJob: marrow.JobCtx {
     fn set_progress(_done: u32, _total: u32) {}
 }
 
-test "simhost_lifecycle_chunk_decorate_streams_all_sections_and_ipc" {
+priv fn register_test_biomes(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>) {
+    marrow.sim_set_registry_ids(
+        s,
+        std.hash.xxh64("minecraft:worldgen/biome", 0u64),
+        [
+            "minecraft:plains",
+            "minecraft:forest",
+            "minecraft:desert",
+            "minecraft:ocean",
+            "minecraft:the_end",
+            "minecraft:nether_wastes",
+            "minecraft:crimson_forest",
+            "minecraft:soul_sand_valley",
+            "minecraft:dripstone_caves",
+        ],
+    )
+}
+
+priv fn register_test_blocks(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>) {
+    let empty_boxes: [f32; 0] = []
+    marrow.sim_register_block_state(s, 0u32, "minecraft:air", true, 0u32, 0.0f32, empty_boxes)
+    marrow.sim_register_block_state(s, 101u32, "minecraft:stone", true, 0u32, 1.5f32, empty_boxes)
+    marrow.sim_register_block_state(s, 102u32, "minecraft:dirt", true, 0u32, 0.5f32, empty_boxes)
+    marrow.sim_register_block_state(s, 103u32, "minecraft:grass_block", true, 0u32, 0.6f32, empty_boxes)
+    marrow.sim_register_block_state(s, 104u32, "minecraft:water", true, 0u32, 100.0f32, empty_boxes)
+    marrow.sim_register_block_state(s, 105u32, "minecraft:sand", true, 0u32, 0.5f32, empty_boxes)
+    marrow.sim_register_block_state(s, 106u32, "minecraft:gravel", true, 0u32, 0.6f32, empty_boxes)
+    marrow.sim_register_block_state(s, 107u32, "minecraft:bedrock", true, 0u32, -1.0f32, empty_boxes)
+    marrow.sim_register_block_state(s, 108u32, "minecraft:deepslate", true, 0u32, 3.0f32, empty_boxes)
+    marrow.sim_register_block_state(s, 201u32, "minecraft:netherrack", true, 0u32, 0.4f32, empty_boxes)
+    marrow.sim_register_block_state(s, 202u32, "minecraft:lava", true, 0u32, 100.0f32, empty_boxes)
+    marrow.sim_register_block_state(s, 203u32, "minecraft:basalt", true, 0u32, 1.25f32, empty_boxes)
+    marrow.sim_register_block_state(s, 204u32, "minecraft:soul_sand", true, 0u32, 0.5f32, empty_boxes)
+    marrow.sim_register_block_state(s, 205u32, "minecraft:crimson_nylium", true, 0u32, 0.4f32, empty_boxes)
+    marrow.sim_register_block_state(s, 301u32, "minecraft:end_stone", true, 0u32, 3.0f32, empty_boxes)
+}
+
+test "parse_managed_dims_and_preset_selection" {
+    let d1: Vec<i32> = parse_managed_dims("2641, 0, -1, 1, 0, bad")
+    assert d1.len() == 4u64
+    assert d1[0u64] == 2641i32
+    assert d1[1u64] == 0i32
+    assert d1[2u64] == -1i32
+    assert d1[3u64] == 1i32
+
+    let d_empty: Vec<i32> = parse_managed_dims("  , ")
+    assert d_empty.len() == 1u64
+    assert d_empty[0u64] == DEFAULT_MANAGED_DIM
+
+    let info_ow: marrow.DimensionWorldgenInfo = marrow.DimensionWorldgenInfo {
+        seed: 1u64,
+        min_y: -64i32,
+        height: 384i32,
+        sea_level: 63i32,
+        default_fluid_state: 104u32,
+        flags: marrow.DIM_WG_FLAG_NOISE_BASED | marrow.DIM_WG_FLAG_AQUIFERS,
+        settings_id_hash: std.hash.xxh64("minecraft:overworld", 0u64),
+    }
+    assert select_preset_kind(0i32, true, info_ow) == DIM_PRESET_OVERWORLD_384
+
+    let info_nether: marrow.DimensionWorldgenInfo = marrow.DimensionWorldgenInfo {
+        seed: 1u64,
+        min_y: 0i32,
+        height: 128i32,
+        sea_level: 31i32,
+        default_fluid_state: 202u32,
+        flags: marrow.DIM_WG_FLAG_NOISE_BASED,
+        settings_id_hash: std.hash.xxh64("minecraft:nether", 0u64),
+    }
+    assert select_preset_kind(-1i32, true, info_nether) == DIM_PRESET_NETHER_128
+
+    let info_end: marrow.DimensionWorldgenInfo = marrow.DimensionWorldgenInfo {
+        seed: 1u64,
+        min_y: 0i32,
+        height: 256i32,
+        sea_level: 0i32,
+        default_fluid_state: 0u32,
+        flags: marrow.DIM_WG_FLAG_NOISE_BASED,
+        settings_id_hash: std.hash.xxh64("minecraft:end", 0u64),
+    }
+    assert select_preset_kind(1i32, true, info_end) == DIM_PRESET_END_256
+
+    let info_caves: marrow.DimensionWorldgenInfo = marrow.DimensionWorldgenInfo {
+        seed: 1u64,
+        min_y: -64i32,
+        height: 384i32,
+        sea_level: 63i32,
+        default_fluid_state: 104u32,
+        flags: marrow.DIM_WG_FLAG_NOISE_BASED,
+        settings_id_hash: std.hash.xxh64("minecraft:caves", 0u64),
+    }
+    assert select_preset_kind(2i32, true, info_caves) == DIM_PRESET_CAVES_384
+}
+
+test "simhost_hook_chunk_noise_intercepts_cancels_and_streams_blocks_biomes_and_ipc" {
     let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
     std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| {
         st.rng_seed = 0x51F02026CAFEBEEFu64
     })
+    register_test_biomes(s)
+    register_test_blocks(s)
+
+    let info_demo: marrow.DimensionWorldgenInfo = marrow.DimensionWorldgenInfo {
+        seed: 0x51F02026CAFEBEEFu64,
+        min_y: 0i32,
+        height: 128i32,
+        sea_level: 60i32,
+        default_fluid_state: 104u32,
+        flags: marrow.DIM_WG_FLAG_NOISE_BASED | marrow.DIM_WG_FLAG_AQUIFERS,
+        settings_id_hash: std.hash.xxh64("minecraft:overworld", 0u64),
+    }
+    marrow.sim_set_dimension_worldgen_info(s, DEFAULT_MANAGED_DIM, info_demo)
+    let noise_json: str = "{\"sea_level\":60,\"noise\":{\"min_y\":0,\"height\":128}}"
+    assert marrow.sim_set_dimension_worldgen_json(s, DEFAULT_MANAGED_DIM, marrow.DIM_WG_JSON_NOISE_SETTINGS, noise_json)
+
     provide { marrow.SimHost(s) } {
         let svc_h: u64 = std.hash.xxh64(SERVICE_ID, 0u64)
         let req_stats: [u8; 6] = [0u8; 6]
         wire.put_u32_le(mut req_stats, 0u64, IPC_MAGIC)
         wire.put_u16_le(mut req_stats, 4u64, IPC_VERSION)
 
-        // Before `on_init`, IPC must return `IPC_STATUS_UNINIT` (never lazily initialize seed 0).
+        // Before `on_init`, IPC must return `IPC_STATUS_UNINIT`.
         let uninit_resp: Vec<u8> = on_service_call(0u32, 0u64, svc_h, IPC_OP_STATS, req_stats)
         assert uninit_resp.len() == 8u64
         assert wire.get_u16_le(uninit_resp.view_of(), 6u64) == IPC_STATUS_UNINIT
@@ -38,21 +148,48 @@ test "simhost_lifecycle_chunk_decorate_streams_all_sections_and_ipc" {
         assert tp_info.provider_count >= 1u32
         assert (tp_info.flags & marrow.PREVIEW_INFO_FLAG_REPLACES_DIM) != 0u32
 
-        // Fire `.ChunkDecorate` at CHUNK_STAGE_RAW_GEN and `.ChunkGen` on DEFAULT_MANAGED_DIM.
+        // 1. Unmanaged dim (dim 0 when default managed_dims="2641") must pass through untouched!
+        let ev_unmanaged: marrow.EventContext = marrow.event_context_empty()
+        ev_unmanaged.dim = 0i32
+        ev_unmanaged.cx = 0i32
+        ev_unmanaged.cz = 0i32
+        ev_unmanaged.flags = marrow.CHUNK_STAGE_NOISE.to_u32()
+        marrow.sim_set_event_cancelled(s, false)
+        marrow.sim_set_event_context(s, ev_unmanaged)
+        on_chunk_noise()
+        assert !marrow.sim_event_cancelled(s)
+
+        // 2. Managed dim (DEFAULT_MANAGED_DIM): HOOK_CHUNK_NOISE writes 8 block sections + 8 biome sections and cancels vanilla buildTerrain!
         let ev: marrow.EventContext = marrow.event_context_empty()
         ev.dim = DEFAULT_MANAGED_DIM
         ev.cx = 2i32
         ev.cz = -1i32
-        ev.flags = marrow.CHUNK_STAGE_RAW_GEN.to_u32()
+        ev.flags = marrow.CHUNK_STAGE_NOISE.to_u32()
+        marrow.sim_set_event_cancelled(s, false)
         marrow.sim_set_event_context(s, ev)
-        on_chunk_decorate()
+        on_chunk_noise()
+        assert marrow.sim_event_cancelled(s)
         on_chunk_gen()
 
-        // Verify ALL 8 vertical sections (including all-air sections) were written into SimHost!
-        let secs_written: u64 = std.sync.Shared.with_mutex<marrow.SimState, u64>(s, |mut st: marrow.SimState| -> u64 {
-            st.worldgen.sections_written
-        })
+        let (secs_written, bio_secs_written): (u64, u64) = std.sync.Shared.with_mutex<marrow.SimState, (u64, u64)>(
+            s,
+            |mut st: marrow.SimState| -> (u64, u64) {
+                (st.worldgen.sections_written, st.worldgen.biome_sections_written)
+            },
+        )
         assert secs_written == 8u64
+        assert bio_secs_written == 8u64
+
+        // Verify runtime block-state remapping wrote resolved bedrock (107) at y=0, and biomes were populated.
+        assert marrow.WorldRead.get_block(DEFAULT_MANAGED_DIM, 32i32, 0i32, -16i32) == 107u32
+        let b0: u32 = marrow.WorldRead.biome_at(DEFAULT_MANAGED_DIM, 32i32, 64i32, -16i32)
+        assert b0 <= 4u32
+
+        // Verify read_dimension_worldgen_json round-trip.
+        let .Some(json_bytes) = read_dimension_worldgen_json(DEFAULT_MANAGED_DIM, marrow.DIM_WG_JSON_NOISE_SETTINGS, MAX_WG_JSON_READ_BYTES) else {
+            assert false
+        }
+        assert (std.text.from_utf8_slice(json_bytes.view_of()) ?? "") == noise_json
 
         // Verify IPC `IPC_OP_STATS` (chunks_generated == 1, NOT double-counted by on_chunk_gen!).
         let resp_stats: Vec<u8> = on_service_call(0u32, 0u64, svc_h, IPC_OP_STATS, req_stats)
@@ -61,6 +198,17 @@ test "simhost_lifecycle_chunk_decorate_streams_all_sections_and_ipc" {
         assert wire.get_u64_le(resp_stats.view_of(), 8u64) == 1u64
         assert wire.get_u64_le(resp_stats.view_of(), 16u64) == 8u64
         assert wire.get_u64_le(resp_stats.view_of(), 24u64) == 1u64
+
+        // Verify IPC `IPC_OP_WORLDGEN_STATS` reports HOOK_CHUNK_NOISE & JSON metadata.
+        let resp_wg: Vec<u8> = on_service_call(0u32, 0u64, svc_h, IPC_OP_WORLDGEN_STATS, req_stats)
+        assert resp_wg.len() == 56u64
+        assert wire.get_u16_le(resp_wg.view_of(), 6u64) == IPC_STATUS_OK
+        assert wire.get_u64_le(resp_wg.view_of(), 8u64) == 1u64   // chunks_intercepted
+        assert wire.get_u64_le(resp_wg.view_of(), 16u64) == 0u64  // chunks_fallback
+        assert wire.get_u64_le(resp_wg.view_of(), 24u64) == 8u64  // biome_sections_streamed
+        assert wire.get_u64_le(resp_wg.view_of(), 32u64) == 1u64  // dim_plans.len()
+        assert wire.get_u64_le(resp_wg.view_of(), 40u64) == 0x51F02026CAFEBEEFu64
+        assert wire.get_i64_le(resp_wg.view_of(), 48u64) == noise_json.len().to_i64()
 
         // Verify IPC `IPC_OP_GEN_DIGEST` matches stock `worldgen.generate_chunk_full` bit-for-bit!
         let req_dig: [u8; 14] = [0u8; 14]
@@ -87,14 +235,75 @@ test "simhost_lifecycle_chunk_decorate_streams_all_sections_and_ipc" {
 
         on_shutdown()
 
-        // After `on_shutdown`, IPC must return `IPC_STATUS_UNINIT` again.
         let post_shutdown: Vec<u8> = on_service_call(0u32, 0u64, svc_h, IPC_OP_STATS, req_stats)
         assert wire.get_u16_le(post_shutdown.view_of(), 6u64) == IPC_STATUS_UNINIT
     }
     marrow.sim_close(move s)
 }
 
-test "pack_chunk_section_handles_over_64_unique_states_losslessly" {
+test "simhost_hook_chunk_noise_multi_dimension_nether_and_fail_closed_fallback" {
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    register_test_blocks(s)
+    // Intentionally omit biome registry first to prove fail-closed fallback!
+
+    let info_nether: marrow.DimensionWorldgenInfo = marrow.DimensionWorldgenInfo {
+        seed: 0x0E74_0001u64,
+        min_y: 0i32,
+        height: 128i32,
+        sea_level: 31i32,
+        default_fluid_state: 202u32,
+        flags: marrow.DIM_WG_FLAG_NOISE_BASED,
+        settings_id_hash: std.hash.xxh64("minecraft:nether", 0u64),
+    }
+    marrow.sim_set_dimension_worldgen_info(s, -1i32, info_nether)
+
+    provide { marrow.SimHost(s) } {
+        // Opt Nether (-1) into managed dimensions via Save config.
+        marrow.Save.cfg_set(CFG_MANAGED_DIMS, "2641,-1")
+        on_init()
+
+        // 1. Without biome registry entries, write_chunk_biomes fails closed -> MUST NOT cancel vanilla buildTerrain!
+        let ev: marrow.EventContext = marrow.event_context_empty()
+        ev.dim = -1i32
+        ev.cx = 0i32
+        ev.cz = 0i32
+        ev.flags = marrow.CHUNK_STAGE_NOISE.to_u32()
+        marrow.sim_set_event_cancelled(s, false)
+        marrow.sim_set_event_context(s, ev)
+        on_chunk_noise()
+        assert !marrow.sim_event_cancelled(s)
+
+        let svc_h: u64 = std.hash.xxh64(SERVICE_ID, 0u64)
+        let req_wg: [u8; 6] = [0u8; 6]
+        wire.put_u32_le(mut req_wg, 0u64, IPC_MAGIC)
+        wire.put_u16_le(mut req_wg, 4u64, IPC_VERSION)
+        let resp1: Vec<u8> = on_service_call(0u32, 0u64, svc_h, IPC_OP_WORLDGEN_STATS, req_wg)
+        assert wire.get_u64_le(resp1.view_of(), 8u64) == 0u64   // chunks_intercepted == 0
+        assert wire.get_u64_le(resp1.view_of(), 16u64) == 1u64  // chunks_fallback == 1
+
+        // 2. Now register biomes -> Nether interception succeeds, writes 8 block + 8 biome sections, and cancels vanilla!
+        register_test_biomes(s)
+        marrow.sim_set_event_cancelled(s, false)
+        marrow.sim_set_event_context(s, ev)
+        on_chunk_noise()
+        assert marrow.sim_event_cancelled(s)
+
+        // Bedrock roof at y=127 (resolved id 107) and Nether biome hash (indices 5..7 in register_test_biomes).
+        assert marrow.WorldRead.get_block(-1i32, 0i32, 127i32, 0i32) == 107u32
+        let nb: u32 = marrow.WorldRead.biome_at(-1i32, 0i32, 64i32, 0i32)
+        assert nb >= 5u32 && nb <= 7u32
+
+        let resp2: Vec<u8> = on_service_call(0u32, 0u64, svc_h, IPC_OP_WORLDGEN_STATS, req_wg)
+        assert wire.get_u64_le(resp2.view_of(), 8u64) == 1u64   // chunks_intercepted == 1
+        assert wire.get_u64_le(resp2.view_of(), 16u64) == 1u64  // chunks_fallback == 1
+        assert wire.get_u64_le(resp2.view_of(), 24u64) == 8u64  // biome_sections_streamed == 8
+
+        on_shutdown()
+    }
+    marrow.sim_close(move s)
+}
+
+test "pack_chunk_section_and_biome_section_lossless" {
     let work: worldgen.ChunkWork = worldgen.ChunkWork.new(0i16, 16u16)
     let i: u64 = 0u64
     while i < worldgen.SECTION_VOXELS {
@@ -114,6 +323,27 @@ test "pack_chunk_section_handles_over_64_unique_states_losslessly" {
     while j < worldgen.SECTION_VOXELS {
         assert palette[indices[j].to_u64()] == work.voxels[j]
         j += 1u64
+    }
+
+    // Verify quart-biome section packing with distinct biomes.
+    let qi: u64 = 0u64
+    while qi < marrow.CHUNK_BIOME_QUART_VOL {
+        work.biomes[qi] = (1u64 + (qi % 4u64)).to_u16()
+        qi += 1u64
+    }
+    let bhashes: [u64; 8] = build_biome_hash_table(DIM_PRESET_OVERWORLD_384)
+    let bpal: Vec<u64> = Vec.filled<u64>(marrow.CHUNK_BIOME_MAX_PALETTE, 0u64)
+    let bidx: Vec<u8> = Vec.filled<u8>(marrow.CHUNK_BIOME_QUART_VOL, 0u8)
+    let (bplen, bok): (u64, bool) = pack_chunk_biome_section(
+        work, 0u64, bhashes, mut bpal.view_of_mut(), mut bidx.view_of_mut(),
+    )
+    assert bok
+    assert bplen == 4u64
+    qi = 0u64
+    while qi < marrow.CHUNK_BIOME_QUART_VOL {
+        let want: u64 = bhashes[work.biomes[qi].to_u64()]
+        assert bpal[bidx[qi].to_u64()] == want
+        qi += 1u64
     }
 }
 
@@ -141,7 +371,6 @@ test "terrain_preview_mts1_and_mcs1_full_sections_and_biomes" {
     }
     assert marrow.terrain_preview_validate_output(req_mts, mts_out.view_of())
 
-    // Decode MTS1 records via `Mts1Reader` and verify ALL FIVE fields on both dry & submerged columns!
     let .Ok(mts_r) = marrow.Mts1Reader.open(mts_out.view_of()) else { assert false }
     assert mts_r.sample_count == 256u32
     let found_dry: bool = false
@@ -151,7 +380,6 @@ test "terrain_preview_mts1_and_mcs1_full_sections_and_biomes" {
         let ix: u16 = 0u16
         while ix < 16u16 {
             let .Some(smp) = mts_r.sample(mts_out.view_of(), ix, iz) else { assert false }
-            // Biome ID must be a valid preset biome (NOT a block state ID!).
             assert smp.biome_id == worldgen.BIOME_PLAINS.to_u32()
                 || smp.biome_id == worldgen.BIOME_FOREST.to_u32()
                 || smp.biome_id == worldgen.BIOME_DESERT.to_u32()
@@ -170,7 +398,7 @@ test "terrain_preview_mts1_and_mcs1_full_sections_and_biomes" {
                 assert smp.floor_y >= cfg.sea_level - 1i16
                 assert smp.top_state == worldgen.STATE_GRASS || smp.top_state == worldgen.STATE_SAND
             }
-            ix += 1u16
+            ix += 1u64.to_u16()
         }
         iz += 1u16
     }
@@ -194,7 +422,6 @@ test "terrain_preview_mts1_and_mcs1_full_sections_and_biomes" {
     }
     assert marrow.terrain_preview_validate_output(req_mcs, mcs_out.view_of())
 
-    // Decode MCS1 and verify EVERY section's voxels and biomes match terrain-no-features reference!
     let ref_w: worldgen.ChunkWork = worldgen.ChunkWork.new(cfg.min_y, cfg.height)
     let ref_sc: chunk_turbo_lib.ChunkScratch = chunk_turbo_lib.ChunkScratch.new(compiled)
     ref_w.reset(3i32, -2i32, seed)

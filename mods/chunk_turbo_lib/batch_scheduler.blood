@@ -5,7 +5,7 @@ namespace chunk_turbo_lib
 //      a player focus `(focus_cx, focus_cz)` so closest chunks generate first.
 //   2. `generate_region_cpu`: shared-border lattice caching across a contiguous
 //      `nx * nz` region (eliminating redundant border corner evaluations between
-//      adjacent chunks — ~34% fewer 3D density and cave noise samples on 16x16 grids).
+//      adjacent chunks (~34% fewer 3D density and cave noise samples on 16x16 grids).
 //   3. `generate_batch_par`: multi-core parallel chunk generation via `std.tasks`
 //      with per-worker reusable `ChunkWork` + `ChunkScratch` (zero steady-state allocs).
 
@@ -17,7 +17,7 @@ namespace chunk_turbo_lib
 /// `.Full` during offline world pre-generation).
 @derive(Copy, Eq)
 pub enum ThreadBudget {
-    /// Dynamically targets `max(1, Tasks.width() / 2)` — leaves 50% of threads free for the server tick.
+    /// Dynamically targets `max(1, Tasks.width() / 2)` so 50% of threads stay free for the server tick.
     Half
     /// Uses all `Tasks.width()` worker threads (peak throughput / offline pre-generation).
     Full
@@ -196,7 +196,7 @@ pub fn order_chunk_coords_spiral(
         }
         dz += 1u32
     }
-    // Shell sort by (dist2, cx, cz) — zero extra allocations, fast for up to 10k+ chunks.
+    // Shell sort by (dist2, cx, cz): zero extra allocations, fast for up to 10k+ chunks.
     let n: u64 = coords.len()
     let gap: u64 = 1u64
     while gap < n / 3u64 {

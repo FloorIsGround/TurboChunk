@@ -1,17 +1,24 @@
 namespace chunk_turbo_mod
 
-// ChunkTurbo Reference Marrow Mod:
-//   - Demonstrates integrating `chunk_turbo_lib` into Marrow's mod lifecycle, `WorldWrite`,
-//     off-thread `on_terrain_preview` (`MTS1` v1 + `MCS1` v1), and `chunk_turbo.gen.v1` IPC.
-//   - Scope note: targets a managed SDK demo dimension (`DEFAULT_MANAGED_DIM = 2641`) using
-//     `worldgen.preset_overworld_demo` (Marrow SDK demo block/biome state IDs). It does NOT
-//     replace live vanilla Minecraft 26.4.1 Overworld (`dim 0`) generation, which would
-//     require Marrow's `HOOK_CHUNK_NOISE` + runtime registry-resolved block/biome state IDs.
-//   - Compiles `worldgen.GenConfig` once at `on_init` into `chunk_turbo_lib.CompiledGenConfig`.
-//   - Streams ALL vertical `16x16x16` sections (including all-air sections, clearing any stale
-//     terrain) via `WorldWrite.write_chunk_sections` with lossless up-to-4096-entry palettes.
-//   - Implements off-thread `on_terrain_preview` emitting validated `MTS1` v1 height/biome grids
-//     and full `MCS1` v1 multi-section chunk snapshots (blocks + biomes, no features).
+// ChunkTurbo Marrow v0.3.17 Mod:
+//   - Intercepts Minecraft 26.4.1's `ChunkStatus.TERRAIN` stage via `HOOK_CHUNK_NOISE`
+//     (`on_chunk_noise`), runs `chunk_turbo_lib`'s compiled SIMD/interval-culled terrain
+//     pipeline (`stage_noise_fast` + `stage_surface_fast` + `stage_carve_fast`), streams
+//     ALL `16x16x16` block sections via `WorldWrite.write_chunk_sections` and ALL `4x4x4`
+//     quart-biome sections via `WorldWrite.write_chunk_biomes`, and calls
+//     `Core.cancel_event()` to skip vanilla's fused `ChunkGenerator.buildTerrain` pass
+//     ONLY after every block and biome section write succeeds (fail-closed).
+//   - Queries live server dimension metadata via `Data.dimension_worldgen_info` and
+//     `Data.dimension_worldgen_json` (`NoiseGeneratorSettings`, `BiomeSource`,
+//     `MaterialRule`), selects matching dimension topologies (Overworld 384, Nether 128,
+//     End 256, Overworld Caves 384, or SDK Demo 128), and resolves live block-state IDs
+//     through `WorldRead.block_state_id` with safe fallback for minimal `SimHost` fixtures.
+//   - Safe opt-in dimension list: defaults to `DEFAULT_MANAGED_DIM = 2641` so dropping
+//     ChunkTurbo into an existing world never unexpectedly alters vanilla dimensions;
+//     server admins can opt dimensions in via `Save.cfg_get("managed_dims", "2641")`
+//     (e.g., `"2641,0,-1,1"`).
+//   - Implements off-thread `on_terrain_preview` (`MTS1` v1 + `MCS1` v1) and versioned
+//     `chunk_turbo.gen.v1` IPC telemetry & digest services.
 
 /// Service contract identifier advertised in `marrow.blood`.
 pub const SERVICE_ID: str = "chunk_turbo.gen.v1"
@@ -24,6 +31,8 @@ pub const IPC_VERSION: u16 = 1u16
 pub const IPC_OP_STATS: u16 = 1u16
 /// IPC op: generate a single chunk `(cx:i32, cz:i32)` and return its 32-byte BLAKE3 digest.
 pub const IPC_OP_GEN_DIGEST: u16 = 2u16
+/// IPC op: query `HOOK_CHUNK_NOISE` & live worldgen telemetry (returns 56-byte payload).
+pub const IPC_OP_WORLDGEN_STATS: u16 = 3u16
 
 /// IPC response status: OK.
 pub const IPC_STATUS_OK: u16 = 0u16
@@ -32,19 +41,60 @@ pub const IPC_STATUS_BAD_REQ: u16 = 1u16
 /// IPC response status: mod not initialized (or state busy).
 pub const IPC_STATUS_UNINIT: u16 = 2u16
 
-/// Target custom demo dimension ID managed by this reference mod (`2641`).
+/// Config key for comma-separated managed dimension IDs (default: `"2641"`).
+pub const CFG_MANAGED_DIMS: str = "managed_dims"
+
+/// Target custom demo dimension ID managed by default (`2641`).
 pub const DEFAULT_MANAGED_DIM: i32 = 2641i32
 
 /// Maximum unique block states per 16x16x16 section (`4096`, matching `WorldWrite`).
 pub const MAX_SECTION_PALETTE: u64 = 4096u64
 
-/// Resident server-side state anchored via `marrow.state_claim_server`.
-pub struct ChunkTurboState {
-    /// Active world seed recorded at `on_init`.
+/// Maximum internal `worldgen.STATE_*` entries mapped through the runtime block table.
+pub const BLOCK_REMAP_LEN: u64 = 16u64
+
+/// Maximum internal `worldgen.BIOME_*` entries mapped to canonical `xxh64` biome hashes.
+pub const BIOME_HASH_LEN: u64 = 8u64
+
+/// Dimension preset ordinal: SDK 128-block Overworld demo.
+pub const DIM_PRESET_DEMO_128: u8 = 0u8
+/// Dimension preset ordinal: 384-block Overworld (`-64..320`).
+pub const DIM_PRESET_OVERWORLD_384: u8 = 1u8
+/// Dimension preset ordinal: 128-block Nether (`0..128`).
+pub const DIM_PRESET_NETHER_128: u8 = 2u8
+/// Dimension preset ordinal: 256-block End (`0..256`).
+pub const DIM_PRESET_END_256: u8 = 3u8
+/// Dimension preset ordinal: 384-block Overworld Caves (`-64..320`).
+pub const DIM_PRESET_CAVES_384: u8 = 4u8
+
+/// Maximum per-dimension JSON probe/read buffer cap in `read_dimension_worldgen_json`.
+pub const MAX_WG_JSON_READ_BYTES: u64 = 65_536u64
+
+/// Cached per-dimension compilation & registry bindings resolved from `Data.dimension_worldgen_info`.
+pub struct DimPlan {
+    /// Dimension numeric ID.
+    pub dim: i32
+    /// Selected preset topology (`DIM_PRESET_*`).
+    pub preset_kind: u8
+    /// Effective 64-bit world seed (from `DimensionWorldgenInfo.seed` or `Core.rng_seed()`).
     pub seed: u64
-    /// Target dimension ID for section streaming on `.ChunkDecorate`.
-    pub managed_dim: i32
-    /// Active generator configuration.
+    /// Whether `Data.dimension_worldgen_info(dim)` returned live server metadata.
+    pub has_live_info: bool
+    /// Probed byte length of `DIM_WG_JSON_NOISE_SETTINGS` (`-1` when unavailable).
+    pub noise_settings_json_bytes: i64
+    /// Probed byte length of `DIM_WG_JSON_BIOME_SOURCE` (`-1` when unavailable).
+    pub biome_source_json_bytes: i64
+    /// Probed byte length of `DIM_WG_JSON_MATERIAL_RULE` (`-1` when unavailable).
+    pub material_rule_json_bytes: i64
+    /// Whether runtime `WorldRead.block_state_id` resolved live Minecraft block states.
+    pub uses_runtime_block_ids: bool
+    /// Live `DimensionWorldgenInfo` snapshot (zeroed if `has_live_info == false`).
+    pub wg_info: marrow.DimensionWorldgenInfo
+    /// Mapping from `worldgen.STATE_*` (`0..15`) to live runtime `Block.getId` values.
+    pub block_remap: [u32; 16]
+    /// Mapping from `worldgen.BIOME_*` (`0..7`) to canonical `xxh64("ns:path", 0)` biome hashes.
+    pub biome_hashes: [u64; 8]
+    /// Compiled `worldgen.GenConfig` for this dimension.
     pub cfg: worldgen.GenConfig
     /// Pre-compiled SIMD + interval-culled config.
     pub compiled: chunk_turbo_lib.CompiledGenConfig
@@ -52,37 +102,430 @@ pub struct ChunkTurboState {
     pub work: worldgen.ChunkWork
     /// Reusable scratchpad (zero steady-state heap allocations).
     pub scratch: chunk_turbo_lib.ChunkScratch
-    /// Reusable section palette staging buffer (`MAX_SECTION_PALETTE` entries).
+}
+
+/// Resident server-side state anchored via `marrow.state_claim_server`.
+pub struct ChunkTurboState {
+    /// Active fallback world seed recorded at `on_init`.
+    pub seed: u64
+    /// Primary managed dimension ID (first entry in `managed_dims`, default `2641`).
+    pub managed_dim: i32
+    /// Configured list of dimension IDs intercepted by `on_chunk_noise`.
+    pub managed_dims: Vec<i32>
+    /// Lazily resolved per-dimension generation plans.
+    pub dim_plans: Vec<DimPlan>
+    /// Fallback demo config & workspace for `IPC_OP_GEN_DIGEST`.
+    pub cfg: worldgen.GenConfig
+    pub compiled: chunk_turbo_lib.CompiledGenConfig
+    pub work: worldgen.ChunkWork
+    pub scratch: chunk_turbo_lib.ChunkScratch
+    /// Reusable block section palette staging buffer (`MAX_SECTION_PALETTE` entries).
     pub sec_palette: Vec<u32>
-    /// Reusable section voxel index staging buffer (`4096` entries).
+    /// Reusable block section voxel index staging buffer (`4096` entries).
     pub sec_indices: Vec<u16>
-    /// Total chunks generated via `.ChunkDecorate` (raw gen) or `IPC_OP_GEN_DIGEST`.
+    /// Reusable biome section palette staging buffer (`64` entries).
+    pub bio_palette: Vec<u64>
+    /// Reusable biome section quart index staging buffer (`64` entries).
+    pub bio_indices: Vec<u8>
+    /// Total chunks generated via `on_chunk_noise` (intercepted) or `IPC_OP_GEN_DIGEST`.
     pub chunks_generated: u64
-    /// Total `.ChunkGen` post-decoration notifications observed for `managed_dim`.
+    /// Total chunks intercepted in `on_chunk_noise` where `Core.cancel_event()` was called.
+    pub chunks_intercepted: u64
+    /// Total managed-dimension `on_chunk_noise` calls that fell back to vanilla `buildTerrain`.
+    pub chunks_fallback: u64
+    /// Total `.ChunkGen` post-decoration notifications observed for managed dimensions.
     pub chunks_post_gen_observed: u64
-    /// Total `16x16x16` sections streamed via `WorldWrite.write_chunk_sections`.
+    /// Total `16x16x16` block sections streamed via `WorldWrite.write_chunk_sections`.
     pub sections_streamed: u64
+    /// Total `4x4x4` quart-biome sections streamed via `WorldWrite.write_chunk_biomes`.
+    pub biome_sections_streamed: u64
     /// Total server ticks observed.
     pub ticks_run: u64
 }
 
-priv fn build_state(seed: u64, managed_dim: i32) -> ChunkTurboState {
+priv fn empty_wg_info() -> marrow.DimensionWorldgenInfo {
+    marrow.DimensionWorldgenInfo {
+        seed: 0u64,
+        min_y: 0i32,
+        height: 0i32,
+        sea_level: 0i32,
+        default_fluid_state: 0u32,
+        flags: 0u32,
+        settings_id_hash: 0u64,
+    }
+}
+
+/// Parses a comma-separated list of signed 32-bit dimension IDs (e.g. `"2641,0,-1,1"`).
+/// Ignores ASCII spaces/tabs and invalid tokens; returns `[DEFAULT_MANAGED_DIM]` when empty.
+pub fn parse_managed_dims(raw: str) -> Vec<i32> {
+    let out: Vec<i32> = Vec.new<i32>()
+    let bytes: [u8] = raw
+    let n: u64 = bytes.len()
+    let i: u64 = 0u64
+    while i < n {
+        while i < n && (bytes[i] == 32u8 || bytes[i] == 9u8 || bytes[i] == 44u8) {
+            i += 1u64
+        }
+        if i >= n { break }
+        let neg: bool = false
+        if bytes[i] == 45u8 {
+            neg = true
+            i += 1u64
+        } else if bytes[i] == 43u8 {
+            i += 1u64
+        }
+        let val: i64 = 0i64
+        let digits: u64 = 0u64
+        let valid: bool = true
+        while i < n && bytes[i] != 44u8 && bytes[i] != 32u8 && bytes[i] != 9u8 {
+            let b: u8 = bytes[i]
+            if b >= 48u8 && b <= 57u8 {
+                if digits < 11u64 {
+                    val = val * 10i64 + (b - 48u8).to_i64()
+                } else {
+                    valid = false
+                }
+                digits += 1u64
+            } else {
+                valid = false
+            }
+            i += 1u64
+        }
+        if valid && digits > 0u64 {
+            let signed: i64 = if neg { -val } else { val }
+            if signed >= -2_147_483_648i64 && signed <= 2_147_483_647i64 {
+                let d: i32 = signed.to_i32()
+                let dup: bool = false
+                let k: u64 = 0u64
+                while k < out.len() {
+                    if out[k] == d { dup = true; break }
+                    k += 1u64
+                }
+                if !dup {
+                    out.push(d)
+                }
+            }
+        }
+    }
+    if out.len() == 0u64 {
+        out.push(DEFAULT_MANAGED_DIM)
+    }
+    out
+}
+
+priv fn is_managed_dim(dims: Vec<i32>, dim: i32) -> bool {
+    let i: u64 = 0u64
+    while i < dims.len() {
+        if dims[i] == dim { return true }
+        i += 1u64
+    }
+    false
+}
+
+/// Selects a `DIM_PRESET_*` topology from live `DimensionWorldgenInfo` (or falls back to demo).
+pub fn select_preset_kind(dim: i32, has_info: bool, info: marrow.DimensionWorldgenInfo) -> u8 {
+    if has_info {
+        let h_nether_a: u64 = std.hash.xxh64("minecraft:nether", 0u64)
+        let h_nether_b: u64 = std.hash.xxh64("minecraft:the_nether", 0u64)
+        let h_end_a: u64 = std.hash.xxh64("minecraft:end", 0u64)
+        let h_end_b: u64 = std.hash.xxh64("minecraft:the_end", 0u64)
+        let h_caves_a: u64 = std.hash.xxh64("minecraft:caves", 0u64)
+        let h_caves_b: u64 = std.hash.xxh64("minecraft:overworld_caves", 0u64)
+        let h_overworld: u64 = std.hash.xxh64("minecraft:overworld", 0u64)
+
+        if info.settings_id_hash == h_nether_a || info.settings_id_hash == h_nether_b {
+            return DIM_PRESET_NETHER_128
+        }
+        if info.settings_id_hash == h_end_a || info.settings_id_hash == h_end_b {
+            return DIM_PRESET_END_256
+        }
+        if info.settings_id_hash == h_caves_a || info.settings_id_hash == h_caves_b {
+            return DIM_PRESET_CAVES_384
+        }
+        if info.settings_id_hash == h_overworld {
+            if info.height == 128i32 && info.min_y == 0i32 {
+                return DIM_PRESET_DEMO_128
+            }
+            return DIM_PRESET_OVERWORLD_384
+        }
+        if info.min_y == -64i32 && info.height == 384i32 {
+            return DIM_PRESET_OVERWORLD_384
+        }
+        if info.min_y == 0i32 && info.height == 256i32 {
+            return DIM_PRESET_END_256
+        }
+    }
+    if dim == -1i32 {
+        return DIM_PRESET_NETHER_128
+    }
+    if dim == 1i32 {
+        return DIM_PRESET_END_256
+    }
+    DIM_PRESET_DEMO_128
+}
+
+/// Builds the canonical `xxh64("minecraft:...", 0)` biome hash table for `preset_kind`.
+pub fn build_biome_hash_table(preset_kind: u8) -> [u64; 8] {
+    let h_plains: u64 = std.hash.xxh64("minecraft:plains", 0u64)
+    let h_forest: u64 = std.hash.xxh64("minecraft:forest", 0u64)
+    let h_desert: u64 = std.hash.xxh64("minecraft:desert", 0u64)
+    let h_ocean: u64 = std.hash.xxh64("minecraft:ocean", 0u64)
+    let h_end: u64 = std.hash.xxh64("minecraft:the_end", 0u64)
+    let h_nether: u64 = std.hash.xxh64("minecraft:nether_wastes", 0u64)
+    let h_crimson: u64 = std.hash.xxh64("minecraft:crimson_forest", 0u64)
+    let h_soul: u64 = std.hash.xxh64("minecraft:soul_sand_valley", 0u64)
+    let h_caves: u64 = std.hash.xxh64("minecraft:dripstone_caves", 0u64)
+
+    let tbl: [u64; 8] = [h_plains; 8]
+    if preset_kind == DIM_PRESET_NETHER_128 {
+        tbl[0u64] = h_nether
+        tbl[worldgen.BIOME_PLAINS.to_u64()] = h_nether
+        tbl[worldgen.BIOME_FOREST.to_u64()] = h_crimson
+        tbl[worldgen.BIOME_DESERT.to_u64()] = h_nether
+        tbl[worldgen.BIOME_OCEAN.to_u64()] = h_soul
+        tbl[worldgen.BIOME_SKY_ISLES.to_u64()] = h_nether
+    } else if preset_kind == DIM_PRESET_END_256 {
+        tbl[0u64] = h_end
+        tbl[worldgen.BIOME_PLAINS.to_u64()] = h_end
+        tbl[worldgen.BIOME_FOREST.to_u64()] = h_end
+        tbl[worldgen.BIOME_DESERT.to_u64()] = h_end
+        tbl[worldgen.BIOME_OCEAN.to_u64()] = h_end
+        tbl[worldgen.BIOME_SKY_ISLES.to_u64()] = h_end
+    } else if preset_kind == DIM_PRESET_CAVES_384 {
+        tbl[0u64] = h_caves
+        tbl[worldgen.BIOME_PLAINS.to_u64()] = h_caves
+        tbl[worldgen.BIOME_FOREST.to_u64()] = h_forest
+        tbl[worldgen.BIOME_DESERT.to_u64()] = h_desert
+        tbl[worldgen.BIOME_OCEAN.to_u64()] = h_ocean
+        tbl[worldgen.BIOME_SKY_ISLES.to_u64()] = h_caves
+    } else {
+        tbl[0u64] = h_plains
+        tbl[worldgen.BIOME_PLAINS.to_u64()] = h_plains
+        tbl[worldgen.BIOME_FOREST.to_u64()] = h_forest
+        tbl[worldgen.BIOME_DESERT.to_u64()] = h_desert
+        tbl[worldgen.BIOME_OCEAN.to_u64()] = h_ocean
+        tbl[worldgen.BIOME_SKY_ISLES.to_u64()] = h_end
+    }
+    tbl
+}
+
+priv fn resolve_block_or(name: str, fallback: u32) -> u32 needs { marrow.WorldRead } {
+    marrow.WorldRead.block_state_id(name) ?? fallback
+}
+
+/// Resolves live runtime Minecraft block-state IDs for `worldgen.STATE_*` entries via
+/// `WorldRead.block_state_id`. Returns `(remap_table, resolved_runtime_ids)`.
+priv fn build_block_remap(
+    preset_kind: u8,
+    has_info: bool,
+    info: marrow.DimensionWorldgenInfo,
+) -> ([u32; 16], bool) needs { marrow.WorldRead } {
+    let tbl: [u32; 16] = [0u32; 16]
+    let i: u64 = 0u64
+    while i < BLOCK_REMAP_LEN {
+        tbl[i] = i.to_u32()
+        i += 1u64
+    }
+
+    // Probe a core block to detect whether the host has live Minecraft block states registered.
+    let probe_name: str = if preset_kind == DIM_PRESET_NETHER_128 {
+        "minecraft:netherrack"
+    } else if preset_kind == DIM_PRESET_END_256 {
+        "minecraft:end_stone"
+    } else {
+        "minecraft:stone"
+    }
+    let .Some(base_stone) = marrow.WorldRead.block_state_id(probe_name) else {
+        return (tbl, false)
+    }
+
+    let air_id: u32 = resolve_block_or("minecraft:air", worldgen.STATE_AIR)
+    tbl[worldgen.STATE_AIR.to_u64()] = air_id
+    tbl[worldgen.STATE_STONE.to_u64()] = base_stone
+
+    if preset_kind == DIM_PRESET_NETHER_128 {
+        let lava_id: u32 = if has_info && info.default_fluid_state != 0u32 {
+            info.default_fluid_state
+        } else {
+            resolve_block_or("minecraft:lava", worldgen.STATE_WATER)
+        }
+        tbl[worldgen.STATE_DIRT.to_u64()] = resolve_block_or("minecraft:soul_soil", base_stone)
+        tbl[worldgen.STATE_GRASS.to_u64()] = resolve_block_or("minecraft:crimson_nylium", base_stone)
+        tbl[worldgen.STATE_WATER.to_u64()] = lava_id
+        tbl[worldgen.STATE_SAND.to_u64()] = resolve_block_or("minecraft:soul_sand", base_stone)
+        tbl[worldgen.STATE_GRAVEL.to_u64()] = resolve_block_or("minecraft:gravel", base_stone)
+        tbl[worldgen.STATE_BEDROCK.to_u64()] = resolve_block_or("minecraft:bedrock", base_stone)
+        tbl[worldgen.STATE_DEEPSLATE.to_u64()] = resolve_block_or("minecraft:basalt", base_stone)
+        tbl[worldgen.STATE_COAL_ORE.to_u64()] = resolve_block_or("minecraft:nether_quartz_ore", base_stone)
+        tbl[worldgen.STATE_IRON_ORE.to_u64()] = resolve_block_or("minecraft:ancient_debris", base_stone)
+        tbl[worldgen.STATE_ISLE_STONE.to_u64()] = resolve_block_or("minecraft:end_stone", base_stone)
+    } else if preset_kind == DIM_PRESET_END_256 {
+        tbl[worldgen.STATE_ISLE_STONE.to_u64()] = base_stone
+        tbl[worldgen.STATE_DEEPSLATE.to_u64()] = base_stone
+        tbl[worldgen.STATE_BEDROCK.to_u64()] = resolve_block_or("minecraft:bedrock", base_stone)
+    } else {
+        let water_id: u32 = if has_info && info.default_fluid_state != 0u32 {
+            info.default_fluid_state
+        } else {
+            resolve_block_or("minecraft:water", worldgen.STATE_WATER)
+        }
+        tbl[worldgen.STATE_DIRT.to_u64()] = resolve_block_or("minecraft:dirt", base_stone)
+        tbl[worldgen.STATE_GRASS.to_u64()] = resolve_block_or("minecraft:grass_block", base_stone)
+        tbl[worldgen.STATE_WATER.to_u64()] = water_id
+        tbl[worldgen.STATE_SAND.to_u64()] = resolve_block_or("minecraft:sand", base_stone)
+        tbl[worldgen.STATE_GRAVEL.to_u64()] = resolve_block_or("minecraft:gravel", base_stone)
+        tbl[worldgen.STATE_BEDROCK.to_u64()] = resolve_block_or("minecraft:bedrock", base_stone)
+        tbl[worldgen.STATE_DEEPSLATE.to_u64()] = resolve_block_or("minecraft:deepslate", base_stone)
+        tbl[worldgen.STATE_COAL_ORE.to_u64()] = resolve_block_or("minecraft:coal_ore", base_stone)
+        tbl[worldgen.STATE_IRON_ORE.to_u64()] = resolve_block_or("minecraft:iron_ore", base_stone)
+        tbl[worldgen.STATE_OAK_LOG.to_u64()] = resolve_block_or("minecraft:oak_log", base_stone)
+        tbl[worldgen.STATE_OAK_LEAVES.to_u64()] = resolve_block_or("minecraft:oak_leaves", base_stone)
+        tbl[worldgen.STATE_ISLE_STONE.to_u64()] = resolve_block_or("minecraft:end_stone", base_stone)
+    }
+    (tbl, true)
+}
+
+/// Performs a bounded probe-then-read of `Data.dimension_worldgen_json(dim, kind, ...)`.
+/// Returns `.None` when unavailable, negative length, or exceeding `max_bytes`.
+pub fn read_dimension_worldgen_json(dim: i32, kind: u8, max_bytes: u64) -> Option<Vec<u8>> needs { marrow.Data } {
+    let empty: [u8; 0] = []
+    let total: i64 = marrow.Data.dimension_worldgen_json(dim, kind, 0u32, mut empty)
+    if total < 0i64 {
+        return .None
+    }
+    let want_total: u64 = total.to_u64()
+    if want_total > max_bytes || want_total > marrow.DIM_WG_JSON_MAX_TOTAL_BYTES {
+        return .None
+    }
+    let out: Vec<u8> = Vec.with_capacity<u8>(want_total)
+    let chunk_buf: [u8; 4088] = [0u8; 4088]
+    let off: u64 = 0u64
+    while off < want_total {
+        let rem: u64 = want_total - off
+        let chunk: u64 = if rem > marrow.DIM_WG_JSON_MAX_CHUNK_BYTES {
+            marrow.DIM_WG_JSON_MAX_CHUNK_BYTES
+        } else {
+            rem
+        }
+        let rc: i64 = marrow.Data.dimension_worldgen_json(
+            dim,
+            kind,
+            off.to_u32(),
+            mut chunk_buf,
+        )
+        if rc != total {
+            return .None
+        }
+        let k: u64 = 0u64
+        while k < chunk {
+            out.push(chunk_buf[k])
+            k += 1u64
+        }
+        off += chunk
+    }
+    .Some(move out)
+}
+
+priv fn build_dim_plan(dim: i32, fallback_seed: u64) -> DimPlan needs { marrow.Data, marrow.WorldRead } {
+    let info_opt: Option<marrow.DimensionWorldgenInfo> = marrow.Data.dimension_worldgen_info(dim)
+    let has_info: bool = info_opt is .Some(_)
+    let wg_info: marrow.DimensionWorldgenInfo = info_opt ?? empty_wg_info()
+    let eff_seed: u64 = if has_info { wg_info.seed } else { fallback_seed }
+    let preset_kind: u8 = select_preset_kind(dim, has_info, wg_info)
+
+    let empty_probe: [u8; 0] = []
+    let noise_json_len: i64 = marrow.Data.dimension_worldgen_json(dim, marrow.DIM_WG_JSON_NOISE_SETTINGS, 0u32, mut empty_probe)
+    let biome_json_len: i64 = marrow.Data.dimension_worldgen_json(dim, marrow.DIM_WG_JSON_BIOME_SOURCE, 0u32, mut empty_probe)
+    let mat_json_len: i64 = marrow.Data.dimension_worldgen_json(dim, marrow.DIM_WG_JSON_MATERIAL_RULE, 0u32, mut empty_probe)
+
+    let cfg: worldgen.GenConfig = if preset_kind == DIM_PRESET_OVERWORLD_384 {
+        chunk_turbo_lib.preset_overworld_384(eff_seed)
+    } else if preset_kind == DIM_PRESET_NETHER_128 {
+        chunk_turbo_lib.preset_nether_demo(eff_seed)
+    } else if preset_kind == DIM_PRESET_END_256 {
+        chunk_turbo_lib.preset_end_demo(eff_seed)
+    } else if preset_kind == DIM_PRESET_CAVES_384 {
+        chunk_turbo_lib.preset_overworld_caves_384(eff_seed)
+    } else {
+        worldgen.preset_overworld_demo(eff_seed)
+    }
+
+    // Align vertical geometry and sea level to live server settings when valid section multiples.
+    if has_info
+        && wg_info.height >= 16i32
+        && wg_info.height <= 512i32
+        && (wg_info.height % 16i32) == 0i32
+        && (wg_info.min_y % 16i32) == 0i32
+        && wg_info.min_y >= -2048i32
+        && wg_info.min_y <= 2048i32
+    {
+        cfg.min_y = wg_info.min_y.to_i16()
+        cfg.height = wg_info.height.to_u16()
+        if wg_info.sea_level >= -2048i32 && wg_info.sea_level <= 2048i32 {
+            cfg.sea_level = wg_info.sea_level.to_i16()
+        }
+    }
+
+    let (block_remap, uses_runtime_block_ids): ([u32; 16], bool) = build_block_remap(preset_kind, has_info, wg_info)
+    let biome_hashes: [u64; 8] = build_biome_hash_table(preset_kind)
+    let compiled: chunk_turbo_lib.CompiledGenConfig = chunk_turbo_lib.CompiledGenConfig.compile(cfg)
+    let work: worldgen.ChunkWork = worldgen.ChunkWork.new(cfg.min_y, cfg.height)
+    let scratch: chunk_turbo_lib.ChunkScratch = chunk_turbo_lib.ChunkScratch.new(compiled)
+
+    DimPlan {
+        dim: dim,
+        preset_kind: preset_kind,
+        seed: eff_seed,
+        has_live_info: has_info,
+        noise_settings_json_bytes: noise_json_len,
+        biome_source_json_bytes: biome_json_len,
+        material_rule_json_bytes: mat_json_len,
+        uses_runtime_block_ids: uses_runtime_block_ids,
+        wg_info: wg_info,
+        block_remap: block_remap,
+        biome_hashes: biome_hashes,
+        cfg: move cfg,
+        compiled: move compiled,
+        work: move work,
+        scratch: move scratch,
+    }
+}
+
+priv fn find_dim_plan_idx(plans: Vec<DimPlan>, dim: i32) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < plans.len() {
+        if plans[i].dim == dim { return .Some(i) }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn build_state(seed: u64, raw_dims: str) -> ChunkTurboState {
+    let managed_dims: Vec<i32> = parse_managed_dims(raw_dims)
+    let primary_dim: i32 = if managed_dims.len() > 0u64 { managed_dims[0u64] } else { DEFAULT_MANAGED_DIM }
     let cfg: worldgen.GenConfig = worldgen.preset_overworld_demo(seed)
     let compiled: chunk_turbo_lib.CompiledGenConfig = chunk_turbo_lib.CompiledGenConfig.compile(cfg)
     let work: worldgen.ChunkWork = worldgen.ChunkWork.new(cfg.min_y, cfg.height)
     let scratch: chunk_turbo_lib.ChunkScratch = chunk_turbo_lib.ChunkScratch.new(compiled)
     ChunkTurboState {
         seed: seed,
-        managed_dim: managed_dim,
+        managed_dim: primary_dim,
+        managed_dims: move managed_dims,
+        dim_plans: Vec.new<DimPlan>(),
         cfg: move cfg,
         compiled: move compiled,
         work: move work,
         scratch: move scratch,
         sec_palette: Vec.filled<u32>(MAX_SECTION_PALETTE, 0u32),
         sec_indices: Vec.filled<u16>(worldgen.SECTION_VOXELS, 0u16),
+        bio_palette: Vec.filled<u64>(marrow.CHUNK_BIOME_MAX_PALETTE, 0u64),
+        bio_indices: Vec.filled<u8>(marrow.CHUNK_BIOME_QUART_VOL, 0u8),
         chunks_generated: 0u64,
+        chunks_intercepted: 0u64,
+        chunks_fallback: 0u64,
         chunks_post_gen_observed: 0u64,
         sections_streamed: 0u64,
+        biome_sections_streamed: 0u64,
         ticks_run: 0u64,
     }
 }
@@ -91,9 +534,7 @@ priv fn build_state(seed: u64, managed_dim: i32) -> ChunkTurboState {
 /// and `indices[4096]` with zero heap allocations.
 ///
 /// Places the section's first voxel state at palette index `0` (so uniform sections pack to
-/// a 1-entry palette `[st]`). Returns `(has_non_air, palette_len, ok)`. `ok == false` only if
-/// `palette` / `indices` are undersized or `sec_idx` is out of range (never silently corrupts
-/// states to air).
+/// a 1-entry palette `[st]`). Returns `(has_non_air, palette_len, ok)`.
 @budget(max_heap_allocs: 0)
 pub fn pack_chunk_section(
     work: worldgen.ChunkWork,
@@ -156,25 +597,96 @@ pub fn pack_chunk_section(
     (non_air, pal_len, true)
 }
 
-/// Streams ALL vertical `16x16x16` sections of `work` (including all-air sections, so replaced
-/// chunks never retain stale terrain) into Marrow via `WorldWrite.write_chunk_sections`.
-/// Returns the number of sections written.
+/// Packs one `4x4x4` quart-biome section `sec_idx` of `work` into canonical `xxh64` biome
+/// hashes (`palette`, max 64 non-zero entries) and `indices[64]` (`qy * 16 + qz * 4 + qx`)
+/// with zero heap allocations. Returns `(palette_len, ok)`.
+@budget(max_heap_allocs: 0)
+pub fn pack_chunk_biome_section(
+    work: worldgen.ChunkWork,
+    sec_idx: u64,
+    biome_hashes: [u64; 8],
+    mut palette: [u64],
+    mut indices: [u8],
+) -> (u64, bool) {
+    let start: u64 = sec_idx * marrow.CHUNK_BIOME_QUART_VOL
+    let blen: u64 = work.biomes.len()
+    let pal_cap: u64 = palette.len()
+    if start + marrow.CHUNK_BIOME_QUART_VOL > blen
+        || indices.len() < marrow.CHUNK_BIOME_QUART_VOL
+        || pal_cap == 0u64
+    {
+        return (0u64, false)
+    }
+
+    let pal_len: u64 = 0u64
+    let i: u64 = 0u64
+    while i < marrow.CHUNK_BIOME_QUART_VOL {
+        let raw_b: u64 = work.biomes[start + i].to_u64()
+        let bh: u64 = if raw_b < BIOME_HASH_LEN { biome_hashes[raw_b] } else { biome_hashes[0u64] }
+        if bh == 0u64 {
+            return (pal_len, false)
+        }
+        let found: u64 = pal_cap
+        let p: u64 = 0u64
+        while p < pal_len {
+            if palette[p] == bh {
+                found = p
+                break
+            }
+            p += 1u64
+        }
+        if found == pal_cap {
+            if pal_len < pal_cap && pal_len < marrow.CHUNK_BIOME_MAX_PALETTE {
+                found = pal_len
+                palette[pal_len] = bh
+                pal_len += 1u64
+            } else {
+                return (pal_len, false)
+            }
+        }
+        indices[i] = found.to_u8()
+        i += 1u64
+    }
+    (pal_len, pal_len > 0u64)
+}
+
+/// Remaps packed palette entries in-place through `block_remap` (zero extra voxel passes).
+@budget(max_heap_allocs: 0)
+priv fn remap_palette_in_place(mut palette: [u32], pal_len: u64, block_remap: [u32; 16]) {
+    let p: u64 = 0u64
+    while p < pal_len {
+        let raw: u64 = palette[p].to_u64()
+        if raw < BLOCK_REMAP_LEN {
+            palette[p] = block_remap[raw]
+        }
+        p += 1u64
+    }
+}
+
+/// Streams ALL vertical `16x16x16` block sections of `work` into Marrow via
+/// `WorldWrite.write_chunk_sections`, remapping internal `worldgen.STATE_*` entries to live
+/// runtime block-state IDs. Returns `(sections_written, all_ok)`.
 pub fn stream_chunk_to_world(
     dim: i32,
     work: worldgen.ChunkWork,
     air_state: u32,
+    block_remap: [u32; 16],
     mut palette: [u32],
     mut indices: [u16],
-) -> u64 needs { marrow.WorldWrite } {
+) -> (u64, bool) needs { marrow.WorldWrite } {
     let num_secs: u64 = work.height.to_u64() / worldgen.SECTION_HEIGHT
     let min_sec_y: i32 = work.min_y.to_i32() / 16i32
     let written: u64 = 0u64
+    let all_ok: bool = num_secs > 0u64
     let s: u64 = 0u64
     while s < num_secs {
         let (_has_blocks, pal_len, ok_pack): (bool, u64, bool) = pack_chunk_section(
             work, s, air_state, mut palette, mut indices,
         )
-        if ok_pack && pal_len > 0u64 {
+        if !ok_pack || pal_len == 0u64 {
+            all_ok = false
+        } else {
+            remap_palette_in_place(mut palette, pal_len, block_remap)
             let flags: u32 = if s + 1u64 == num_secs {
                 marrow.SEC_FLAG_PRIME_HEIGHTMAPS_NOW
             } else {
@@ -190,23 +702,68 @@ pub fn stream_chunk_to_world(
                 indices[0u64..worldgen.SECTION_VOXELS],
             ) {
                 written += 1u64
+            } else {
+                all_ok = false
             }
         }
         s += 1u64
     }
-    written
+    (written, all_ok && written == num_secs)
 }
 
-/// `.Init` hook: compiles the worldgen pipeline and registers terrain preview support.
-pub fn on_init() needs { marrow.Core, marrow.Data } {
+/// Streams ALL vertical `4x4x4` quart-biome sections of `work` into Marrow via
+/// `WorldWrite.write_chunk_biomes`. Returns `(biome_sections_written, all_ok)`.
+pub fn stream_chunk_biomes_to_world(
+    dim: i32,
+    work: worldgen.ChunkWork,
+    biome_hashes: [u64; 8],
+    mut bio_palette: [u64],
+    mut bio_indices: [u8],
+) -> (u64, bool) needs { marrow.WorldWrite } {
+    let num_secs: u64 = work.height.to_u64() / worldgen.SECTION_HEIGHT
+    let min_sec_y: i32 = work.min_y.to_i32() / 16i32
+    let written: u64 = 0u64
+    let all_ok: bool = num_secs > 0u64
+    let s: u64 = 0u64
+    while s < num_secs {
+        let (pal_len, ok_pack): (u64, bool) = pack_chunk_biome_section(
+            work, s, biome_hashes, mut bio_palette, mut bio_indices,
+        )
+        if !ok_pack || pal_len == 0u64 {
+            all_ok = false
+        } else if marrow.WorldWrite.write_chunk_biomes(
+            dim,
+            work.cx,
+            work.cz,
+            min_sec_y + s.to_i32(),
+            bio_palette[0u64..pal_len],
+            bio_indices[0u64..marrow.CHUNK_BIOME_QUART_VOL],
+        ) {
+            written += 1u64
+        } else {
+            all_ok = false
+        }
+        s += 1u64
+    }
+    (written, all_ok && written == num_secs)
+}
+
+/// `.Init` hook: reads configured managed dimensions, initializes resident server state,
+/// and registers terrain preview support.
+pub fn on_init() needs { marrow.Core, marrow.Data, marrow.Save } {
     let seed: u64 = marrow.Core.rng_seed()
+    let raw_dims: str = marrow.Save.cfg_get(CFG_MANAGED_DIMS, "2641")
+    let preview_dims: Vec<i32> = parse_managed_dims(raw_dims)
     marrow.state_drop_server<ChunkTurboState>()
-    if marrow.state_claim_server<ChunkTurboState>(|| -> ChunkTurboState { build_state(seed, DEFAULT_MANAGED_DIM) }) is .Some(lease) {
+    if marrow.state_claim_server<ChunkTurboState>(|| -> ChunkTurboState { build_state(seed, raw_dims) }) is .Some(lease) {
         marrow.state_release<ChunkTurboState>(move lease)
     }
-    let dims: [i32; 1] = [DEFAULT_MANAGED_DIM]
     let cfg_bytes: [u8; 4] = [0x43u8, 0x54u8, 0x42u8, 0x31u8]
-    let _ = marrow.Core.terrain_preview_config(marrow.PREVIEW_CFG_FLAG_REPLACE_DIM, dims, cfg_bytes)
+    let _ = marrow.Core.terrain_preview_config(
+        marrow.PREVIEW_CFG_FLAG_REPLACE_DIM,
+        preview_dims.view_of(),
+        cfg_bytes,
+    )
 }
 
 /// `.Shutdown` hook: releases resident server state cleanly.
@@ -222,43 +779,77 @@ pub fn on_server_tick() needs { marrow.Core } {
     }
 }
 
-/// `.ChunkGen` hook: observes post-decoration chunk completion without double-counting
-/// `chunks_generated` (which is incremented at raw generation in `on_chunk_decorate` and IPC).
-pub fn on_chunk_gen() needs { marrow.Core, marrow.WorldRead } {
+priv fn run_dim_plan_terrain(mut plan: DimPlan, cx: i32, cz: i32) {
+    plan.work.reset(cx, cz, plan.seed)
+    chunk_turbo_lib.stage_noise_fast(mut plan.work, plan.cfg, plan.compiled, mut plan.scratch)
+    chunk_turbo_lib.stage_surface_fast(mut plan.work, plan.cfg, plan.compiled, mut plan.scratch)
+    chunk_turbo_lib.stage_carve_fast(mut plan.work, plan.cfg, plan.compiled, plan.scratch)
+}
+
+/// `.ChunkNoise` hook (`HOOK_CHUNK_NOISE`, `ChunkStatus.TERRAIN` on Minecraft 26.4.1):
+///
+/// For configured managed dimensions, resolves live `Data.dimension_worldgen_info` &
+/// runtime block states, runs ChunkTurbo's terrain pipeline (`noise` + `surface` + `carve`),
+/// streams all `16x16x16` block sections and `4x4x4` quart-biome sections into the active
+/// `ProtoChunk`, and calls `Core.cancel_event()` ONLY when every block and biome section
+/// write succeeds so vanilla `ChunkGenerator.buildTerrain` is skipped cleanly.
+/// On any unmanaged dimension or write failure, returns without cancelling so vanilla
+/// `buildTerrain` runs undisturbed (fail-closed).
+pub fn on_chunk_noise() needs { marrow.Core, marrow.Data, marrow.WorldRead, marrow.WorldWrite } {
     let ev: marrow.EventContext = marrow.Core.event_context()
     if marrow.state_try_claim_server<ChunkTurboState>() is .Ready { lease } {
-        if ev.dim == lease.value.managed_dim {
-            lease.value.chunks_post_gen_observed += 1u64
+        let managed: bool = is_managed_dim(lease.value.managed_dims, ev.dim)
+        if managed {
+            let plan_idx: u64 = match find_dim_plan_idx(lease.value.dim_plans, ev.dim) {
+                .Some(idx) => idx,
+                .None => {
+                    let plan: DimPlan = build_dim_plan(ev.dim, lease.value.seed)
+                    lease.value.dim_plans.push(move plan)
+                    lease.value.dim_plans.len() - 1u64
+                },
+            }
+
+            // Generate terrain stages (noise + surface + carve); Minecraft's FEATURES /
+            // decoration stage still runs afterward for trees, ores, structures, and light.
+            run_dim_plan_terrain(mut lease.value.dim_plans[plan_idx], ev.cx, ev.cz)
+
+            let (secs_w, blocks_ok): (u64, bool) = stream_chunk_to_world(
+                ev.dim,
+                lease.value.dim_plans[plan_idx].work,
+                lease.value.dim_plans[plan_idx].cfg.air_state,
+                lease.value.dim_plans[plan_idx].block_remap,
+                mut lease.value.sec_palette.view_of_mut(),
+                mut lease.value.sec_indices.view_of_mut(),
+            )
+            let (bios_w, biomes_ok): (u64, bool) = stream_chunk_biomes_to_world(
+                ev.dim,
+                lease.value.dim_plans[plan_idx].work,
+                lease.value.dim_plans[plan_idx].biome_hashes,
+                mut lease.value.bio_palette.view_of_mut(),
+                mut lease.value.bio_indices.view_of_mut(),
+            )
+
+            lease.value.sections_streamed += secs_w
+            lease.value.biome_sections_streamed += bios_w
+            if blocks_ok && biomes_ok {
+                lease.value.chunks_generated += 1u64
+                lease.value.chunks_intercepted += 1u64
+                marrow.Core.cancel_event()
+            } else {
+                lease.value.chunks_fallback += 1u64
+            }
         }
         marrow.state_release<ChunkTurboState>(move lease)
     }
 }
 
-/// `.ChunkDecorate` hook: at `CHUNK_STAGE_RAW_GEN`, runs `chunk_turbo_lib.generate_chunk_fast`
-/// for `managed_dim` and streams all sections (including all-air sections) via `WorldWrite`.
-pub fn on_chunk_decorate() needs { marrow.Core, marrow.WorldRead, marrow.WorldWrite } {
+/// `.ChunkGen` hook: observes post-decoration chunk completion without double-counting
+/// `chunks_generated` (which is incremented at terrain generation in `on_chunk_noise` and IPC).
+pub fn on_chunk_gen() needs { marrow.Core, marrow.WorldRead } {
     let ev: marrow.EventContext = marrow.Core.event_context()
-    if marrow.chunk_gen_stage(ev) != marrow.CHUNK_STAGE_RAW_GEN {
-        return
-    }
     if marrow.state_try_claim_server<ChunkTurboState>() is .Ready { lease } {
-        if ev.dim == lease.value.managed_dim {
-            lease.value.work.reset(ev.cx, ev.cz, lease.value.seed)
-            chunk_turbo_lib.generate_chunk_fast(
-                mut lease.value.work,
-                lease.value.cfg,
-                lease.value.compiled,
-                mut lease.value.scratch,
-            )
-            let secs: u64 = stream_chunk_to_world(
-                ev.dim,
-                lease.value.work,
-                lease.value.cfg.air_state,
-                mut lease.value.sec_palette.view_of_mut(),
-                mut lease.value.sec_indices.view_of_mut(),
-            )
-            lease.value.chunks_generated += 1u64
-            lease.value.sections_streamed += secs
+        if is_managed_dim(lease.value.managed_dims, ev.dim) {
+            lease.value.chunks_post_gen_observed += 1u64
         }
         marrow.state_release<ChunkTurboState>(move lease)
     }
@@ -297,7 +888,6 @@ priv fn sample_base_noise_surface_y(
     let y: i32 = max_y
     while y >= min_y {
         if cfg.density.eval_point(wx, y.to_f64(), wz, mut d_scratch) > 0.0f64 {
-            // Refine inside the 4-block bracket `[y, min(y+3, max_y)]`.
             let top: i32 = if y + 3i32 < max_y { y + 3i32 } else { max_y }
             let ry: i32 = top
             while ry > y {
@@ -383,7 +973,6 @@ pub fn encode_work_mcs1(
             return Vec.new<u8>()
         }
 
-        // Check if this section's 64 quart biomes are available and whether they are uniform.
         let b_start: u64 = s * 64u64
         let has_bio: bool = b_start + 64u64 <= blen
         let uniform_bio: bool = has_bio
@@ -431,14 +1020,12 @@ pub fn encode_work_mcs1(
         }
         push_bytes(mut out, shdr)
 
-        // Write palette entries (u32 LE).
         let pi: u64 = 0u64
         while pi < pal_len {
             push_u32_le(mut out, palette[pi])
             pi += 1u64
         }
 
-        // Write packed voxel indices for non-uniform modes.
         if mode == marrow.MCS1_MODE_PAL4 {
             let bi: u64 = 0u64
             while bi < 2048u64 {
@@ -461,7 +1048,6 @@ pub fn encode_work_mcs1(
             }
         }
 
-        // Write quart biomes.
         if has_bio {
             if uniform_bio {
                 push_u32_le(mut out, first_bio)
@@ -481,11 +1067,6 @@ pub fn encode_work_mcs1(
 }
 
 /// Off-thread `on_terrain_preview` provider (`terrain_preview: true`).
-///
-/// Emits strictly validated `MTS1` v1 grids (real density-sampled heights + climate biomes)
-/// for `TERRAIN_DETAIL_FAST_GRID` and complete multi-section `MCS1` v1 snapshots
-/// (noise + surface + carve, matching `MCS1_ACCURACY_TERRAIN_NO_FEATURES`) for
-/// `TERRAIN_DETAIL_TERRAIN`, honoring cooperative cancellation via `marrow.JobCtx.cancelled()`.
 pub fn on_terrain_preview(
     req: marrow.TerrainPreviewReq,
     _cfg_raw: [u8],
@@ -494,7 +1075,15 @@ pub fn on_terrain_preview(
     if marrow.JobCtx.cancelled() {
         return Vec.new<u8>()
     }
-    let cfg: worldgen.GenConfig = worldgen.preset_overworld_demo(req.seed)
+    let cfg: worldgen.GenConfig = if req.dim == -1i32 {
+        chunk_turbo_lib.preset_nether_demo(req.seed)
+    } else if req.dim == 1i32 {
+        chunk_turbo_lib.preset_end_demo(req.seed)
+    } else if req.min_y == -64i16 {
+        chunk_turbo_lib.preset_overworld_384(req.seed)
+    } else {
+        worldgen.preset_overworld_demo(req.seed)
+    }
     let compiled: chunk_turbo_lib.CompiledGenConfig = chunk_turbo_lib.CompiledGenConfig.compile(cfg)
 
     if req.detail == marrow.TERRAIN_DETAIL_FAST_GRID {
@@ -533,8 +1122,6 @@ pub fn on_terrain_preview(
                 let (has_solid, floor_y): (bool, i16) = sample_base_noise_surface_y(
                     cfg, wx, wz, mut d_scratch.view_of_mut(),
                 )
-                // Stock `worldgen/pipeline.blood` fills water strictly below `sea_level` (`wy < sea_level`),
-                // so the highest underwater fluid block Y is `sea_level - 1`.
                 let has_fluid: bool = cfg.sea_level > cfg.min_y && (!has_solid || floor_y < cfg.sea_level - 1i16)
                 let surface_y: i16 = if has_fluid {
                     (cfg.sea_level.to_i32() - 1i32).to_i16()
@@ -578,7 +1165,6 @@ pub fn on_terrain_preview(
         let work: worldgen.ChunkWork = worldgen.ChunkWork.new(cfg.min_y, cfg.height)
         let scratch: chunk_turbo_lib.ChunkScratch = chunk_turbo_lib.ChunkScratch.new(compiled)
         work.reset(req.origin_x, req.origin_z, req.seed)
-        // Run terrain stages only (no features/decorate), matching `MCS1_ACCURACY_TERRAIN_NO_FEATURES`.
         chunk_turbo_lib.stage_noise_fast(mut work, cfg, compiled, mut scratch)
         chunk_turbo_lib.stage_surface_fast(mut work, cfg, compiled, mut scratch)
         chunk_turbo_lib.stage_carve_fast(mut work, cfg, compiled, scratch)
@@ -622,6 +1208,29 @@ pub fn on_service_call(
                 wire.put_u64_le(mut resp.view_of_mut(), 8u64, lease.value.chunks_generated)
                 wire.put_u64_le(mut resp.view_of_mut(), 16u64, lease.value.sections_streamed)
                 wire.put_u64_le(mut resp.view_of_mut(), 24u64, lease.value.ticks_run)
+                marrow.state_release<ChunkTurboState>(move lease)
+                return resp
+            } else if op == IPC_OP_WORLDGEN_STATS {
+                let resp: Vec<u8> = Vec.filled<u8>(56u64, 0u8)
+                wire.put_u32_le(mut resp.view_of_mut(), 0u64, IPC_MAGIC)
+                wire.put_u16_le(mut resp.view_of_mut(), 4u64, IPC_VERSION)
+                wire.put_u16_le(mut resp.view_of_mut(), 6u64, IPC_STATUS_OK)
+                wire.put_u64_le(mut resp.view_of_mut(), 8u64, lease.value.chunks_intercepted)
+                wire.put_u64_le(mut resp.view_of_mut(), 16u64, lease.value.chunks_fallback)
+                wire.put_u64_le(mut resp.view_of_mut(), 24u64, lease.value.biome_sections_streamed)
+                wire.put_u64_le(mut resp.view_of_mut(), 32u64, lease.value.dim_plans.len())
+                let first_seed: u64 = if lease.value.dim_plans.len() > 0u64 {
+                    lease.value.dim_plans[0u64].seed
+                } else {
+                    lease.value.seed
+                }
+                let first_json: i64 = if lease.value.dim_plans.len() > 0u64 {
+                    lease.value.dim_plans[0u64].noise_settings_json_bytes
+                } else {
+                    -1i64
+                }
+                wire.put_u64_le(mut resp.view_of_mut(), 40u64, first_seed)
+                wire.put_i64_le(mut resp.view_of_mut(), 48u64, first_json)
                 marrow.state_release<ChunkTurboState>(move lease)
                 return resp
             } else if op == IPC_OP_GEN_DIGEST && req.len() >= 14u64 {

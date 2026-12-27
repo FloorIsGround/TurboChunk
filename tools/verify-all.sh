@@ -1,27 +1,47 @@
 #!/usr/bin/env bash
-# End-to-end verification of ChunkTurbo (pure-Blood library, Marrow mod, .clot fuse,
-# fuzzing, and optional CUDA GPU backend) using self-cleaning temporary directories.
+# End-to-end verification of ChunkTurbo (pure-Blood library, Marrow v0.3.17 mod with
+# HOOK_CHUNK_NOISE, .clot fuse, fuzzing, and optional native GPU backends) using
+# self-cleaning temporary directories.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+
+# Auto-select local Marrow v0.3.17 + Blood 0.0.25 runtime when installed side-by-side.
+RT_0317="$HOME/.local/share/marrow/runtimes/0.3.17"
+if [[ -z "${MARROW_BIN:-}" && -x "$RT_0317/bin/marrow" ]]; then
+    MARROW_BIN="$RT_0317/bin/marrow"
+    export MARROW_SDK="${MARROW_SDK:-$RT_0317/sdk}"
+    export MARROW_LIB="${MARROW_LIB:-$RT_0317/lib/libmarrow.so}"
+    if [[ -z "${MARROW_BLOOD:-}" && -x "$HOME/.blood/toolchains/v0.0.25/blood" ]]; then
+        export MARROW_BLOOD="$HOME/.blood/toolchains/v0.0.25/blood"
+        export BLOOD_TOOLCHAIN="${BLOOD_TOOLCHAIN:-0.0.25}"
+    fi
+else
+    MARROW_BIN="${MARROW_BIN:-marrow}"
+    export MARROW_SDK="${MARROW_SDK:-$HOME/.local/share/marrow/sdk}"
+    export MARROW_LIB="${MARROW_LIB:-$HOME/.local/share/marrow/lib/libmarrow.so}"
+fi
+
 export PATH="$HOME/.blood/bin:$HOME/.local/bin:$PATH"
 export BLOOD_CC="${BLOOD_CC:-$HOME/.local/bin/clang-blood}"
-export MARROW_LIB="${MARROW_LIB:-$HOME/.local/share/marrow/lib/libmarrow.so}"
+BLOOD_BIN="${MARROW_BLOOD:-blood}"
+
+echo "==> Toolchain: $("$MARROW_BIN" --version) | $("$BLOOD_BIN" --version)"
 
 TMP="$(mktemp -d "${TMPDIR:-/tmp}/chunk-turbo-verify.XXXXXX")"
 trap 'rm -rf "$TMP"' EXIT
 
 echo "==> 1. Marrow dependency DAG"
-marrow tree "$ROOT/mods"
+"$MARROW_BIN" tree "$ROOT/mods"
 
 echo "==> 2. Sandbox check & pack on chunk_turbo_lib"
-marrow check "$ROOT/mods/chunk_turbo_lib" --sandbox
-marrow pack "$ROOT/mods/chunk_turbo_lib" -o "$TMP/pack_lib" --json
+"$MARROW_BIN" check "$ROOT/mods/chunk_turbo_lib" --sandbox
+"$MARROW_BIN" pack "$ROOT/mods/chunk_turbo_lib" -o "$TMP/pack_lib" --json
 
 echo "==> 3. Staged Blood check & unit/SimHost tests (chunk_turbo_lib + chunk_turbo_mod)"
 WS="$TMP/ws"
 mkdir -p "$WS/mods"
-cp -R "$HOME/.local/share/marrow/sdk"/* "$WS/"
+cp -R "$MARROW_SDK"/* "$WS/"
 cp -R "$ROOT/mods/chunk_turbo_lib" "$WS/mods/chunk_turbo_lib"
 cp -R "$ROOT/mods/chunk_turbo_mod" "$WS/mods/chunk_turbo_mod"
 sed -i 's|unloaded: \["marrow.blood"\]|unloaded: ["mods/chunk_turbo_lib/marrow.blood"]|' "$WS/mods/chunk_turbo_lib/package.blood"
@@ -35,16 +55,17 @@ before = t[:idx].rstrip()
 if not before.endswith(","): before += ","
 p.write_text(before + '\n        "mods/chunk_turbo_lib",\n        "mods/chunk_turbo_mod"\n    ]\n}\n')
 PY
-(cd "$WS" && blood --no-color --db "$TMP/db" check chunk_turbo_lib && blood --no-color --db "$TMP/db" test chunk_turbo_lib)
-(cd "$WS" && blood --no-color --db "$TMP/db" check chunk_turbo_mod && blood --no-color --db "$TMP/db" test chunk_turbo_mod)
+(cd "$WS" && "$BLOOD_BIN" --no-color --db "$TMP/db" check chunk_turbo_lib && "$BLOOD_BIN" --no-color --db "$TMP/db" test chunk_turbo_lib)
+(cd "$WS" && "$BLOOD_BIN" --no-color --db "$TMP/db" check chunk_turbo_mod && "$BLOOD_BIN" --no-color --db "$TMP/db" test chunk_turbo_mod)
+"$MARROW_BIN" check "$WS" --strict-wiring
 
 echo "==> 4. Fuse & compile .clot (MC 26.4.1, --release)"
-marrow fuse "$ROOT/mods" -o "$TMP/chunk-turbo.clot" --mc 26.4.1 --compile --release --db "$TMP/fuse-db"
+"$MARROW_BIN" fuse "$ROOT/mods" -o "$TMP/chunk-turbo.clot" --mc 26.4.1 --compile --release --db "$TMP/fuse-db"
 
 echo "==> 5. Inspect .clot"
-marrow inspect "$TMP/chunk-turbo.clot"
+"$MARROW_BIN" inspect "$TMP/chunk-turbo.clot"
 
 echo "==> 6. Black-box fuzzing compiled .clot"
-marrow fuzz --clot "$TMP/chunk-turbo.clot" --dll "$MARROW_LIB" --runs 40 --steps 40 --fault-rate 0.1
+"$MARROW_BIN" fuzz --clot "$TMP/chunk-turbo.clot" --dll "$MARROW_LIB" --runs 40 --steps 40 --fault-rate 0.1
 
-echo "==> All Marrow & Blood verification gates passed (temp files auto-cleaned)."
+echo "==> All Marrow v0.3.17 & Blood verification gates passed (temp files auto-cleaned)."

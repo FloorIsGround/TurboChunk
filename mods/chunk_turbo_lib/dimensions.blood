@@ -247,7 +247,7 @@ pub fn preset_end_demo(seed: u64) -> worldgen.GenConfig {
 }
 
 /// Dimension 4: Subterranean ceiling world (`minecraft:overworld_caves`, `Y in -64..320`,
-/// `H=384`, `has_ceiling: true`) — vanilla's 4th built-in `dimension_type` and a dense
+/// `H=384`, `has_ceiling: true`): vanilla's 4th built-in `dimension_type` and a dense
 /// full-height ceiling+floor multi-cavern stress test (bedrock ceiling at `Y=315..319`,
 /// bedrock floor at `Y=-64..-60`, aquifers at `Y=0`, ceiling `StoneDepth { below: true }`
 /// rules, deep caves, and full-span ores).
