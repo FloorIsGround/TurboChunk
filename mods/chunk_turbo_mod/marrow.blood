@@ -9,7 +9,7 @@ Mod {
     sdk: "^0.3.17"
     side: .Server
     mc: ["26.4.1"]
-    caps: [.Gen, .WorldRead, .WorldWrite, .Save]
+    caps: [.Gen, .WorldRead, .WorldWrite, .Save, .Assets]
     hooks: [.Init, .Shutdown, .ServerTick, .ChunkNoise, .ChunkGen]
     terrain_preview: true
     has_services: true

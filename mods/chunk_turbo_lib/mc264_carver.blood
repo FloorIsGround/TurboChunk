@@ -1,0 +1,746 @@
+namespace chunk_turbo_lib
+
+// Exact Minecraft 26.4.1 `WorldCarver` + `CaveWorldCarver` + `CarvingMask` + value/height
+// providers (`UniformHeight`, `BiasedToBottomHeight`, `VeryBiasedToBottomHeight`,
+// `TrapezoidHeight`, `ConstantInt`, `UniformInt`, `BiasedToBottomInt`, `VeryBiasedToBottomInt`,
+// `ConstantFloat`, `UniformFloat`, `TrapezoidFloat`) matching `minecraft-26.4.1-client.jar`.
+
+// --- IntProvider ---
+pub const MC_INT_CONST: u8 = 0u8
+pub const MC_INT_UNIFORM: u8 = 1u8
+pub const MC_INT_BIASED: u8 = 2u8
+pub const MC_INT_VERY_BIASED: u8 = 3u8
+
+@derive(Copy, Eq)
+pub struct McIntProvider {
+    pub kind: u8
+    pub min_inc: i32
+    pub max_inc: i32
+}
+
+pub fn McIntProvider.sample(p: McIntProvider, mut rng: LegacyRng) -> i32 {
+    if p.kind == MC_INT_CONST { return p.min_inc }
+    let span: i32 = p.max_inc - p.min_inc + 1i32
+    if span <= 1i32 { return p.min_inc }
+    if p.kind == MC_INT_UNIFORM {
+        return p.min_inc + rng.next_int_bound(span)
+    }
+    if p.kind == MC_INT_BIASED {
+        let a: i32 = rng.next_int_bound(span) + 1i32
+        return p.min_inc + rng.next_int_bound(a)
+    }
+    // MC_INT_VERY_BIASED (`VeryBiasedToBottomInt`)
+    let a: i32 = rng.next_int_bound(span) + 1i32
+    let b: i32 = rng.next_int_bound(a) + 1i32
+    p.min_inc + rng.next_int_bound(b)
+}
+
+// --- FloatProvider ---
+pub const MC_FLOAT_CONST: u8 = 0u8
+pub const MC_FLOAT_UNIFORM: u8 = 1u8
+pub const MC_FLOAT_TRAPEZOID: u8 = 2u8
+
+@derive(Copy, Eq)
+pub struct McFloatProvider {
+    pub kind: u8
+    pub min_v: f32
+    pub max_v: f32
+    pub plateau: f32
+}
+
+pub fn McFloatProvider.sample(p: McFloatProvider, mut rng: LegacyRng) -> f32 {
+    if p.kind == MC_FLOAT_CONST { return p.min_v }
+    if p.kind == MC_FLOAT_UNIFORM {
+        return rng.next_float() * (p.max_v - p.min_v) + p.min_v
+    }
+    // MC_FLOAT_TRAPEZOID (`TrapezoidFloat`)
+    let range: f32 = p.max_v - p.min_v
+    let slope: f32 = (range - p.plateau) / 2.0f32
+    let base: f32 = range - slope
+    p.min_v + rng.next_float() * base + rng.next_float() * slope
+}
+
+// --- HeightProvider (pre-resolved against dimension `(min_y, height)`) ---
+pub const MC_HEIGHT_CONST: u8 = 0u8
+pub const MC_HEIGHT_UNIFORM: u8 = 1u8
+pub const MC_HEIGHT_BIASED: u8 = 2u8
+pub const MC_HEIGHT_VERY_BIASED: u8 = 3u8
+pub const MC_HEIGHT_TRAPEZOID: u8 = 4u8
+
+@derive(Copy, Eq)
+pub struct McHeightProvider {
+    pub kind: u8
+    pub min_y: i32
+    pub max_y: i32
+    pub extra: i32 // `inner` for biased / `plateau` for trapezoid
+}
+
+priv fn legacy_random_between_inc(mut rng: LegacyRng, lo: i32, hi: i32) -> i32 {
+    if lo >= hi { return lo }
+    rng.next_int_bound(hi - lo + 1i32) + lo
+}
+
+pub fn McHeightProvider.sample(p: McHeightProvider, mut rng: LegacyRng) -> i32 {
+    if p.kind == MC_HEIGHT_CONST { return p.min_y }
+    if p.kind == MC_HEIGHT_UNIFORM {
+        if p.min_y > p.max_y { return p.min_y }
+        return legacy_random_between_inc(mut rng, p.min_y, p.max_y)
+    }
+    if p.kind == MC_HEIGHT_BIASED {
+        let span: i32 = p.max_y - p.min_y - p.extra + 1i32
+        if span <= 0i32 { return p.min_y }
+        let r: i32 = rng.next_int_bound(span)
+        return rng.next_int_bound(r + p.extra) + p.min_y
+    }
+    if p.kind == MC_HEIGHT_VERY_BIASED {
+        let span: i32 = p.max_y - p.min_y - p.extra + 1i32
+        if span <= 0i32 { return p.min_y }
+        let r1: i32 = legacy_random_between_inc(mut rng, p.min_y + p.extra, p.max_y)
+        let r2: i32 = legacy_random_between_inc(mut rng, p.min_y, r1 - 1i32)
+        return legacy_random_between_inc(mut rng, p.min_y, r2 - 1i32 + p.extra)
+    }
+    // MC_HEIGHT_TRAPEZOID
+    if p.min_y > p.max_y { return p.min_y }
+    let range: i32 = p.max_y - p.min_y
+    if p.extra >= range {
+        return legacy_random_between_inc(mut rng, p.min_y, p.max_y)
+    }
+    let half: i32 = (range - p.extra) / 2i32
+    let rem: i32 = range - half
+    p.min_y + legacy_random_between_inc(mut rng, 0i32, rem) + legacy_random_between_inc(mut rng, 0i32, half)
+}
+
+// --- Carver JSON parsers ---
+
+priv fn parse_int_provider(doc: JsonDoc, idx: u32) -> Option<McIntProvider> {
+    if doc.kind(idx) == JSON_NUM {
+        let .Some(v) = doc.as_i32(idx) else { return .None }
+        return .Some(McIntProvider { kind: MC_INT_CONST, min_inc: v, max_inc: v })
+    }
+    if doc.kind(idx) != JSON_OBJ { return .None }
+    let .Some(ty) = doc.as_str(doc.obj_get(idx, "type") ?? 0u32) else { return .None }
+    if ty == "minecraft:constant" {
+        let .Some(v) = doc.as_i32(doc.obj_get(idx, "value") ?? 0u32) else { return .None }
+        return .Some(McIntProvider { kind: MC_INT_CONST, min_inc: v, max_inc: v })
+    }
+    let val_obj: u32 = doc.obj_get(idx, "value") ?? idx
+    let .Some(mn) = doc.as_i32(doc.obj_get(val_obj, "min_inclusive") ?? 0u32) else { return .None }
+    let .Some(mx) = doc.as_i32(doc.obj_get(val_obj, "max_inclusive") ?? 0u32) else { return .None }
+    if ty == "minecraft:uniform" {
+        return .Some(McIntProvider { kind: MC_INT_UNIFORM, min_inc: mn, max_inc: mx })
+    }
+    if ty == "minecraft:biased_to_bottom" {
+        return .Some(McIntProvider { kind: MC_INT_BIASED, min_inc: mn, max_inc: mx })
+    }
+    if ty == "minecraft:very_biased_to_bottom" {
+        return .Some(McIntProvider { kind: MC_INT_VERY_BIASED, min_inc: mn, max_inc: mx })
+    }
+    .None
+}
+
+priv fn parse_float_provider(doc: JsonDoc, idx: u32) -> Option<McFloatProvider> {
+    if doc.kind(idx) == JSON_NUM {
+        let .Some(v) = doc.as_f64(idx) else { return .None }
+        let fv: f32 = v.to_f32()
+        return .Some(McFloatProvider { kind: MC_FLOAT_CONST, min_v: fv, max_v: fv, plateau: 0.0f32 })
+    }
+    if doc.kind(idx) != JSON_OBJ { return .None }
+    let .Some(ty) = doc.as_str(doc.obj_get(idx, "type") ?? 0u32) else { return .None }
+    if ty == "minecraft:constant" {
+        let .Some(v) = doc.as_f64(doc.obj_get(idx, "value") ?? 0u32) else { return .None }
+        let fv: f32 = v.to_f32()
+        return .Some(McFloatProvider { kind: MC_FLOAT_CONST, min_v: fv, max_v: fv, plateau: 0.0f32 })
+    }
+    let val_obj: u32 = doc.obj_get(idx, "value") ?? idx
+    if ty == "minecraft:uniform" {
+        let .Some(mn) = doc.as_f64(doc.obj_get(val_obj, "min_inclusive") ?? 0u32) else { return .None }
+        let .Some(mx) = doc.as_f64(doc.obj_get(val_obj, "max_exclusive") ?? 0u32) else { return .None }
+        return .Some(McFloatProvider { kind: MC_FLOAT_UNIFORM, min_v: mn.to_f32(), max_v: mx.to_f32(), plateau: 0.0f32 })
+    }
+    if ty == "minecraft:trapezoid" {
+        let .Some(mn) = doc.as_f64(doc.obj_get(val_obj, "min") ?? 0u32) else { return .None }
+        let .Some(mx) = doc.as_f64(doc.obj_get(val_obj, "max") ?? 0u32) else { return .None }
+        let .Some(pl) = doc.as_f64(doc.obj_get(val_obj, "plateau") ?? 0u32) else { return .None }
+        return .Some(McFloatProvider { kind: MC_FLOAT_TRAPEZOID, min_v: mn.to_f32(), max_v: mx.to_f32(), plateau: pl.to_f32() })
+    }
+    .None
+}
+
+priv fn carver_resolve_anchor(doc: JsonDoc, idx: u32, min_y: i32, height: i32) -> Option<i32> {
+    if doc.kind(idx) == JSON_NUM { return doc.as_i32(idx) }
+    if doc.kind(idx) == JSON_OBJ {
+        if doc.obj_get(idx, "absolute") is .Some(v) { return doc.as_i32(v) }
+        if doc.obj_get(idx, "above_bottom") is .Some(v) {
+            let .Some(n) = doc.as_i32(v) else { return .None }
+            return .Some(min_y + n)
+        }
+        if doc.obj_get(idx, "below_top") is .Some(v) {
+            let .Some(n) = doc.as_i32(v) else { return .None }
+            return .Some(min_y + height - 1i32 - n)
+        }
+    }
+    .None
+}
+
+priv fn parse_height_provider(doc: JsonDoc, idx: u32, min_y: i32, height: i32) -> Option<McHeightProvider> {
+    if carver_resolve_anchor(doc, idx, min_y, height) is .Some(y) {
+        return .Some(McHeightProvider { kind: MC_HEIGHT_CONST, min_y: y, max_y: y, extra: 0i32 })
+    }
+    if doc.kind(idx) != JSON_OBJ { return .None }
+    let .Some(ty) = doc.as_str(doc.obj_get(idx, "type") ?? 0u32) else { return .None }
+    if ty == "minecraft:constant" {
+        let .Some(y) = carver_resolve_anchor(doc, doc.obj_get(idx, "value") ?? 0u32, min_y, height) else { return .None }
+        return .Some(McHeightProvider { kind: MC_HEIGHT_CONST, min_y: y, max_y: y, extra: 0i32 })
+    }
+    let .Some(mn) = carver_resolve_anchor(doc, doc.obj_get(idx, "min_inclusive") ?? 0u32, min_y, height) else { return .None }
+    let .Some(mx) = carver_resolve_anchor(doc, doc.obj_get(idx, "max_inclusive") ?? 0u32, min_y, height) else { return .None }
+    if ty == "minecraft:uniform" {
+        return .Some(McHeightProvider { kind: MC_HEIGHT_UNIFORM, min_y: mn, max_y: mx, extra: 0i32 })
+    }
+    if ty == "minecraft:biased_to_bottom" {
+        let inner: i32 = if doc.obj_get(idx, "inner") is .Some(ii) { doc.as_i32(ii) ?? 1i32 } else { 1i32 }
+        return .Some(McHeightProvider { kind: MC_HEIGHT_BIASED, min_y: mn, max_y: mx, extra: inner })
+    }
+    if ty == "minecraft:very_biased_to_bottom" {
+        let inner: i32 = if doc.obj_get(idx, "inner") is .Some(ii) { doc.as_i32(ii) ?? 1i32 } else { 1i32 }
+        return .Some(McHeightProvider { kind: MC_HEIGHT_VERY_BIASED, min_y: mn, max_y: mx, extra: inner })
+    }
+    if ty == "minecraft:trapezoid" {
+        let plat: i32 = if doc.obj_get(idx, "plateau") is .Some(pi) { doc.as_i32(pi) ?? 0i32 } else { 0i32 }
+        return .Some(McHeightProvider { kind: MC_HEIGHT_TRAPEZOID, min_y: mn, max_y: mx, extra: plat })
+    }
+    .None
+}
+
+pub const MC_CARVER_CAVE: u8 = 0u8
+pub const MC_CARVER_CANYON: u8 = 1u8
+
+/// Compiled Minecraft 26.4.1 `WorldCarver` (`CaveWorldCarver` or `CanyonWorldCarver`).
+@derive(Copy, Eq)
+pub struct Mc264Carver {
+    pub kind: u8
+    pub probability: f32
+    pub y: McHeightProvider
+    pub count: McIntProvider
+    pub thickness: McFloatProvider
+    pub weird_thickness_bias: bool
+    pub room_y_scale: McFloatProvider
+    pub horiz_radius_mul: McFloatProvider
+    pub vert_radius_mul: McFloatProvider
+    pub start_vert_radius_mul: McFloatProvider
+    pub floor_level: McFloatProvider
+    // Canyon-specific fields (`CanyonWorldCarver` + `CanyonWorldCarver$Shape`)
+    pub vertical_rotation: McFloatProvider
+    pub canyon_y_scale: McFloatProvider
+    pub canyon_distance_factor: McFloatProvider
+    pub canyon_horiz_radius_factor: McFloatProvider
+    pub canyon_vert_default_factor: f32
+    pub canyon_vert_center_factor: f32
+    pub canyon_width_smoothness: i32
+}
+
+priv fn dummy_float_provider() -> McFloatProvider {
+    McFloatProvider { kind: MC_FLOAT_CONST, min_v: 1.0f32, max_v: 1.0f32, plateau: 0.0f32 }
+}
+
+priv fn dummy_int_provider() -> McIntProvider {
+    McIntProvider { kind: MC_INT_CONST, min_inc: 0i32, max_inc: 0i32 }
+}
+
+/// Parses a `data/<ns>/worldgen/carver/<id>.json` file into `Mc264Carver`.
+pub fn parse_mc264_carver_json(raw: [u8], min_y: i32, height: i32) -> Option<Mc264Carver> {
+    let .Some(doc) = JsonDoc.parse(raw) else { return .None }
+    let root: u32 = doc.root
+    if doc.kind(root) != JSON_OBJ { return .None }
+    let .Some(ty) = doc.as_str(doc.obj_get(root, "type") ?? 0u32) else { return .None }
+    let .Some(prob_f) = doc.as_f64(doc.obj_get(root, "probability") ?? 0u32) else { return .None }
+    let .Some(y_p) = parse_height_provider(doc, doc.obj_get(root, "y") ?? 0u32, min_y, height) else { return .None }
+
+    if ty == "minecraft:cave" {
+        let .Some(cnt_p) = parse_int_provider(doc, doc.obj_get(root, "count") ?? 0u32) else { return .None }
+        let .Some(th_p) = parse_float_provider(doc, doc.obj_get(root, "thickness") ?? 0u32) else { return .None }
+        let weird_bias: bool = if doc.obj_get(root, "weird_thickness_bias") is .Some(wb) {
+            doc.as_bool(wb) ?? false
+        } else {
+            false
+        }
+        let .Some(ry_p) = parse_float_provider(doc, doc.obj_get(root, "room_vertical_radius_multiplier") ?? 0u32) else { return .None }
+        let .Some(hr_p) = parse_float_provider(doc, doc.obj_get(root, "horizontal_radius_multiplier") ?? 0u32) else { return .None }
+        let .Some(vr_p) = parse_float_provider(doc, doc.obj_get(root, "vertical_radius_multiplier") ?? 0u32) else { return .None }
+        let sv_p: McFloatProvider = if doc.obj_get(root, "start_vertical_radius_multiplier") is .Some(sv_i) {
+            let .Some(p) = parse_float_provider(doc, sv_i) else { return .None }
+            p
+        } else {
+            dummy_float_provider()
+        }
+        let .Some(fl_p) = parse_float_provider(doc, doc.obj_get(root, "floor_level") ?? 0u32) else { return .None }
+        return .Some(Mc264Carver {
+            kind: MC_CARVER_CAVE,
+            probability: prob_f.to_f32(),
+            y: y_p,
+            count: cnt_p,
+            thickness: th_p,
+            weird_thickness_bias: weird_bias,
+            room_y_scale: ry_p,
+            horiz_radius_mul: hr_p,
+            vert_radius_mul: vr_p,
+            start_vert_radius_mul: sv_p,
+            floor_level: fl_p,
+            vertical_rotation: dummy_float_provider(),
+            canyon_y_scale: dummy_float_provider(),
+            canyon_distance_factor: dummy_float_provider(),
+            canyon_horiz_radius_factor: dummy_float_provider(),
+            canyon_vert_default_factor: 1.0f32,
+            canyon_vert_center_factor: 0.0f32,
+            canyon_width_smoothness: 3i32,
+        })
+    }
+
+    if ty == "minecraft:canyon" {
+        let .Some(vr_p) = parse_float_provider(doc, doc.obj_get(root, "vertical_rotation") ?? 0u32) else { return .None }
+        let .Some(sh_i) = doc.obj_get(root, "shape") else { return .None }
+        if doc.kind(sh_i) != JSON_OBJ { return .None }
+        let .Some(ys_p) = parse_float_provider(doc, doc.obj_get(sh_i, "y_scale") ?? 0u32) else { return .None }
+        let .Some(df_p) = parse_float_provider(doc, doc.obj_get(sh_i, "distance_factor") ?? 0u32) else { return .None }
+        let .Some(th_p) = parse_float_provider(doc, doc.obj_get(sh_i, "thickness") ?? 0u32) else { return .None }
+        let .Some(hr_p) = parse_float_provider(doc, doc.obj_get(sh_i, "horizontal_radius_factor") ?? 0u32) else { return .None }
+        let .Some(vdf) = doc.as_f64(doc.obj_get(sh_i, "vertical_radius_default_factor") ?? 0u32) else { return .None }
+        let .Some(vcf) = doc.as_f64(doc.obj_get(sh_i, "vertical_radius_center_factor") ?? 0u32) else { return .None }
+        let .Some(ws) = doc.as_i32(doc.obj_get(sh_i, "width_smoothness") ?? 0u32) else { return .None }
+        return .Some(Mc264Carver {
+            kind: MC_CARVER_CANYON,
+            probability: prob_f.to_f32(),
+            y: y_p,
+            count: dummy_int_provider(),
+            thickness: th_p,
+            weird_thickness_bias: false,
+            room_y_scale: dummy_float_provider(),
+            horiz_radius_mul: dummy_float_provider(),
+            vert_radius_mul: dummy_float_provider(),
+            start_vert_radius_mul: dummy_float_provider(),
+            floor_level: dummy_float_provider(),
+            vertical_rotation: vr_p,
+            canyon_y_scale: ys_p,
+            canyon_distance_factor: df_p,
+            canyon_horiz_radius_factor: hr_p,
+            canyon_vert_default_factor: vdf.to_f32(),
+            canyon_vert_center_factor: vcf.to_f32(),
+            canyon_width_smoothness: ws,
+        })
+    }
+
+    .None
+}
+
+/// Reusable `16 x mask_h x 16` bitset matching `net.minecraft.world.level.chunk.CarvingMask`.
+pub struct Mc264CarvingMask {
+    pub min_y: i32
+    pub max_y: i32
+    pub height: i32
+    pub any_carved: bool
+    pub bits: Vec<u64>
+}
+
+pub fn Mc264CarvingMask.new() -> Mc264CarvingMask {
+    Mc264CarvingMask {
+        min_y: 0i32,
+        max_y: -1i32,
+        height: 0i32,
+        any_carved: false,
+        bits: Vec.new<u64>(),
+    }
+}
+
+pub fn Mc264CarvingMask.reset(mut m: Mc264CarvingMask, min_y: i32, max_y: i32) {
+    m.min_y = min_y
+    m.max_y = max_y
+    m.height = if max_y >= min_y { max_y - min_y + 1i32 } else { 0i32 }
+    m.any_carved = false
+    let total_bits: u64 = 256u64 * m.height.to_u64()
+    let words: u64 = (total_bits + 63u64) / 64u64
+    while m.bits.len() < words {
+        m.bits.push(0u64)
+    }
+    let i: u64 = 0u64
+    while i < words {
+        m.bits[i] = 0u64
+        i += 1u64
+    }
+}
+
+@inline(always)
+pub fn Mc264CarvingMask.set(mut m: Mc264CarvingMask, lx: i32, y: i32, lz: i32) {
+    let bit: u64 = ((lx << 4i32) + lz).to_u64() * m.height.to_u64() + (y - m.min_y).to_u64()
+    m.bits[bit >> 6u64] = m.bits[bit >> 6u64] | (1u64 << (bit & 63u64))
+    m.any_carved = true
+}
+
+@inline(always)
+pub fn Mc264CarvingMask.is_carved(m: Mc264CarvingMask, lx: i32, y: i32, lz: i32) -> bool {
+    if !m.any_carved || y < m.min_y || y > m.max_y {
+        return false
+    }
+    let bit: u64 = ((lx << 4i32) + lz).to_u64() * m.height.to_u64() + (y - m.min_y).to_u64()
+    (m.bits[bit >> 6u64] & (1u64 << (bit & 63u64))) != 0u64
+}
+
+// --- Exact `WorldCarver.canReach` & `WorldCarver.carveEllipsoid` ---
+
+@inline(always)
+priv fn carver_can_reach(target_cx: i32, target_cz: i32, x: f64, z: f64, step: i32, dist: i32, width: f32) -> bool {
+    let mid_x: f64 = (target_cx * 16i32 + 8i32).to_f64()
+    let mid_z: f64 = (target_cz * 16i32 + 8i32).to_f64()
+    let dx: f64 = x - mid_x
+    let dz: f64 = z - mid_z
+    let rem: f64 = (dist - step).to_f64()
+    let max_d: f64 = (width + 2.0f32 + 16.0f32).to_f64()
+    dx * dx + dz * dz - rem * rem <= max_d * max_d
+}
+
+priv fn carver_carve_ellipsoid(
+    target_cx: i32,
+    target_cz: i32,
+    x: f64,
+    y: f64,
+    z: f64,
+    h_rad: f64,
+    v_rad: f64,
+    floor_lvl: f64,
+    mut mask: Mc264CarvingMask,
+) {
+    let mid_x: f64 = (target_cx * 16i32 + 8i32).to_f64()
+    let mid_z: f64 = (target_cz * 16i32 + 8i32).to_f64()
+    let max_reach: f64 = 16.0f64 + h_rad * 2.0f64
+    if std.f64.abs(x - mid_x) > max_reach || std.f64.abs(z - mid_z) > max_reach {
+        return
+    }
+    let min_bx: i32 = target_cx * 16i32
+    let min_bz: i32 = target_cz * 16i32
+    let lx0_raw: i32 = mc_floor_f64(x - h_rad) - min_bx - 1i32
+    let lx1_raw: i32 = mc_floor_f64(x + h_rad) - min_bx
+    let ly0_raw: i32 = mc_floor_f64(y - v_rad) - 1i32
+    let ly1_raw: i32 = mc_floor_f64(y + v_rad) + 1i32
+    let lz0_raw: i32 = mc_floor_f64(z - h_rad) - min_bz - 1i32
+    let lz1_raw: i32 = mc_floor_f64(z + h_rad) - min_bz
+
+    let lx0: i32 = if lx0_raw < 0i32 { 0i32 } else { lx0_raw }
+    let lx1: i32 = if lx1_raw > 15i32 { 15i32 } else { lx1_raw }
+    let ly0: i32 = if ly0_raw < mask.min_y { mask.min_y } else { ly0_raw }
+    let ly1: i32 = if ly1_raw > mask.max_y { mask.max_y } else { ly1_raw }
+    let lz0: i32 = if lz0_raw < 0i32 { 0i32 } else { lz0_raw }
+    let lz1: i32 = if lz1_raw > 15i32 { 15i32 } else { lz1_raw }
+
+    let lx: i32 = lx0
+    while lx <= lx1 {
+        let wx: i32 = min_bx + lx
+        let dx: f64 = (wx.to_f64() + 0.5f64 - x) / h_rad
+        let dx2: f64 = dx * dx
+        let lz: i32 = lz0
+        while lz <= lz1 {
+            let wz: i32 = min_bz + lz
+            let dz: f64 = (wz.to_f64() + 0.5f64 - z) / h_rad
+            let h2: f64 = dx2 + dz * dz
+            if h2 < 1.0f64 {
+                let wy: i32 = ly1
+                while wy > ly0 {
+                    let dy: f64 = (wy.to_f64() - 0.5f64 - y) / v_rad
+                    if dy > floor_lvl && (h2 + dy * dy < 1.0f64) {
+                        mask.set(lx, wy, lz)
+                    }
+                    wy -= 1i32
+                }
+            }
+            lz += 1i32
+        }
+        lx += 1i32
+    }
+}
+
+priv fn cave_create_tunnel(
+    target_cx: i32,
+    target_cz: i32,
+    seed: u64,
+    x_in: f64,
+    y_in: f64,
+    z_in: f64,
+    h_mul: f64,
+    v_mul: f64,
+    thickness: f32,
+    yaw_in: f32,
+    pitch_in: f32,
+    first_step: i32,
+    dist: i32,
+    y_scale: f64,
+    floor_lvl: f64,
+    mut mask: Mc264CarvingMask,
+) {
+    let rng: LegacyRng = LegacyRng.new(seed)
+    let split_step: i32 = rng.next_int_bound(dist / 2i32) + dist / 4i32
+    let steep: bool = rng.next_int_bound(6i32) == 0i32
+    let yaw_delta: f32 = 0.0f32
+    let pitch_delta: f32 = 0.0f32
+    let x: f64 = x_in
+    let y: f64 = y_in
+    let z: f64 = z_in
+    let yaw: f32 = yaw_in
+    let pitch: f32 = pitch_in
+
+    let step: i32 = first_step
+    while step < dist {
+        let h_rad: f64 = 1.5f64 + (mc_mth_sin((3.1415927f32 * step.to_f32() / dist.to_f32()).to_f64()) * thickness).to_f64()
+        let v_rad: f64 = h_rad * y_scale
+        let cos_p: f32 = mc_mth_cos(pitch.to_f64())
+        x += (mc_mth_cos(yaw.to_f64()) * cos_p).to_f64()
+        y += mc_mth_sin(pitch.to_f64()).to_f64()
+        z += (mc_mth_sin(yaw.to_f64()) * cos_p).to_f64()
+
+        pitch = pitch * (if steep { 0.92f32 } else { 0.7f32 })
+        pitch = pitch + pitch_delta * 0.1f32
+        yaw = yaw + yaw_delta * 0.1f32
+        pitch_delta = pitch_delta * 0.9f32
+        yaw_delta = yaw_delta * 0.75f32
+        let p_a: f32 = rng.next_float()
+        let p_b: f32 = rng.next_float()
+        let p_c: f32 = rng.next_float()
+        pitch_delta = pitch_delta + (p_a - p_b) * p_c * 2.0f32
+        let y_a: f32 = rng.next_float()
+        let y_b: f32 = rng.next_float()
+        let y_c: f32 = rng.next_float()
+        yaw_delta = yaw_delta + (y_a - y_b) * y_c * 4.0f32
+
+        if step == split_step && thickness > 1.0f32 {
+            let s1: u64 = rng.next_long()
+            let t1: f32 = rng.next_float() * 0.5f32 + 0.5f32
+            cave_create_tunnel(
+                target_cx, target_cz, s1, x, y, z, h_mul, v_mul,
+                t1, yaw - 1.5707964f32, pitch / 3.0f32,
+                step, dist, 1.0f64, floor_lvl, mut mask,
+            )
+            let s2: u64 = rng.next_long()
+            let t2: f32 = rng.next_float() * 0.5f32 + 0.5f32
+            cave_create_tunnel(
+                target_cx, target_cz, s2, x, y, z, h_mul, v_mul,
+                t2, yaw + 1.5707964f32, pitch / 3.0f32,
+                step, dist, 1.0f64, floor_lvl, mut mask,
+            )
+            return
+        }
+
+        if rng.next_int_bound(4i32) != 0i32 {
+            if !carver_can_reach(target_cx, target_cz, x, z, step, dist, thickness) {
+                return
+            }
+            carver_carve_ellipsoid(target_cx, target_cz, x, y, z, h_rad * h_mul, v_rad * v_mul, floor_lvl, mut mask)
+        }
+        step += 1i32
+    }
+}
+
+priv fn carver_carve_ellipsoid_canyon(
+    target_cx: i32,
+    target_cz: i32,
+    dim_min_y: i32,
+    x: f64,
+    y: f64,
+    z: f64,
+    h_rad: f64,
+    v_rad: f64,
+    width_factors: [f32],
+    mut mask: Mc264CarvingMask,
+) {
+    let mid_x: f64 = (target_cx * 16i32 + 8i32).to_f64()
+    let mid_z: f64 = (target_cz * 16i32 + 8i32).to_f64()
+    let max_reach: f64 = 16.0f64 + h_rad * 2.0f64
+    if std.f64.abs(x - mid_x) > max_reach || std.f64.abs(z - mid_z) > max_reach {
+        return
+    }
+    let min_bx: i32 = target_cx * 16i32
+    let min_bz: i32 = target_cz * 16i32
+    let lx0_raw: i32 = mc_floor_f64(x - h_rad) - min_bx - 1i32
+    let lx1_raw: i32 = mc_floor_f64(x + h_rad) - min_bx
+    let ly0_raw: i32 = mc_floor_f64(y - v_rad) - 1i32
+    let ly1_raw: i32 = mc_floor_f64(y + v_rad) + 1i32
+    let lz0_raw: i32 = mc_floor_f64(z - h_rad) - min_bz - 1i32
+    let lz1_raw: i32 = mc_floor_f64(z + h_rad) - min_bz
+
+    let lx0: i32 = if lx0_raw < 0i32 { 0i32 } else { lx0_raw }
+    let lx1: i32 = if lx1_raw > 15i32 { 15i32 } else { lx1_raw }
+    let ly0: i32 = if ly0_raw < mask.min_y { mask.min_y } else { ly0_raw }
+    let ly1: i32 = if ly1_raw > mask.max_y { mask.max_y } else { ly1_raw }
+    let lz0: i32 = if lz0_raw < 0i32 { 0i32 } else { lz0_raw }
+    let lz1: i32 = if lz1_raw > 15i32 { 15i32 } else { lz1_raw }
+
+    let wf_len: i32 = width_factors.len().to_i32()
+    let lx: i32 = lx0
+    while lx <= lx1 {
+        let wx: i32 = min_bx + lx
+        let dx: f64 = (wx.to_f64() + 0.5f64 - x) / h_rad
+        let dx2: f64 = dx * dx
+        let lz: i32 = lz0
+        while lz <= lz1 {
+            let wz: i32 = min_bz + lz
+            let dz: f64 = (wz.to_f64() + 0.5f64 - z) / h_rad
+            let h2: f64 = dx2 + dz * dz
+            if h2 < 1.0f64 {
+                let wy: i32 = ly1
+                while wy > ly0 {
+                    let wf_idx: i32 = wy - dim_min_y - 1i32
+                    if wf_idx >= 0i32 && wf_idx < wf_len {
+                        let dy: f64 = (wy.to_f64() - 0.5f64 - y) / v_rad
+                        if h2 * width_factors[wf_idx.to_u64()].to_f64() + (dy * dy) / 6.0f64 < 1.0f64 {
+                            mask.set(lx, wy, lz)
+                        }
+                    }
+                    wy -= 1i32
+                }
+            }
+            lz += 1i32
+        }
+        lx += 1i32
+    }
+}
+
+priv fn canyon_carve_run(
+    carver: Mc264Carver,
+    dim_min_y: i32,
+    dim_height: i32,
+    mut rng: LegacyRng,
+    target_cx: i32,
+    target_cz: i32,
+    start_cx: i32,
+    start_cz: i32,
+    mut mask: Mc264CarvingMask,
+) {
+    let max_dist: i32 = (4i32 * 2i32 - 1i32) * 16i32 // 112
+    let sx: f64 = (start_cx * 16i32 + rng.next_int_bound(16i32)).to_f64()
+    let sy: f64 = carver.y.sample(mut rng).to_f64()
+    let sz: f64 = (start_cz * 16i32 + rng.next_int_bound(16i32)).to_f64()
+    let yaw: f32 = rng.next_float() * 6.2831855f32
+    let pitch: f32 = carver.vertical_rotation.sample(mut rng)
+    let y_scale: f64 = carver.canyon_y_scale.sample(mut rng).to_f64()
+    let thickness: f32 = carver.thickness.sample(mut rng)
+    let dist: i32 = (max_dist.to_f32() * carver.canyon_distance_factor.sample(mut rng)).to_i32()
+    let c_seed: u64 = rng.next_long()
+
+    let rng2: LegacyRng = LegacyRng.new(c_seed)
+    let h_u: u64 = if dim_height.to_u64() <= 512u64 { dim_height.to_u64() } else { 512u64 }
+    let wf: [f32; 512] = [1.0f32; 512]
+    let f_cur: f32 = 1.0f32
+    let wi: u64 = 0u64
+    while wi < h_u {
+        if wi == 0u64 || rng2.next_int_bound(carver.canyon_width_smoothness) == 0i32 {
+            let ra: f32 = rng2.next_float()
+            let rb: f32 = rng2.next_float()
+            f_cur = 1.0f32 + ra * rb
+        }
+        wf[wi] = f_cur * f_cur
+        wi += 1u64
+    }
+
+    let x: f64 = sx
+    let y: f64 = sy
+    let z: f64 = sz
+    let yaw_delta: f32 = 0.0f32
+    let pitch_delta: f32 = 0.0f32
+    let step: i32 = 0i32
+    while step < dist {
+        let h_rad: f64 = 1.5f64 + (mc_mth_sin((step.to_f32() * 3.1415927f32 / dist.to_f32()).to_f64()) * thickness).to_f64()
+        let v_rad: f64 = h_rad * y_scale
+        h_rad *= carver.canyon_horiz_radius_factor.sample(mut rng2).to_f64()
+        let f_cent: f32 = 1.0f32 - std.f32.abs(0.5f32 - step.to_f32() / dist.to_f32()) * 2.0f32
+        let f_vmul: f32 = carver.canyon_vert_default_factor + carver.canyon_vert_center_factor * f_cent
+        let r_bet: f32 = rng2.next_float() * (1.0f32 - 0.75f32) + 0.75f32
+        v_rad = f_vmul.to_f64() * v_rad * r_bet.to_f64()
+
+        let cos_p: f32 = mc_mth_cos(pitch.to_f64())
+        let sin_p: f32 = mc_mth_sin(pitch.to_f64())
+        x += (mc_mth_cos(yaw.to_f64()) * cos_p).to_f64()
+        y += sin_p.to_f64()
+        z += (mc_mth_sin(yaw.to_f64()) * cos_p).to_f64()
+
+        pitch = pitch * 0.7f32
+        pitch = pitch + pitch_delta * 0.05f32
+        yaw = yaw + yaw_delta * 0.05f32
+        pitch_delta = pitch_delta * 0.8f32
+        yaw_delta = yaw_delta * 0.5f32
+        let p_a: f32 = rng2.next_float()
+        let p_b: f32 = rng2.next_float()
+        let p_c: f32 = rng2.next_float()
+        pitch_delta = pitch_delta + (p_a - p_b) * p_c * 2.0f32
+        let y_a: f32 = rng2.next_float()
+        let y_b: f32 = rng2.next_float()
+        let y_c: f32 = rng2.next_float()
+        yaw_delta = yaw_delta + (y_a - y_b) * y_c * 4.0f32
+
+        if rng2.next_int_bound(4i32) != 0i32 {
+            if !carver_can_reach(target_cx, target_cz, x, z, step, dist, thickness) {
+                return
+            }
+            carver_carve_ellipsoid_canyon(target_cx, target_cz, dim_min_y, x, y, z, h_rad, v_rad, wf, mut mask)
+        }
+        step += 1i32
+    }
+}
+
+/// Exact `WorldCarver.carve(...)` (`CaveWorldCarver` or `CanyonWorldCarver`) for a single start chunk.
+pub fn mc264_carver_run(
+    carver: Mc264Carver,
+    dim_min_y: i32,
+    dim_height: i32,
+    mut rng: LegacyRng,
+    target_cx: i32,
+    target_cz: i32,
+    start_cx: i32,
+    start_cz: i32,
+    mut mask: Mc264CarvingMask,
+) {
+    if carver.kind == MC_CARVER_CANYON {
+        canyon_carve_run(carver, dim_min_y, dim_height, mut rng, target_cx, target_cz, start_cx, start_cz, mut mask)
+        return
+    }
+    let max_dist: i32 = (4i32 * 2i32 - 1i32) * 16i32 // SectionPos.sectionToBlockCoord(getRange()*2 - 1) = 112
+    let cave_count: i32 = carver.count.sample(mut rng)
+    let start_bx0: i32 = start_cx * 16i32
+    let start_bz0: i32 = start_cz * 16i32
+
+    let ci: i32 = 0i32
+    while ci < cave_count {
+        let sx: f64 = (start_bx0 + rng.next_int_bound(16i32)).to_f64()
+        let sy: f64 = carver.y.sample(mut rng).to_f64()
+        let sz: f64 = (start_bz0 + rng.next_int_bound(16i32)).to_f64()
+        let h_mul: f64 = carver.horiz_radius_mul.sample(mut rng).to_f64()
+        let v_mul: f64 = carver.vert_radius_mul.sample(mut rng).to_f64()
+        let sv_mul: f64 = carver.start_vert_radius_mul.sample(mut rng).to_f64()
+        let floor_lvl: f64 = carver.floor_level.sample(mut rng).to_f64()
+
+        let tunnels: i32 = 1i32
+        if rng.next_int_bound(4i32) == 0i32 {
+            let room_ym: f64 = carver.room_y_scale.sample(mut rng).to_f64()
+            let room_w: f32 = 1.0f32 + rng.next_float() * 6.0f32
+            let r_hr: f64 = 1.5f64 + (mc_mth_sin(1.5707963705062866f64) * room_w).to_f64()
+            let r_vr: f64 = r_hr * room_ym
+            carver_carve_ellipsoid(target_cx, target_cz, sx + 1.0f64, sy, sz, r_hr, r_vr, floor_lvl, mut mask)
+            tunnels += rng.next_int_bound(4i32)
+        }
+
+        let ti: i32 = 0i32
+        while ti < tunnels {
+            let yaw: f32 = rng.next_float() * 6.2831855f32
+            let pitch: f32 = (rng.next_float() - 0.5f32) / 4.0f32
+            let thick: f32 = carver.thickness.sample(mut rng)
+            if carver.weird_thickness_bias && rng.next_int_bound(10i32) == 0i32 {
+                let fa: f32 = rng.next_float()
+                let fb: f32 = rng.next_float()
+                thick = thick * (fa * fb * 3.0f32 + 1.0f32)
+            }
+            let dist: i32 = max_dist - rng.next_int_bound(max_dist / 4i32)
+            let t_seed: u64 = rng.next_long()
+            cave_create_tunnel(
+                target_cx, target_cz, t_seed, sx, sy, sz, h_mul, v_mul,
+                thick, yaw, pitch, 0i32, dist, sv_mul, floor_lvl, mut mask,
+            )
+            ti += 1i32
+        }
+        ci += 1i32
+    }
+}

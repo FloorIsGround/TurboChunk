@@ -880,3 +880,518 @@ pub fn mc264_end_outer_islands_grid(
         ix += 1u64
     }
 }
+
+// ============================================================================
+// Exact Minecraft 26.4.1 `NormalNoise` + `NoiseStack` + `LegacyFbmInitializer`
+// + `Mth.sin` / `Mth.cos` (65536-entry quantized trig)
+// ============================================================================
+
+pub const MC_NORM_ENABLED: u8 = 0u8
+pub const MC_NORM_DISABLED: u8 = 1u8
+pub const MC_NORM_LEGACY: u8 = 2u8
+
+priv const MC_NORMAL_INPUT_FACTOR: f64 = 1.0181268882175227f64
+priv const MC_NORMAL_TARGET_DEV: f64 = 0.2702247831245211f64
+priv const MC_SIN_SCALE: f64 = 10430.378350470453f64 // 65536.0 / (2 * PI)
+
+/// Exact `Mth.sin(double)` matching `Mth.SIN[65536]` bit-for-bit.
+@inline(always)
+@overflow(wrap)
+pub fn mc_mth_sin(a: f64) -> f32 {
+    if a >= 0.0f64 {
+        let idx: u64 = (a * MC_SIN_SCALE + 0.5f64).to_i64().to_u64() & 65535u64
+        mc_mth_sin_idx(idx)
+    } else {
+        let idx: u64 = ((-a) * MC_SIN_SCALE + 0.5f64).to_i64().to_u64() & 65535u64
+        -mc_mth_sin_idx(idx)
+    }
+}
+
+/// Exact `Mth.cos(double)` matching `Mth.SIN[65536]` bit-for-bit.
+@inline(always)
+@overflow(wrap)
+pub fn mc_mth_cos(a: f64) -> f32 {
+    let mag: f64 = if a >= 0.0f64 { a } else { -a }
+    let idx: u64 = (mag * MC_SIN_SCALE + 16384.0f64 + 0.5f64).to_i64().to_u64() & 65535u64
+    mc_mth_sin_idx(idx)
+}
+
+@inline(always)
+priv fn mc_mth_sin_idx(idx: u64) -> f32 {
+    if idx == 0u64 || idx == 32768u64 { return 0.0f32 }
+    if idx == 16384u64 { return 1.0f32 }
+    if idx == 49152u64 { return -1.0f32 }
+    std.f64.sin(idx.to_f64() / MC_SIN_SCALE).to_f32()
+}
+
+/// Parsed `NormalNoise$Parameters` (`data/<ns>/worldgen/noise/<id>.json`).
+pub struct McNormalNoiseParams {
+    pub base_octave: i32
+    pub base_amplitude: f64
+    pub octave_count: i32
+    pub normalize: u8
+    pub amplitude_modifiers: Vec<f64>
+}
+
+pub fn McNormalNoiseParams.simple(base_octave: i32, base_amplitude: f64, octave_count: i32) -> McNormalNoiseParams {
+    McNormalNoiseParams {
+        base_octave: base_octave,
+        base_amplitude: base_amplitude,
+        octave_count: octave_count,
+        normalize: MC_NORM_ENABLED,
+        amplitude_modifiers: Vec.new<f64>(),
+    }
+}
+
+/// Parses a Minecraft 26.4.1 `worldgen/noise/*.json` document into `McNormalNoiseParams`.
+pub fn parse_normal_noise_json(raw: [u8]) -> Option<McNormalNoiseParams> {
+    let .Some(doc) = JsonDoc.parse(raw) else { return .None }
+    if doc.kind(doc.root) != JSON_OBJ { return .None }
+    let .Some(bo_i) = doc.obj_get(doc.root, "base_octave") else { return .None }
+    let .Some(base_octave) = doc.as_i32(bo_i) else { return .None }
+    let octave_count: i32 = if doc.obj_get(doc.root, "octave_count") is .Some(oc_i) {
+        let .Some(oc) = doc.as_i32(oc_i) else { return .None }
+        oc
+    } else {
+        1i32
+    }
+    if octave_count <= 0i32 || octave_count > 32i32 { return .None }
+    let base_amplitude: f64 = if doc.obj_get(doc.root, "base_amplitude") is .Some(ba_i) {
+        doc.as_f64(ba_i) ?? 1.0f64
+    } else {
+        1.0f64
+    }
+    let norm: u8 = if doc.obj_get(doc.root, "normalize") is .Some(ni) {
+        let .Some(ns) = doc.as_str(ni) else { return .None }
+        if ns == "enabled" { MC_NORM_ENABLED }
+        else if ns == "disabled" { MC_NORM_DISABLED }
+        else if ns == "legacy" { MC_NORM_LEGACY }
+        else { return .None }
+    } else {
+        MC_NORM_ENABLED
+    }
+    let mods: Vec<f64> = Vec.new<f64>()
+    if doc.obj_get(doc.root, "amplitude_modifiers") is .Some(mi) {
+        if doc.kind(mi) != JSON_ARR { return .None }
+        let alen: u32 = doc.arr_len(mi)
+        let k: u32 = 0u32
+        while k < alen {
+            let .Some(elem) = doc.arr_get(mi, k) else { return .None }
+            let .Some(v) = doc.as_f64(elem) else { return .None }
+            mods.push(v)
+            k += 1u32
+        }
+    }
+    .Some(McNormalNoiseParams {
+        base_octave: base_octave,
+        base_amplitude: base_amplitude,
+        octave_count: octave_count,
+        normalize: norm,
+        amplitude_modifiers: move mods,
+    })
+}
+
+priv fn normal_amp_mod(params: McNormalNoiseParams, idx: u64) -> f64 {
+    if params.amplitude_modifiers.len() == 0u64 {
+        1.0f64
+    } else if idx < params.amplitude_modifiers.len() {
+        params.amplitude_modifiers[idx]
+    } else {
+        0.0f64
+    }
+}
+
+priv fn normal_compute_norm_factor(params: McNormalNoiseParams) -> f64 {
+    let n: i32 = params.octave_count
+    let amp: f64 = params.base_amplitude
+    if params.normalize != MC_NORM_DISABLED {
+        amp *= std.f64.pow(0.5f64, (-(n - 1i32)).to_f64()) / (std.f64.pow(0.5f64, (-n).to_f64()) - 1.0f64)
+    }
+    let sum_abs: f64 = 0.0f64
+    let sum_sq: f64 = 0.0f64
+    let min_nz: i32 = 2_147_483_647i32
+    let max_nz: i32 = -2_147_483_648i32
+    let k: i32 = 0i32
+    while k < n {
+        let m: f64 = normal_amp_mod(params, k.to_u64())
+        if m != 0.0f64 {
+            let oa: f64 = std.f64.abs(amp * m)
+            sum_abs += oa
+            let d: f64 = MC_NORMAL_TARGET_DEV * oa
+            sum_sq += d * d
+            if k < min_nz { min_nz = k }
+            if k > max_nz { max_nz = k }
+        }
+        amp *= 0.5f64
+        k += 1i32
+    }
+    let dev: f64 = std.f64.sqrt(sum_sq)
+    let norm: f64 = if dev == 0.0f64 {
+        0.0f64
+    } else {
+        (sum_abs * 0.3333333333333333f64) / (dev * std.f64.sqrt(2.0f64))
+    }
+    if params.normalize == MC_NORM_LEGACY && norm != 0.0f64 {
+        let span: i32 = max_nz - min_nz
+        let parity_dev: f64 = 0.1f64 * (1.0f64 + 1.0f64 / (span + 1i32).to_f64())
+        return (params.base_amplitude * 0.5f64 * 0.3333333333333333f64) / parity_dev
+    }
+    norm
+}
+
+/// Exact Minecraft 26.4.1 `NoiseStack` (array of non-smeared Perlin layers summed in FP32).
+pub struct McNoiseStack {
+    pub layers: Vec<McSmearedPerlin>
+}
+
+pub fn McNoiseStack.empty() -> McNoiseStack {
+    McNoiseStack { layers: Vec.new<McSmearedPerlin>() }
+}
+
+/// Exact `NormalNoise.create(RandomSource)`.
+pub fn McNoiseStack.from_normal_noise(params: McNormalNoiseParams, mut rng: McRng) -> McNoiseStack {
+    let norm_factor: f64 = normal_compute_norm_factor(params)
+    let n: i32 = params.octave_count
+    let freq: f64 = std.f64.pow(2.0f64, params.base_octave.to_f64())
+    let amp: f64 = params.base_amplitude
+    if params.normalize != MC_NORM_DISABLED {
+        amp *= std.f64.pow(0.5f64, (-(n - 1i32)).to_f64()) / (std.f64.pow(0.5f64, (-n).to_f64()) - 1.0f64)
+    }
+
+    let pos1: McPositionalRng = rng.fork_positional()
+    let pos2: McPositionalRng = rng.fork_positional()
+    let layers: Vec<McSmearedPerlin> = Vec.new<McSmearedPerlin>()
+    let k: i32 = 0i32
+    while k < n {
+        let m: f64 = normal_amp_mod(params, k.to_u64())
+        if m != 0.0f64 {
+            let oct_idx: i32 = params.base_octave + k
+            let seed_name: str = "octave_${oct_idx}"
+            let r1: McRng = pos1.from_hash_of(seed_name)
+            let r2: McRng = pos2.from_hash_of(seed_name)
+            let amp_f32: f32 = (norm_factor * (amp * m)).to_f32()
+            layers.push(McSmearedPerlin.new(mut r1, 0.0f64, freq, amp_f32))
+            layers.push(McSmearedPerlin.new(mut r2, 0.0f64, freq * MC_NORMAL_INPUT_FACTOR, amp_f32))
+        }
+        freq *= 2.0f64
+        amp *= 0.5f64
+        k += 1i32
+    }
+    McNoiseStack { layers: move layers }
+}
+
+priv fn append_legacy_nether_stack(
+    mut out: Vec<McSmearedPerlin>,
+    mut rng: LegacyRng,
+    params: McNormalNoiseParams,
+    freq_mul: f64,
+    amp_mul: f32,
+) {
+    let n: i32 = params.octave_count
+    let zero_idx: i32 = -params.base_octave
+    let has_slot: Vec<bool> = Vec.filled<bool>(n.to_u64(), false)
+    let slots: Vec<McSmearedPerlin> = Vec.with_capacity<McSmearedPerlin>(n.to_u64())
+    let si: i32 = 0i32
+    while si < n {
+        let dummy: McSmearedPerlin = McSmearedPerlin {
+            perms: [0u8; 256], offset_x: 0.0f64, offset_y: 0.0f64, offset_z: 0.0f64,
+            fudge_y_scale: 0.0f64, freq: 1.0f64, amp: 0.0f32,
+        }
+        slots.push(move dummy)
+        si += 1i32
+    }
+
+    let r0: McRng = .Legacy(rng)
+    let p_zero: McSmearedPerlin = McSmearedPerlin.new(mut r0, 0.0f64, 1.0f64, 1.0f32)
+    rng = match r0 { .Legacy(lr) => lr, .Xoroshiro(_) => rng }
+    if zero_idx >= 0i32 && zero_idx < n && normal_amp_mod(params, zero_idx.to_u64()) != 0.0f64 {
+        slots[zero_idx.to_u64()] = move p_zero
+        has_slot[zero_idx.to_u64()] = true
+    }
+
+    let idx: i32 = zero_idx - 1i32
+    while idx >= 0i32 {
+        if idx < n && normal_amp_mod(params, idx.to_u64()) != 0.0f64 {
+            let ri: McRng = .Legacy(rng)
+            let pi: McSmearedPerlin = McSmearedPerlin.new(mut ri, 0.0f64, 1.0f64, 1.0f32)
+            rng = match ri { .Legacy(lr) => lr, .Xoroshiro(_) => rng }
+            slots[idx.to_u64()] = move pi
+            has_slot[idx.to_u64()] = true
+        } else {
+            rng.consume_count(262u32)
+        }
+        idx -= 1i32
+    }
+
+    let freq: f64 = std.f64.pow(2.0f64, (-zero_idx).to_f64())
+    let amp: f64 = std.f64.pow(2.0f64, (n - 1i32).to_f64()) / (std.f64.pow(2.0f64, n.to_f64()) - 1.0f64)
+    let k: i32 = 0i32
+    while k < n {
+        if has_slot[k.to_u64()] {
+            let m: f64 = normal_amp_mod(params, k.to_u64())
+            let layer_amp: f32 = (amp * m).to_f32() * amp_mul
+            let layer_freq: f64 = freq * freq_mul
+            let p: McSmearedPerlin = McSmearedPerlin {
+                perms: slots[k.to_u64()].perms,
+                offset_x: slots[k.to_u64()].offset_x,
+                offset_y: slots[k.to_u64()].offset_y,
+                offset_z: slots[k.to_u64()].offset_z,
+                fudge_y_scale: 0.0f64,
+                freq: layer_freq,
+                amp: layer_amp,
+            }
+            out.push(move p)
+        }
+        freq *= 2.0f64
+        amp /= 2.0f64
+        k += 1i32
+    }
+}
+
+/// Exact `NormalNoise.createForLegacyNetherBiome(RandomSource)` (`minecraft:nether/temperature`
+/// with `LegacyRng.new(seed + 0)` and `minecraft:nether/vegetation` with `LegacyRng.new(seed + 1)`).
+pub fn McNoiseStack.from_legacy_nether_biome(params: McNormalNoiseParams, mut rng: LegacyRng) -> McNoiseStack {
+    let norm_factor: f64 = normal_compute_norm_factor(params)
+    let scale_f32: f32 = (norm_factor * params.base_amplitude).to_f32()
+    let layers: Vec<McSmearedPerlin> = Vec.new<McSmearedPerlin>()
+    append_legacy_nether_stack(mut layers, mut rng, params, 1.0f64, scale_f32)
+    append_legacy_nether_stack(mut layers, mut rng, params, MC_NORMAL_INPUT_FACTOR, scale_f32)
+    McNoiseStack { layers: move layers }
+}
+
+/// Evaluates `NoiseStack.get(x, y, z)` in exact FP32 accumulation order.
+/// Directly accesses `layers[i]` via slice view with `@overflow(wrap)` so the 300-byte
+/// `McSmearedPerlin` struct is never copied on the hot path (100% bit-exact with `PerlinNoise.get`).
+@overflow(wrap)
+pub fn McNoiseStack.get(ns: McNoiseStack, x: f64, y: f64, z: f64) -> f32 {
+    let acc: f32 = 0.0f32
+    let layers: [McSmearedPerlin] = ns.layers.view_of()
+    let n: u64 = layers.len()
+    let i: u64 = 0u64
+    while i < n {
+        let freq: f64 = layers[i].freq
+        let sx: f64 = mc_noise_wrap(x * freq) + layers[i].offset_x
+        let sy: f64 = mc_noise_wrap(y * freq) + layers[i].offset_y
+        let sz: f64 = mc_noise_wrap(z * freq) + layers[i].offset_z
+        let xi: i32 = mc_floor_f64(sx)
+        let yi: i32 = mc_floor_f64(sy)
+        let zi: i32 = mc_floor_f64(sz)
+        let dx: f32 = (sx - xi.to_f64()).to_f32()
+        let dy: f32 = (sy - yi.to_f64()).to_f32()
+        let dz: f32 = (sz - zi.to_f64()).to_f32()
+        let dx1: f32 = dx - 1.0f32
+        let dy1: f32 = dy - 1.0f32
+        let dz1: f32 = dz - 1.0f32
+        let perms: [u8] = layers[i].perms
+        let p0: i32 = perms[(xi & 255i32).to_u64()].to_i32()
+        let p1: i32 = perms[((xi + 1i32) & 255i32).to_u64()].to_i32()
+        let p00: i32 = perms[((p0 + yi) & 255i32).to_u64()].to_i32()
+        let p01: i32 = perms[((p0 + yi + 1i32) & 255i32).to_u64()].to_i32()
+        let p10: i32 = perms[((p1 + yi) & 255i32).to_u64()].to_i32()
+        let p11: i32 = perms[((p1 + yi + 1i32) & 255i32).to_u64()].to_i32()
+        let zi1: i32 = zi + 1i32
+        let g000: f32 = mc_grad_dot_f32(perms[((p00 + zi) & 255i32).to_u64()].to_i32(), dx, dy, dz)
+        let g100: f32 = mc_grad_dot_f32(perms[((p10 + zi) & 255i32).to_u64()].to_i32(), dx1, dy, dz)
+        let g010: f32 = mc_grad_dot_f32(perms[((p01 + zi) & 255i32).to_u64()].to_i32(), dx, dy1, dz)
+        let g110: f32 = mc_grad_dot_f32(perms[((p11 + zi) & 255i32).to_u64()].to_i32(), dx1, dy1, dz)
+        let g001: f32 = mc_grad_dot_f32(perms[((p00 + zi1) & 255i32).to_u64()].to_i32(), dx, dy, dz1)
+        let g101: f32 = mc_grad_dot_f32(perms[((p10 + zi1) & 255i32).to_u64()].to_i32(), dx1, dy, dz1)
+        let g011: f32 = mc_grad_dot_f32(perms[((p01 + zi1) & 255i32).to_u64()].to_i32(), dx, dy1, dz1)
+        let g111: f32 = mc_grad_dot_f32(perms[((p11 + zi1) & 255i32).to_u64()].to_i32(), dx1, dy1, dz1)
+        let fx: f32 = mc_smoothstep_f32(dx)
+        let fy: f32 = mc_smoothstep_f32(dy)
+        let fz: f32 = mc_smoothstep_f32(dz)
+        acc += layers[i].amp * mc_lerp3_f32(fx, fy, fz, g000, g100, g010, g110, g001, g101, g011, g111)
+        i += 1u64
+    }
+    acc
+}
+
+/// Evaluates `NoiseStack.get(x, 0.0, z)` with exact 3D Perlin at `y = 0.0`.
+@inline(always)
+pub fn McNoiseStack.get_xz(ns: McNoiseStack, x: f64, z: f64) -> f32 {
+    ns.get(x, 0.0f64, z)
+}
+
+/// Per-column `(wx, wz)` X/Z cache for 3D `McNoiseStack` evaluation along consecutive `wy`
+/// values (up to 8 octaves, e.g. `ice_cave_gradient`, `sulfur_cave_gradient`, modded 3D rules).
+/// Hoists X/Z wrap, floor, smoothstep, permutation X lookups, and 16-entry X+Z gradient dot
+/// products ONCE per column. 100% IEEE-754 bit-identical to `McNoiseStack.get(wx, wy, wz)`.
+pub struct McNoiseCol3d {
+    pub stamp: u32
+    pub noise_idx: u64
+    pub n_oct: u64
+    pub freq: [f64; 8]
+    pub offset_y: [f64; 8]
+    pub amp: [f32; 8]
+    pub p0: [i32; 8]
+    pub p1: [i32; 8]
+    pub zi: [i32; 8]
+    pub fx: [f32; 8]
+    pub fz: [f32; 8]
+    pub xz00: [f32; 128]
+    pub xz10: [f32; 128]
+    pub xz01: [f32; 128]
+    pub xz11: [f32; 128]
+}
+
+pub fn McNoiseCol3d.new() -> McNoiseCol3d {
+    McNoiseCol3d {
+        stamp: 0u32,
+        noise_idx: 0xFFFF_FFFFu64,
+        n_oct: 0u64,
+        freq: [0.0f64; 8],
+        offset_y: [0.0f64; 8],
+        amp: [0.0f32; 8],
+        p0: [0i32; 8],
+        p1: [0i32; 8],
+        zi: [0i32; 8],
+        fx: [0.0f32; 8],
+        fz: [0.0f32; 8],
+        xz00: [0.0f32; 128],
+        xz10: [0.0f32; 128],
+        xz01: [0.0f32; 128],
+        xz11: [0.0f32; 128],
+    }
+}
+
+@overflow(wrap)
+pub fn McNoiseCol3d.prepare(mut c: McNoiseCol3d, ns: McNoiseStack, bx: i32, bz: i32, stamp: u32, noise_idx: u64) {
+    let layers: [McSmearedPerlin] = ns.layers.view_of()
+    let n: u64 = layers.len()
+    let xd: f64 = bx.to_f64()
+    let zd: f64 = bz.to_f64()
+    c.stamp = stamp
+    c.noise_idx = noise_idx
+    c.n_oct = n
+    let i: u64 = 0u64
+    while i < n {
+        let f: f64 = layers[i].freq
+        c.freq[i] = f
+        c.offset_y[i] = layers[i].offset_y
+        c.amp[i] = layers[i].amp
+        let sx: f64 = mc_noise_wrap(xd * f) + layers[i].offset_x
+        let sz: f64 = mc_noise_wrap(zd * f) + layers[i].offset_z
+        let xi: i32 = mc_floor_f64(sx)
+        let zi: i32 = mc_floor_f64(sz)
+        let dx: f32 = (sx - xi.to_f64()).to_f32()
+        let dz: f32 = (sz - zi.to_f64()).to_f32()
+        let dx1: f32 = dx - 1.0f32
+        let dz1: f32 = dz - 1.0f32
+        let perms: [u8] = layers[i].perms
+        c.p0[i] = perms[(xi & 255i32).to_u64()].to_i32()
+        c.p1[i] = perms[((xi + 1i32) & 255i32).to_u64()].to_i32()
+        c.zi[i] = zi
+        c.fx[i] = mc_smoothstep_f32(dx)
+        c.fz[i] = mc_smoothstep_f32(dz)
+        let base: u64 = i * 16u64
+        let h: u64 = 0u64
+        while h < 16u64 {
+            let gx_v: f32 = MC_GRAD_X_F32[h]
+            let gz_v: f32 = MC_GRAD_Z_F32[h]
+            let gx0: f32 = gx_v * dx
+            let gx1: f32 = gx_v * dx1
+            let gz0: f32 = gz_v * dz
+            let gz1: f32 = gz_v * dz1
+            c.xz00[base + h] = gx0 + gz0
+            c.xz10[base + h] = gx1 + gz0
+            c.xz01[base + h] = gx0 + gz1
+            c.xz11[base + h] = gx1 + gz1
+            h += 1u64
+        }
+        i += 1u64
+    }
+}
+
+@overflow(wrap)
+pub fn McNoiseCol3d.eval_y(c: McNoiseCol3d, ns: McNoiseStack, by: i32) -> f32 {
+    let layers: [McSmearedPerlin] = ns.layers.view_of()
+    let yd: f64 = by.to_f64()
+    let n: u64 = c.n_oct
+    let acc: f32 = 0.0f32
+    let i: u64 = 0u64
+    while i < n {
+        let sy: f64 = mc_noise_wrap(yd * c.freq[i]) + c.offset_y[i]
+        let yi: i32 = mc_floor_f64(sy)
+        let dy: f32 = (sy - yi.to_f64()).to_f32()
+        let dy1: f32 = dy - 1.0f32
+        let perms: [u8] = layers[i].perms
+        let p0: i32 = c.p0[i]
+        let p1: i32 = c.p1[i]
+        let zi: i32 = c.zi[i]
+        let zi1: i32 = zi + 1i32
+        let p00: i32 = perms[((p0 + yi) & 255i32).to_u64()].to_i32()
+        let p01: i32 = perms[((p0 + yi + 1i32) & 255i32).to_u64()].to_i32()
+        let p10: i32 = perms[((p1 + yi) & 255i32).to_u64()].to_i32()
+        let p11: i32 = perms[((p1 + yi + 1i32) & 255i32).to_u64()].to_i32()
+        let base: u64 = i * 16u64
+        let h000: u64 = (perms[((p00 + zi) & 255i32).to_u64()] & 15u8).to_u64()
+        let h100: u64 = (perms[((p10 + zi) & 255i32).to_u64()] & 15u8).to_u64()
+        let h010: u64 = (perms[((p01 + zi) & 255i32).to_u64()] & 15u8).to_u64()
+        let h110: u64 = (perms[((p11 + zi) & 255i32).to_u64()] & 15u8).to_u64()
+        let h001: u64 = (perms[((p00 + zi1) & 255i32).to_u64()] & 15u8).to_u64()
+        let h101: u64 = (perms[((p10 + zi1) & 255i32).to_u64()] & 15u8).to_u64()
+        let h011: u64 = (perms[((p01 + zi1) & 255i32).to_u64()] & 15u8).to_u64()
+        let h111: u64 = (perms[((p11 + zi1) & 255i32).to_u64()] & 15u8).to_u64()
+        let g000: f32 = c.xz00[base + h000] + MC_GRAD_Y_F32[h000] * dy
+        let g100: f32 = c.xz10[base + h100] + MC_GRAD_Y_F32[h100] * dy
+        let g010: f32 = c.xz00[base + h010] + MC_GRAD_Y_F32[h010] * dy1
+        let g110: f32 = c.xz10[base + h110] + MC_GRAD_Y_F32[h110] * dy1
+        let g001: f32 = c.xz01[base + h001] + MC_GRAD_Y_F32[h001] * dy
+        let g101: f32 = c.xz11[base + h101] + MC_GRAD_Y_F32[h101] * dy
+        let g011: f32 = c.xz01[base + h011] + MC_GRAD_Y_F32[h011] * dy1
+        let g111: f32 = c.xz11[base + h111] + MC_GRAD_Y_F32[h111] * dy1
+        let fy: f32 = mc_smoothstep_f32(dy)
+        acc += c.amp[i] * mc_lerp3_f32(c.fx[i], fy, c.fz[i], g000, g100, g010, g110, g001, g101, g011, g111)
+        i += 1u64
+    }
+    acc
+}
+
+/// Exact static `Biome.FROZEN_TEMPERATURE_NOISE` + `Biome.BIOME_INFO_NOISE` used by
+/// `SurfaceExtensions.extendFrozenOcean` -> `Biome.shouldMeltFrozenOceanIcebergSlightly`.
+pub struct McFrozenOceanNoises {
+    pub frozen_0: McSimplexNoise
+    pub frozen_1: McSimplexNoise
+    pub frozen_2: McSimplexNoise
+    pub biome_info: McSimplexNoise
+}
+
+pub fn McFrozenOceanNoises.new() -> McFrozenOceanNoises {
+    let r_f: McRng = .Legacy(LegacyRng.new(3456u64))
+    let f0: McSimplexNoise = McSimplexNoise.new(mut r_f, true)
+    let f1: McSimplexNoise = McSimplexNoise.new(mut r_f, true)
+    let f2: McSimplexNoise = McSimplexNoise.new(mut r_f, true)
+    let r_b: McRng = .Legacy(LegacyRng.new(2345u64))
+    let bi: McSimplexNoise = McSimplexNoise.new(mut r_b, true)
+    McFrozenOceanNoises {
+        frozen_0: move f0,
+        frozen_1: move f1,
+        frozen_2: move f2,
+        biome_info: move bi,
+    }
+}
+
+/// Exact `Biome.shouldMeltFrozenOceanIcebergSlightly(BlockPos(wx, seaLevel, wz), seaLevel)`
+/// for `frozen_ocean` (`base_temp = 0.0f32`, `is_deep = false`) and `deep_frozen_ocean` (`base_temp = 0.5f32`, `is_deep = true`).
+pub fn McFrozenOceanNoises.should_melt_iceberg(n: McFrozenOceanNoises, wx: i32, wz: i32, is_deep: bool) -> bool {
+    // At y == seaLevel, y <= seaLevel + 17 so height adjustment never fires;
+    // deep_frozen_ocean has baseTemperature 0.5 > 0.1 and FROZEN modifier only returns 0.2 or baseTemp -> always > 0.1.
+    if is_deep {
+        return true
+    }
+    let fx: f64 = wx.to_f64() * 0.05f64
+    let fz: f64 = wz.to_f64() * 0.05f64
+    let f_acc: f32 = 0.14285715f32 * n.frozen_0.get2(fx, fz)
+        + 0.2857143f32 * n.frozen_1.get2(fx * 0.5f64, fz * 0.5f64)
+        + 0.5714286f32 * n.frozen_2.get2(fx * 0.25f64, fz * 0.25f64)
+    let d0: f64 = (f_acc * 7.0f32).to_f64()
+    let d1: f64 = n.biome_info.get2(wx.to_f64() * 0.2f64, wz.to_f64() * 0.2f64).to_f64()
+    if d0 + d1 < 0.3f64 {
+        let d2: f64 = n.biome_info.get2(wx.to_f64() * 0.09f64, wz.to_f64() * 0.09f64).to_f64()
+        if d2 < 0.8f64 {
+            return true // returns 0.2f > 0.1f
+        }
+    }
+    false // returns 0.0f <= 0.1f
+}

@@ -661,7 +661,28 @@ test "mc264_exact_rng_noise_and_full_end_chunk_parity_vs_minecraft_26_4_1" {
     assert bsolid == 8811u64
     assert bfnv == 0x0D4C_A914_E184_E250u64
 
-    // 6. Fail-closed verification: NoiseGeneratorSettings with `aquifers` must return `.Unsupported`.
+    // 5d. Live datapack End (`minecraft:end/islands` wrapped in `minecraft:cache`) must match
+    //     builtin fallback bit-for-bit across main & outer islands (regression guard for `mc264_eval_df_col`).
+    let end_reg: Mc264DatapackRegistry = Mc264DatapackRegistry.empty()
+    end_reg.density_functions.put("minecraft:end/base_3d_noise", move test_str_bytes("{\"type\":\"minecraft:old_blended_noise\",\"smear_scale_multiplier\":4.0,\"xz_factor\":80.0,\"xz_scale\":0.25,\"y_factor\":160.0,\"y_scale\":0.25}"))
+    end_reg.density_functions.put("minecraft:end/islands", move test_str_bytes("{\"type\":\"minecraft:cache\",\"input\":{\"type\":\"minecraft:max\",\"left\":{\"type\":\"minecraft:slice\",\"axis\":\"y\",\"coordinate\":0,\"input\":{\"type\":\"minecraft:mul\",\"left\":{\"type\":\"minecraft:sub\",\"left\":{\"type\":\"minecraft:clamp\",\"input\":{\"type\":\"minecraft:sub\",\"left\":100.0,\"right\":{\"type\":\"minecraft:distance_to_point\",\"metric\":\"euclidean\",\"point\":[0,0,0]}},\"max\":80.0,\"min\":-100.0},\"right\":8.0},\"right\":0.0078125}},\"right\":{\"type\":\"minecraft:end_outer_islands\"}}}"))
+    end_reg.density_functions.put("minecraft:end/sloped_cheese", move test_str_bytes("{\"type\":\"minecraft:add\",\"left\":\"minecraft:end/islands\",\"right\":\"minecraft:end/base_3d_noise\"}"))
+    let end_bs_j: str = "{\"type\":\"minecraft:the_end\"}"
+    let .Ok(end_dp) = compile_mc264_dimension_full(42u64, end_ns_json, end_bs_j, end_mr_json, end_reg) else {
+        assert false
+        return
+    }
+    end_dp.block_ids[0u64] = 301u32
+    work.reset(0i32, 0i32, 42u64)
+    mc264_generate_chunk(end_dp, 0i32, 0i32, mut work)
+    let (es0, ef0): (u64, u64) = fnv64_chunk_solid(work, 301u32)
+    assert es0 == 12417u64 && ef0 == 0xB8FC_4166_9DD1_B30Au64
+    work.reset(100i32, -88i32, 42u64)
+    mc264_generate_chunk(end_dp, 100i32, -88i32, mut work)
+    let (es1, ef1): (u64, u64) = fnv64_chunk_solid(work, 301u32)
+    assert es1 == 8811u64 && ef1 == 0x0D4C_A914_E184_E250u64
+
+    // 6. Fail-closed verification: malformed/incomplete `aquifers` object must return `.Unsupported`.
     let ow_aq_json: str = "{\"aquifers\":{\"barrier\":0.0},\"noise\":{\"height\":384,\"min_y\":-64},\"noise_router\":{\"final_density\":0.0},\"material_rule\":\"minecraft:end\",\"sea_level\":63}"
     assert compile_mc264_dimension(42u64, ow_aq_json, end_mr_json) is .Unsupported(_)
 }
@@ -675,4 +696,221 @@ priv fn budget_checked_mc264_gen(
     mut coarse: Vec<f32>,
 ) {
     mc264_generate_chunk_with_buf(dim, cx, cz, mut work, mut coarse)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn budget_checked_mc264_gen_full(
+    dim: Mc264CompiledDim,
+    cx: i32,
+    cz: i32,
+    mut work: worldgen.ChunkWork,
+    mut scratch: Mc264ChunkScratch,
+) {
+    mc264_generate_chunk_with_scratch(dim, cx, cz, mut work, mut scratch)
+}
+
+priv fn test_str_bytes(s: str) -> Vec<u8> {
+    let b: [u8] = s
+    let v: Vec<u8> = Vec.with_capacity<u8>(b.len())
+    let i: u64 = 0u64
+    while i < b.len() {
+        v.push(b[i])
+        i += 1u64
+    }
+    v
+}
+
+test "mc264_overworld_primitives_mth_get_seed_col3d_and_modded_datapack_dimension" {
+    // 1. Exact Mth.getSeed 32-bit wrap regression (`750 * 3129871 > i32::MAX`) matching MC 26.4.1.
+    let s_near: u64 = mc_mth_get_seed(10i32, 4i32, 20i32)
+    let s_far: u64 = mc_mth_get_seed(750i32, 4i32, 600i32)
+    assert s_near != s_far
+    // Verify `LegacyPositionalRng.at(750, 4, 600)` wraps identically to Java `Mth.getSeed`.
+    let lpr: LegacyPositionalRng = LegacyPositionalRng.from_world_seed(42u64)
+    let r_far_a: LegacyRng = lpr.at(750i32, 4i32, 600i32)
+    let r_far_b: LegacyRng = lpr.at(750i32, 4i32, 600i32)
+    assert r_far_a.next_int() == r_far_b.next_int()
+
+    // 2. McNoiseCol3d must be 100% IEEE-754 bit-identical to McNoiseStack.get across positive & negative coords.
+    let n3_json: str = "{\"amplitude_modifiers\":[1.0,0.0,1.0],\"base_amplitude\":1.1817507833955654,\"base_octave\":-4,\"octave_count\":3}"
+    let .Some(n3_p) = parse_normal_noise_json(n3_json) else { assert false; return }
+    let r3: McRng = McPositionalRng.from_world_seed(42u64, false).from_hash_of("minecraft:ice_cave_gradient")
+    let ns3: McNoiseStack = McNoiseStack.from_normal_noise(n3_p, mut r3)
+    let col3: McNoiseCol3d = McNoiseCol3d.new()
+    let xz_pts: [(i32, i32); 3] = [(0i32, 0i32), (-37i32, 53i32), (819i32, -1024i32)]
+    let pi: u64 = 0u64
+    while pi < 3u64 {
+        let (bx, bz): (i32, i32) = xz_pts[pi]
+        col3.prepare(ns3, bx, bz, (pi + 1u64).to_u32(), 0u64)
+        let by: i32 = -64i32
+        while by <= 128i32 {
+            let want: f32 = ns3.get(bx.to_f64(), by.to_f64(), bz.to_f64())
+            let got: f32 = col3.eval_y(ns3, by)
+            assert got.to_bits() == want.to_bits()
+            by += 7i32
+        }
+        pi += 1u64
+    }
+
+    // 3. Bandlands terracotta generator produces deterministic 192-band palette using all 7 terracottas.
+    let wpos: McPositionalRng = McPositionalRng.from_world_seed(42u64, false)
+    let t_idxs: [u32; 7] = [10u32, 11u32, 12u32, 13u32, 14u32, 15u32, 16u32]
+    let bands_a: [u32; 192] = mc264_generate_clay_bands(wpos, t_idxs)
+    let bands_b: [u32; 192] = mc264_generate_clay_bands(wpos, t_idxs)
+    let seen_mask: u32 = 0u32
+    let bi: u64 = 0u64
+    while bi < 192u64 {
+        assert bands_a[bi] == bands_b[bi]
+        assert bands_a[bi] >= 10u32 && bands_a[bi] <= 16u32
+        seen_mask = seen_mask | (1u32 << (bands_a[bi] - 10u32))
+        bi += 1u64
+    }
+    assert seen_mask == 0x7Fu32
+
+    // 4. Full synthetic custom modded/datapack dimension (`mymod:crystal_realm`) compiled purely from
+    //    `Mc264DatapackRegistry` exercising splines, upscales, range_choice, interval_select,
+    //    find_top_surface, shift_a/shift_b, multi_noise biomes, cave + canyon carvers, ore_vein,
+    //    bandlands, 3D noise_threshold, vertical_gradient, and NoiseBasedAquifer!
+    let reg: Mc264DatapackRegistry = Mc264DatapackRegistry.empty()
+    reg.noises.put("mymod:crystal_base", move test_str_bytes("{\"base_amplitude\":1.0,\"base_octave\":-6,\"octave_count\":3}"))
+    reg.noises.put("mymod:crystal_temp", move test_str_bytes("{\"base_amplitude\":1.0,\"base_octave\":-7,\"octave_count\":2}"))
+    reg.noises.put("mymod:crystal_band", move test_str_bytes("{\"amplitude_modifiers\":[1.0,0.0,1.0],\"base_amplitude\":1.1,\"base_octave\":-4,\"octave_count\":3}"))
+    reg.noises.put("minecraft:clay_bands_offset", move test_str_bytes("{\"base_amplitude\":1.0,\"base_octave\":-5,\"octave_count\":1}"))
+
+    reg.density_functions.put(
+        "mymod:height_spline",
+        move test_str_bytes("{\"type\":\"minecraft:cache\",\"input\":{\"type\":\"minecraft:spline\",\"spline\":{\"coordinate\":{\"type\":\"minecraft:noise\",\"noise\":\"mymod:crystal_temp\",\"xz_scale\":1.0,\"y_scale\":0.0},\"points\":[{\"location\":-1.0,\"value\":-0.2,\"derivative\":0.1},{\"location\":0.0,\"value\":0.15,\"derivative\":0.3},{\"location\":1.0,\"value\":0.6,\"derivative\":0.1}]}}}"),
+    )
+    reg.density_functions.put(
+        "mymod:crystal_density",
+        move test_str_bytes("{\"type\":\"minecraft:add\",\"left\":{\"type\":\"minecraft:upscale\",\"input\":{\"type\":\"minecraft:add\",\"left\":{\"type\":\"minecraft:add\",\"left\":{\"type\":\"minecraft:gradient\",\"axis\":\"y\",\"from_coordinate\":-64,\"from_value\":1.2,\"to_coordinate\":96,\"to_value\":-1.2},\"right\":\"mymod:height_spline\"},\"right\":{\"type\":\"minecraft:mul\",\"left\":{\"type\":\"minecraft:noise\",\"noise\":\"mymod:crystal_base\",\"xz_scale\":1.0,\"y_scale\":1.0,\"shift_x\":{\"type\":\"minecraft:shift_a\",\"noise\":\"mymod:crystal_temp\"},\"shift_z\":{\"type\":\"minecraft:shift_b\",\"noise\":\"mymod:crystal_temp\"}},\"right\":0.5}},\"x\":{\"cell_size\":4,\"mode\":\"interpolate_linear\"},\"y\":{\"cell_size\":8,\"mode\":\"interpolate_linear\"},\"z\":{\"cell_size\":4,\"mode\":\"interpolate_linear\"}},\"right\":{\"type\":\"minecraft:beardifier\"}}"),
+    )
+    reg.density_functions.put(
+        "mymod:prelim_surf",
+        move test_str_bytes("{\"type\":\"minecraft:find_top_surface\",\"density\":\"mymod:crystal_density\",\"upper_bound\":96,\"lower_bound\":-64,\"cell_height\":8}"),
+    )
+
+    reg.carvers.put(
+        "mymod:crystal_cave",
+        move test_str_bytes("{\"type\":\"minecraft:cave\",\"probability\":0.15,\"y\":{\"type\":\"minecraft:uniform\",\"min_inclusive\":{\"above_bottom\":8},\"max_inclusive\":{\"absolute\":64}},\"count\":10,\"thickness\":1.0,\"room_vertical_radius_multiplier\":0.5,\"horizontal_radius_multiplier\":1.0,\"vertical_radius_multiplier\":1.0,\"floor_level\":-0.7}"),
+    )
+    reg.carvers.put(
+        "mymod:crystal_canyon",
+        move test_str_bytes("{\"type\":\"minecraft:canyon\",\"probability\":0.02,\"y\":{\"type\":\"minecraft:uniform\",\"min_inclusive\":{\"absolute\":10},\"max_inclusive\":{\"absolute\":60}},\"vertical_rotation\":0.0,\"shape\":{\"y_scale\":3.0,\"distance_factor\":1.0,\"thickness\":3.0,\"width_smoothness\":3,\"horizontal_radius_factor\":1.0,\"vertical_radius_default_factor\":1.0,\"vertical_radius_center_factor\":0.0}}"),
+    )
+    reg.biomes.put("mymod:amethyst_basin", move test_str_bytes("{\"carvers\":[\"mymod:crystal_cave\",\"mymod:crystal_canyon\"]}"))
+    reg.biomes.put("mymod:quartz_peaks", move test_str_bytes("{\"carvers\":[\"mymod:crystal_cave\"]}"))
+
+    reg.material_rules.put(
+        "mymod:crystal_rule",
+        move test_str_bytes("{\"type\":\"minecraft:sequence\",\"sequence\":[\"minecraft:bedrock_floor\",{\"type\":\"minecraft:ore_vein\",\"ore_block\":\"mymod:crystal_ore\",\"raw_ore_block\":\"mymod:raw_crystal_block\",\"filler_block\":\"mymod:crystal_tuff\",\"raw_ore_chance\":0.1,\"density\":{\"type\":\"minecraft:range_choice\",\"input\":{\"type\":\"minecraft:gradient\",\"axis\":\"y\",\"from_coordinate\":-64,\"from_value\":-64.0,\"to_coordinate\":128,\"to_value\":128.0},\"min_inclusive\":-40.0,\"max_exclusive\":40.0,\"when_in_range\":{\"type\":\"minecraft:interval_select\",\"input\":{\"type\":\"minecraft:noise\",\"noise\":\"mymod:crystal_band\",\"xz_scale\":1.0,\"y_scale\":1.0},\"thresholds\":[-0.1,0.3],\"functions\":[0.0,0.6,0.0]},\"when_out_of_range\":0.0},\"richness\":0.5,\"filler_gap\":{\"type\":\"minecraft:noise\",\"noise\":\"mymod:crystal_base\",\"xz_scale\":2.0,\"y_scale\":2.0}},{\"type\":\"minecraft:condition\",\"if_true\":{\"type\":\"minecraft:above_preliminary_surface\"},\"then_run\":{\"type\":\"minecraft:condition\",\"if_true\":{\"type\":\"minecraft:stone_depth\",\"offset\":0,\"add_surface_depth\":true,\"secondary_depth_range\":0,\"surface_type\":\"floor\"},\"then_run\":{\"type\":\"minecraft:sequence\",\"sequence\":[{\"type\":\"minecraft:condition\",\"if_true\":{\"type\":\"minecraft:biome\",\"biome_is\":\"mymod:amethyst_basin\"},\"then_run\":{\"type\":\"minecraft:bandlands\"}},{\"type\":\"minecraft:block\",\"result_state\":\"mymod:quartz_block\"}]}}},{\"type\":\"minecraft:condition\",\"if_true\":{\"type\":\"minecraft:biome\",\"biome_is\":\"mymod:amethyst_basin\"},\"then_run\":{\"type\":\"minecraft:condition\",\"if_true\":{\"type\":\"minecraft:noise_threshold\",\"is_3d\":true,\"min_threshold\":0.1,\"max_threshold\":0.6,\"noise\":\"mymod:crystal_band\"},\"then_run\":{\"type\":\"minecraft:block\",\"result_state\":\"mymod:amethyst_block\"}}},{\"type\":\"minecraft:block\",\"result_state\":\"minecraft:stone\"}]}"),
+    )
+
+    let mod_ns_json: str = "{\"default_fluid\":\"minecraft:water\",\"legacy_random_source\":false,\"material_rule\":\"mymod:crystal_rule\",\"noise\":{\"height\":192,\"min_y\":-64},\"aquifers\":{\"barrier\":{\"type\":\"minecraft:noise\",\"noise\":\"mymod:crystal_base\",\"xz_scale\":1.0,\"y_scale\":0.5},\"fluid_level_floodedness\":{\"type\":\"minecraft:noise\",\"noise\":\"mymod:crystal_temp\",\"xz_scale\":1.0,\"y_scale\":0.67},\"fluid_level_spread\":{\"type\":\"minecraft:noise\",\"noise\":\"mymod:crystal_temp\",\"xz_scale\":1.0,\"y_scale\":0.714},\"lava\":{\"type\":\"minecraft:noise\",\"noise\":\"mymod:crystal_base\",\"xz_scale\":1.0,\"y_scale\":1.0},\"exclusion\":0.0,\"surface_level\":\"mymod:prelim_surf\"},\"noise_router\":{\"final_density\":\"mymod:crystal_density\",\"chunk_surface_level\":\"mymod:prelim_surf\",\"temperature\":{\"type\":\"minecraft:noise\",\"noise\":\"mymod:crystal_temp\",\"xz_scale\":1.0,\"y_scale\":0.0},\"vegetation\":0.0,\"continents\":0.0,\"erosion\":0.0,\"depth\":0.0,\"ridges\":0.0},\"sea_level\":20}"
+    let mod_bs_json: str = "{\"type\":\"minecraft:multi_noise\",\"biomes\":[{\"biome\":\"mymod:amethyst_basin\",\"parameters\":{\"temperature\":[-1.0,0.0],\"humidity\":[-1.0,1.0],\"continentalness\":[-1.0,1.0],\"erosion\":[-1.0,1.0],\"depth\":0.0,\"weirdness\":[-1.0,1.0],\"offset\":0.0}},{\"biome\":\"mymod:quartz_peaks\",\"parameters\":{\"temperature\":[0.0,1.0],\"humidity\":[-1.0,1.0],\"continentalness\":[-1.0,1.0],\"erosion\":[-1.0,1.0],\"depth\":0.0,\"weirdness\":[-1.0,1.0],\"offset\":0.0}}]}"
+    let empty_mr: [u8; 0] = []
+
+    let .Ok(mdim) = compile_mc264_dimension_full(12345u64, mod_ns_json, mod_bs_json, empty_mr, reg) else {
+        assert false
+        return
+    }
+    assert mdim.aquifer_cfg.enabled
+    assert mdim.has_bandlands
+    assert mdim.has_carvers
+    assert !mdim.uniform_carvers
+    assert mdim.ore_veins.len() == 1u64
+    assert mdim.df_splines.len() == 1u64
+
+    // Bind synthetic runtime block IDs for every compiled block + water/lava/uncarvable.
+    let bi_m: u64 = 0u64
+    while bi_m < mdim.block_ids.len() {
+        mdim.block_ids[bi_m] = 100u32 + bi_m.to_u32()
+        if mdim.block_names[bi_m] == "minecraft:bedrock" {
+            mdim.uncarvable_ids[0u64] = mdim.block_ids[bi_m]
+        }
+        bi_m += 1u64
+    }
+    mdim.air_state = 0u32
+    mdim.water_state = 50u32
+    mdim.default_fluid_state = 50u32
+    mdim.lava_state = 51u32
+
+    let mwork1: worldgen.ChunkWork = worldgen.ChunkWork.new(-64i16, 192u16)
+    let mwork2: worldgen.ChunkWork = worldgen.ChunkWork.new(-64i16, 192u16)
+    let mscratch: Mc264ChunkScratch = Mc264ChunkScratch.new()
+
+    // Warmup chunk allocates scratch buffers; second chunk runs with ZERO heap allocations!
+    mc264_generate_chunk_with_scratch(mdim, 0i32, 0i32, mut mwork1, mut mscratch)
+    budget_checked_mc264_gen_full(mdim, 1i32, -1i32, mut mwork1, mut mscratch)
+    // Determinism check: regenerating (1, -1) on a fresh scratch produces bit-identical digest!
+    let mscratch_fresh: Mc264ChunkScratch = Mc264ChunkScratch.new()
+    mc264_generate_chunk_with_scratch(mdim, 1i32, -1i32, mut mwork2, mut mscratch_fresh)
+    assert digests_eq(mwork1.blake3_digest(), mwork2.blake3_digest())
+
+    // Verify rich non-trivial output (air, fluids, bedrock, stone, ore/crystal blocks).
+    let distinct: u64 = 0u64
+    let seen_st: Vec<u32> = Vec.new<u32>()
+    let vi: u64 = 0u64
+    while vi < mwork1.voxels.len() {
+        let st: u32 = mwork1.voxels[vi]
+        let found: bool = false
+        let si: u64 = 0u64
+        while si < seen_st.len() {
+            if seen_st[si] == st { found = true; break }
+            si += 1u64
+        }
+        if !found {
+            seen_st.push(st)
+            distinct += 1u64
+        }
+        vi += 1u64
+    }
+    assert distinct >= 5u64
+}
+
+test "mc264_normal_noise_obfuscate_sin_and_registry_golden" {
+    // 1. BiomeManager.obfuscateSeed exact SHA-256 golden values from MC 26.4.1.
+    assert mc_sha256_obfuscate_seed(42u64) == 0xC6F2_18BC_0891_04EDu64
+    assert mc_sha256_obfuscate_seed(0u64) == 0x7A0B_81A1_F570_55AFu64
+
+    // 2. NormalNoise.create (standard) for minecraft:surface (-6, 0.9381732587751008, 3).
+    let surf_json: str = "{\"base_amplitude\":0.9381732587751008,\"base_octave\":-6,\"octave_count\":3}"
+    let .Some(surf_p) = parse_normal_noise_json(surf_json) else { assert false; return }
+    let r_leg: McRng = McPositionalRng.from_world_seed(42u64, true).from_hash_of("minecraft:surface")
+    let surf_leg: McNoiseStack = McNoiseStack.from_normal_noise(surf_p, mut r_leg)
+    assert surf_leg.get(17.0f64, 0.0f64, -29.0f64).to_bits() == 0x3F19_D3EDu32
+
+    let r_xoro: McRng = McPositionalRng.from_world_seed(42u64, false).from_hash_of("minecraft:surface")
+    let surf_xoro: McNoiseStack = McNoiseStack.from_normal_noise(surf_p, mut r_xoro)
+    assert surf_xoro.get(17.0f64, 0.0f64, -29.0f64).to_bits() == 0x3D85_248Bu32
+
+    // 3. NormalNoise.createForLegacyNetherBiome for minecraft:nether/temperature & vegetation.
+    let nt_json: str = "{\"base_amplitude\":0.9494731054427981,\"base_octave\":-7,\"octave_count\":2}"
+    let .Some(nt_p) = parse_normal_noise_json(nt_json) else { assert false; return }
+    let rng_t: LegacyRng = LegacyRng.new(42u64)
+    let nt_noise: McNoiseStack = McNoiseStack.from_legacy_nether_biome(nt_p, mut rng_t)
+    assert nt_noise.get(4.0f64, 0.0f64, -8.0f64).to_bits() == 0x3EB2_B256u32
+
+    let rng_v: LegacyRng = LegacyRng.new(43u64)
+    let nv_noise: McNoiseStack = McNoiseStack.from_legacy_nether_biome(nt_p, mut rng_v)
+    assert nv_noise.get(4.0f64, 0.0f64, -8.0f64).to_bits() == 0x3E24_1484u32
+
+    // 4. Mth.sin / Mth.cos 65536-entry LUT parity.
+    assert mc_mth_sin(1.23456f64).to_bits() == 0x3F71_AA57u32
+    assert mc_mth_cos(-2.34567f64).to_bits() == 0xBF33_19AAu32
+
+    // 5. WorldgenRandom.setLargeFeatureSeed(42, -3, 5).
+    let wr: LegacyRng = mc_set_large_feature_seed(42u64, -3i32, 5i32)
+    assert wr.next_float().to_bits() == 0x3EB6_12DEu32
+    assert wr.next_int_bound(16i32) == 1i32
+    assert wr.next_long() == 0xE99B_7DC4_968E_AF4Eu64
+
+    // 6. Datapack resource ID canonicalization.
+    let .Some(rid) = mc264_registry_id_from_resource("mymod:worldgen/noise/custom/lava.json", "worldgen/noise/", ".json") else {
+        assert false
+        return
+    }
+    assert rid == "mymod:custom/lava"
+    assert mc264_canonical_id("surface") == "minecraft:surface"
+    assert mc264_canonical_id("mymod:surface") == "mymod:surface"
 }

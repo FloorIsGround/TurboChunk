@@ -1,0 +1,810 @@
+namespace chunk_turbo_lib
+
+// Minecraft 26.4.1 Overworld & general dimension worldgen subsystems:
+//   - CubicSpline (`CubicSpline$Multipoint`) structs & exact FP32 evaluation
+//   - `OreVeinRule` metadata struct
+//   - `UpscaleFunction` per-chunk coarse-grid spec struct
+//   - `MaterialSystem.generateBands` (192-entry terracotta bands)
+//   - `Aquifer$NoiseBasedAquifer` (exact bytecode-matched per-chunk aquifer solver)
+//   - `SurfaceExtensions` (`extendErodedBadlands` + `extendFrozenOcean`)
+
+// --- CubicSpline structs ---
+
+@derive(Copy, Eq)
+pub struct Mc264Spline {
+    pub coord_df: u32
+    pub pt_start: u32
+    pub pt_len: u32
+}
+
+@derive(Copy, Eq)
+pub struct Mc264SplinePoint {
+    pub location: f32
+    pub derivative: f32
+    pub is_const: u8
+    pub const_val: f32
+    pub sub_spline: u32
+}
+
+// --- OreVeinRule spec ---
+
+@derive(Copy, Eq)
+pub struct Mc264OreVeinSpec {
+    pub ore_block_idx: u32
+    pub raw_ore_block_idx: u32
+    pub filler_block_idx: u32
+    pub raw_ore_chance: f32
+    pub density_df: u32
+    pub richness_df: u32
+    pub filler_gap_df: u32
+    // Compile-time proven exact Y bounds & upscale-toggle dead-band skip
+    pub has_y_bounds: bool
+    pub min_y: i32
+    pub max_y_excl: i32
+    pub has_toggle_skip: bool
+    pub toggle_up_slot: u32
+    pub toggle_dead_lo: f32
+    pub toggle_dead_hi: f32
+}
+
+// --- Upscale coarse-grid spec ---
+
+@derive(Copy, Eq)
+pub struct Mc264UpscaleSpec {
+    pub inner_df: u32
+    pub cx: u32
+    pub cy: u32
+    pub cz: u32
+    pub mx: u8
+    pub my: u8
+    pub mz: u8
+    pub is_2d: bool
+}
+
+// --- NoiseBasedAquifer config ---
+
+@derive(Copy, Eq)
+pub struct Mc264AquiferConfig {
+    pub enabled: bool
+    pub barrier_df: u32
+    pub floodedness_df: u32
+    pub spread_df: u32
+    pub lava_df: u32
+    pub exclusion_df: u32
+    pub surface_level_df: u32
+    pub pos_rng: McPositionalRng
+}
+
+pub fn mc264_aquifer_cfg_disabled(pos_rng: McPositionalRng) -> Mc264AquiferConfig {
+    Mc264AquiferConfig {
+        enabled: false,
+        barrier_df: 0u32,
+        floodedness_df: 0u32,
+        spread_df: 0u32,
+        lava_df: 0u32,
+        exclusion_df: 0u32,
+        surface_level_df: 0u32,
+        pos_rng: pos_rng,
+    }
+}
+
+// ============================================================================
+// MaterialSystem.generateBands (exact 192-entry terracotta bands)
+// ============================================================================
+
+priv fn clay_make_bands(mut rng: McRng, mut bands: [u32; 192], base_width: i32, block_idx: u32) {
+    let count: i32 = rng.next_int_between_inclusive(6i32, 15i32)
+    let i: i32 = 0i32
+    while i < count {
+        let width: i32 = base_width + rng.next_int_bound(3i32)
+        let start: i32 = rng.next_int_bound(192i32)
+        let j: i32 = 0i32
+        while start + j < 192i32 && j < width {
+            bands[(start + j).to_u64()] = block_idx
+            j += 1i32
+        }
+        i += 1i32
+    }
+}
+
+/// Generates the 192-entry `MaterialSystem.clayBands` array from `world_pos.from_hash_of("minecraft:clay_bands")`.
+/// `terracotta`: `[TERRACOTTA, ORANGE, YELLOW, BROWN, RED, WHITE, LIGHT_GRAY]`.
+pub fn mc264_generate_clay_bands(world_pos: McPositionalRng, terracotta: [u32; 7]) -> [u32; 192] {
+    let rng: McRng = world_pos.from_hash_of("minecraft:clay_bands")
+    let bands: [u32; 192] = [terracotta[0u64]; 192]
+    let i: i32 = 0i32
+    while i < 192i32 {
+        i += rng.next_int_bound(5i32) + 1i32
+        if i < 192i32 {
+            bands[i.to_u64()] = terracotta[1u64] // ORANGE_TERRACOTTA
+        }
+        i += 1i32
+    }
+    clay_make_bands(mut rng, mut bands, 1i32, terracotta[2u64]) // YELLOW_TERRACOTTA
+    clay_make_bands(mut rng, mut bands, 2i32, terracotta[3u64]) // BROWN_TERRACOTTA
+    clay_make_bands(mut rng, mut bands, 1i32, terracotta[4u64]) // RED_TERRACOTTA
+    let white_cnt: i32 = rng.next_int_between_inclusive(9i32, 15i32)
+    let wi: i32 = 0i32
+    let pos: i32 = 0i32
+    while wi < white_cnt && pos < 192i32 {
+        bands[pos.to_u64()] = terracotta[5u64] // WHITE_TERRACOTTA
+        if pos - 1i32 > 0i32 && rng.next_boolean() {
+            bands[(pos - 1i32).to_u64()] = terracotta[6u64] // LIGHT_GRAY_TERRACOTTA
+        }
+        if pos + 1i32 < 192i32 && rng.next_boolean() {
+            bands[(pos + 1i32).to_u64()] = terracotta[6u64] // LIGHT_GRAY_TERRACOTTA
+        }
+        wi += 1i32
+        pos += rng.next_int_bound(16i32) + 4i32
+    }
+    bands
+}
+
+// ============================================================================
+// Exact FP32 CubicSpline$Multipoint evaluation
+// ============================================================================
+
+@inline(always)
+priv fn spline_linear_extend(c: f32, loc: f32, val: f32, deriv: f32) -> f32 {
+    if deriv == 0.0f32 { val } else { val + deriv * (c - loc) }
+}
+
+priv fn eval_spline_point(
+    dim: Mc264CompiledDim,
+    pt: Mc264SplinePoint,
+    bx: i32,
+    by: i32,
+    bz: i32,
+    mut scratch: Mc264ChunkScratch,
+) -> f32 {
+    if pt.is_const != 0u8 {
+        return pt.const_val
+    }
+    mc264_eval_spline_cached(dim, pt.sub_spline, bx, by, bz, mut scratch)
+}
+
+pub fn mc264_eval_spline_cached(
+    dim: Mc264CompiledDim,
+    sp_idx: u32,
+    bx: i32,
+    by: i32,
+    bz: i32,
+    mut scratch: Mc264ChunkScratch,
+) -> f32 {
+    let sp: Mc264Spline = dim.df_splines[sp_idx.to_u64()]
+    let c: f32 = mc264_eval_df_cached(dim, sp.coord_df, bx, by, bz, mut scratch)
+    if c != c { return c } // NaN check matching CubicSpline$Multipoint
+    let n: u64 = sp.pt_len.to_u64()
+    let base: u64 = sp.pt_start.to_u64()
+    if n == 0u64 { return 0.0f32 }
+    let p0: Mc264SplinePoint = dim.df_spline_pts[base]
+    if n == 1u64 {
+        return eval_spline_point(dim, p0, bx, by, bz, mut scratch)
+    }
+    if c <= p0.location {
+        let v0: f32 = eval_spline_point(dim, p0, bx, by, bz, mut scratch)
+        return spline_linear_extend(c, p0.location, v0, p0.derivative)
+    }
+    let plast: Mc264SplinePoint = dim.df_spline_pts[base + n - 1u64]
+    if c >= plast.location {
+        let vl: f32 = eval_spline_point(dim, plast, bx, by, bz, mut scratch)
+        return spline_linear_extend(c, plast.location, vl, plast.derivative)
+    }
+    // Find first i in 1..n such that c < pts[i].location
+    let i: u64 = 1u64
+    while i + 1u64 < n && c >= dim.df_spline_pts[base + i].location {
+        i += 1u64
+    }
+    let pj: Mc264SplinePoint = dim.df_spline_pts[base + i - 1u64]
+    let pi: Mc264SplinePoint = dim.df_spline_pts[base + i]
+    let dx: f32 = pi.location - pj.location
+    let t: f32 = (c - pj.location) / dx
+    let vj: f32 = eval_spline_point(dim, pj, bx, by, bz, mut scratch)
+    let vi: f32 = eval_spline_point(dim, pi, bx, by, bz, mut scratch)
+    let dy: f32 = vi - vj
+    let k0: f32 = pj.derivative * dx - dy
+    let k1: f32 = -pi.derivative * dx + dy
+    let lin: f32 = vj + t * (vi - vj)
+    let quad: f32 = k0 + t * (k1 - k0)
+    lin + t * (1.0f32 - t) * quad
+}
+
+// ============================================================================
+// Exact Minecraft 26.4.1 `Aquifer$NoiseBasedAquifer`
+// ============================================================================
+
+priv const AQ_SURF_CACHE_SIZE: u64 = 4096u64
+priv const AQ_SURF_CACHE_MASK: i32 = 4095i32
+
+// Fluid kind encoding for Aquifer$FluidStatus (distinct from MC264_COL_*):
+priv const AQ_FLUID_AIR: u8 = 0u8
+priv const AQ_FLUID_DEFAULT: u8 = 1u8
+priv const AQ_FLUID_LAVA: u8 = 2u8
+
+@inline(always)
+priv fn aq_grid_x(x: i32) -> i32 { x >> 4i32 }
+@inline(always)
+priv fn aq_grid_z(z: i32) -> i32 { z >> 4i32 }
+@inline(always)
+priv fn aq_grid_y(y: i32) -> i32 { mc264_floor_div(y, 12i32) }
+@inline(always)
+priv fn aq_from_grid_x(gx: i32, off: i32) -> i32 { (gx << 4i32) + off }
+@inline(always)
+priv fn aq_from_grid_y(gy: i32, off: i32) -> i32 { gy * 12i32 + off }
+@inline(always)
+priv fn aq_from_grid_z(gz: i32, off: i32) -> i32 { (gz << 4i32) + off }
+
+@inline(always)
+priv fn aq_global_fluid(dim: Mc264CompiledDim, y: i32) -> (i32, u8) {
+    let deep_lava: i32 = if -54i32 < dim.sea_level { -54i32 } else { dim.sea_level }
+    if y < deep_lava {
+        (-54i32, AQ_FLUID_LAVA)
+    } else {
+        let fk: u8 = if dim.default_fluid_state == dim.air_state {
+            AQ_FLUID_AIR
+        } else if dim.lava_state != 0u32 && dim.default_fluid_state == dim.lava_state {
+            AQ_FLUID_LAVA
+        } else {
+            AQ_FLUID_DEFAULT
+        }
+        (dim.sea_level, fk)
+    }
+}
+
+@inline(always)
+priv fn aq_fluid_at(level: i32, kind: u8, y: i32) -> u8 {
+    if y < level { kind } else { AQ_FLUID_AIR }
+}
+
+@inline(always)
+priv fn aq_kind_to_col(dim: Mc264CompiledDim, fk: u8) -> u8 {
+    if fk == AQ_FLUID_AIR { return MC264_COL_AIR }
+    if fk == AQ_FLUID_LAVA { return MC264_COL_DEEP_LAVA }
+    if dim.default_fluid_state == dim.air_state { MC264_COL_AIR } else { MC264_COL_FLUID }
+}
+
+@inline(always)
+priv fn aq_is_water(dim: Mc264CompiledDim, fk: u8) -> bool {
+    if fk != AQ_FLUID_DEFAULT { return false }
+    dim.water_state != 0u32 && dim.default_fluid_state == dim.water_state
+}
+
+priv fn aq_surface_level(dim: Mc264CompiledDim, x: i32, z: i32, mut scratch: Mc264ChunkScratch) -> i32 {
+    let qx: i32 = (x >> 2i32) << 2i32
+    let qz: i32 = (z >> 2i32) << 2i32
+    // Cross-chunk persistent 64x64 quart direct-mapped cache (zero collisions across 16x16 chunks!).
+    let slot: u64 = (((((qx >> 2i32) & 63i32) << 6i32) | ((qz >> 2i32) & 63i32))).to_u64()
+    if scratch.aq_surf_ep[slot] == scratch.dim_cache_epoch
+        && scratch.aq_surf_qx[slot] == qx
+        && scratch.aq_surf_qz[slot] == qz
+    {
+        return scratch.aq_surf_val[slot]
+    }
+    let fv: f32 = mc264_eval_df_cached(dim, dim.aquifer_cfg.surface_level_df, qx, 0i32, qz, mut scratch)
+    let iv: i32 = mc_floor_f64(fv.to_f64())
+    scratch.aq_surf_ep[slot] = scratch.dim_cache_epoch
+    scratch.aq_surf_qx[slot] = qx
+    scratch.aq_surf_qz[slot] = qz
+    scratch.aq_surf_val[slot] = iv
+    iv
+}
+
+/// Initializes per-chunk `NoiseBasedAquifer` state (zero steady-state allocations).
+pub fn mc264_aquifer_init_chunk(
+    dim: Mc264CompiledDim,
+    bx0: i32,
+    bz0: i32,
+    mut scratch: Mc264ChunkScratch,
+) {
+    let min_gx: i32 = aq_grid_x(bx0 - 5i32)
+    let max_gx: i32 = aq_grid_x(bx0 + 15i32 - 5i32) + 1i32
+    let size_x: i32 = max_gx - min_gx + 1i32
+
+    let min_gy: i32 = aq_grid_y(dim.min_y + 1i32) - 1i32
+    let max_gy: i32 = aq_grid_y(dim.min_y + dim.height - 1i32 + 1i32) + 1i32
+    let size_y: i32 = max_gy - min_gy + 1i32
+
+    let min_gz: i32 = aq_grid_z(bz0 - 5i32)
+    let max_gz: i32 = aq_grid_z(bz0 + 15i32 - 5i32) + 1i32
+    let size_z: i32 = max_gz - min_gz + 1i32
+
+    let total: u64 = (size_x * size_y * size_z).to_u64()
+    while scratch.aq_loc_valid.len() < total {
+        scratch.aq_loc_valid.push(0u8)
+        scratch.aq_loc_x.push(0i32)
+        scratch.aq_loc_y.push(0i32)
+        scratch.aq_loc_z.push(0i32)
+        scratch.aq_stat_valid.push(0u8)
+        scratch.aq_stat_level.push(0i32)
+        scratch.aq_stat_kind.push(0u8)
+    }
+    let i: u64 = 0u64
+    while i < total {
+        scratch.aq_loc_valid[i] = 0u8
+        scratch.aq_stat_valid[i] = 0u8
+        i += 1u64
+    }
+
+    while scratch.aq_surf_ep.len() < AQ_SURF_CACHE_SIZE {
+        scratch.aq_surf_ep.push(0u32)
+        scratch.aq_surf_qx.push(0i32)
+        scratch.aq_surf_qz.push(0i32)
+        scratch.aq_surf_val.push(0i32)
+    }
+
+    scratch.aq_min_gx = min_gx
+    scratch.aq_min_gy = min_gy
+    scratch.aq_min_gz = min_gz
+    scratch.aq_size_x = size_x
+    scratch.aq_size_y = size_y
+    scratch.aq_size_z = size_z
+    scratch.aq_c12_valid = false
+
+    // Compute maxSurfaceLevel across `[fromGridX(min_gx, 0) .. fromGridX(max_gx, 9)]` x Z at quart stride 4.
+    let qx_lo: i32 = aq_from_grid_x(min_gx, 0i32) >> 2i32
+    let qx_hi: i32 = aq_from_grid_x(max_gx, 9i32) >> 2i32
+    let qz_lo: i32 = aq_from_grid_z(min_gz, 0i32) >> 2i32
+    let qz_hi: i32 = aq_from_grid_z(max_gz, 9i32) >> 2i32
+    let max_surf: i32 = MC264_I32_MIN
+    let qx: i32 = qx_lo
+    while qx <= qx_hi {
+        let qz: i32 = qz_lo
+        while qz <= qz_hi {
+            let sv: i32 = aq_surface_level(dim, qx << 2i32, qz << 2i32, mut scratch)
+            if sv > max_surf { max_surf = sv }
+            qz += 1i32
+        }
+        qx += 1i32
+    }
+    let adj: i32 = max_surf + 8i32
+    let skip_gy: i32 = aq_grid_y(adj + 12i32) + 1i32
+    scratch.aq_skip_above_y = aq_from_grid_y(skip_gy, 11i32) - 1i32
+}
+
+priv fn aq_compute_fluid(
+    dim: Mc264CompiledDim,
+    x: i32,
+    y: i32,
+    z: i32,
+    mut scratch: Mc264ChunkScratch,
+) -> (i32, u8) {
+    let (g_lvl, g_kind): (i32, u8) = aq_global_fluid(dim, y)
+    let min_surf: i32 = MC264_I32_MAX
+    let y_hi: i32 = y + 12i32
+    let y_lo: i32 = y - 12i32
+    let near_surface: bool = false
+
+    let ox_arr: [i32; 13] = [0i32, -2i32, -1i32, 0i32, 1i32, -3i32, -2i32, -1i32, 1i32, -2i32, -1i32, 0i32, 1i32]
+    let oz_arr: [i32; 13] = [0i32, -1i32, -1i32, -1i32, -1i32, 0i32, 0i32, 0i32, 0i32, 1i32, 1i32, 1i32, 1i32]
+
+    let k: u64 = 0u64
+    while k < 13u64 {
+        let ox: i32 = ox_arr[k]
+        let oz: i32 = oz_arr[k]
+        let sx: i32 = x + (ox << 4i32)
+        let sz: i32 = z + (oz << 4i32)
+        let surf: i32 = aq_surface_level(dim, sx, sz, mut scratch)
+        let adj: i32 = surf + 8i32
+        let is_self: bool = ox == 0i32 && oz == 0i32
+        if is_self && y_lo > adj {
+            return (g_lvl, g_kind)
+        }
+        let above_adj: bool = y_hi > adj
+        if above_adj || is_self {
+            let (sg_lvl, sg_kind): (i32, u8) = aq_global_fluid(dim, adj)
+            if aq_fluid_at(sg_lvl, sg_kind, adj) != AQ_FLUID_AIR {
+                if is_self { near_surface = true }
+                if above_adj { return (sg_lvl, sg_kind) }
+            }
+        }
+        if surf < min_surf { min_surf = surf }
+        k += 1u64
+    }
+
+    // computeSurfaceLevel
+    let excl: f64 = mc264_eval_df_cached(dim, dim.aquifer_cfg.exclusion_df, x, y, z, mut scratch).to_f64()
+    let flooded_a: f64 = -1.0f64
+    let flooded_b: f64 = -1.0f64
+    if excl <= 0.0f64 {
+        let depth_below_surf: i32 = (min_surf + 8i32) - y
+        let t_near: f64 = if near_surface {
+            // Mth.clampedMap(depth_below_surf, 0.0, 64.0, 1.0, 0.0)
+            let d: f64 = depth_below_surf.to_f64()
+            if d <= 0.0f64 { 1.0f64 } else if d >= 64.0f64 { 0.0f64 } else { 1.0f64 - d / 64.0f64 }
+        } else {
+            0.0f64
+        }
+        let raw_fl: f64 = mc264_eval_df_cached(dim, dim.aquifer_cfg.floodedness_df, x, y, z, mut scratch).to_f64()
+        let fl: f64 = if raw_fl < -1.0f64 { -1.0f64 } else if raw_fl > 1.0f64 { 1.0f64 } else { raw_fl }
+        // Mth.map(t_near, 1.0, 0.0, -0.3, 0.8) = -0.3 + ((t_near - 1.0) / -1.0) * (0.8 - (-0.3))
+        let th_hi: f64 = -0.3f64 + (1.0f64 - t_near) * 1.1f64
+        // Mth.map(t_near, 1.0, 0.0, -0.8, 0.4) = -0.8 + (1.0 - t_near) * 1.2
+        let th_lo: f64 = -0.8f64 + (1.0f64 - t_near) * 1.2f64
+        flooded_a = fl - th_lo
+        flooded_b = fl - th_hi
+    }
+
+    let lvl: i32 = if flooded_b > 0.0f64 {
+        g_lvl
+    } else if flooded_a > 0.0f64 {
+        // computeRandomizedFluidSurfaceLevel
+        let fx: i32 = mc264_floor_div(x, 16i32)
+        let fy: i32 = mc264_floor_div(y, 40i32)
+        let fz: i32 = mc264_floor_div(z, 16i32)
+        let base_y: i32 = fy * 40i32 + 20i32
+        let sp: f64 = (mc264_eval_df_cached(dim, dim.aquifer_cfg.spread_df, fx, fy, fz, mut scratch) * 10.0f32).to_f64()
+        let q: i32 = mc_floor_f64(sp / 3.0f64) * 3i32
+        let cand: i32 = base_y + q
+        if min_surf < cand { min_surf } else { cand }
+    } else {
+        MC264_WAY_BELOW_MIN_Y
+    }
+
+    // computeFluidType
+    let out_kind: u8 = g_kind
+    if lvl <= -10i32 && lvl != MC264_WAY_BELOW_MIN_Y && g_kind != AQ_FLUID_LAVA {
+        let lx: i32 = mc264_floor_div(x, 64i32)
+        let ly: i32 = mc264_floor_div(y, 40i32)
+        let lz: i32 = mc264_floor_div(z, 64i32)
+        let lv: f64 = mc264_eval_df_cached(dim, dim.aquifer_cfg.lava_df, lx, ly, lz, mut scratch).to_f64()
+        if std.f64.abs(lv) > 0.3f64 {
+            out_kind = AQ_FLUID_LAVA
+        }
+    }
+    (lvl, out_kind)
+}
+
+priv fn aq_get_status(dim: Mc264CompiledDim, idx: u64, mut scratch: Mc264ChunkScratch) -> (i32, u8) {
+    if scratch.aq_stat_valid[idx] != 0u8 {
+        return (scratch.aq_stat_level[idx], scratch.aq_stat_kind[idx])
+    }
+    let cx: i32 = scratch.aq_loc_x[idx]
+    let cy: i32 = scratch.aq_loc_y[idx]
+    let cz: i32 = scratch.aq_loc_z[idx]
+    let (lvl, kind): (i32, u8) = aq_compute_fluid(dim, cx, cy, cz, mut scratch)
+    scratch.aq_stat_level[idx] = lvl
+    scratch.aq_stat_kind[idx] = kind
+    scratch.aq_stat_valid[idx] = 1u8
+    (lvl, kind)
+}
+
+priv fn aq_calc_pressure(
+    dim: Mc264CompiledDim,
+    bx: i32,
+    by: i32,
+    bz: i32,
+    l1: i32,
+    k1: u8,
+    l2: i32,
+    k2: u8,
+    mut has_bar: bool,
+    mut bar_val: f64,
+    mut scratch: Mc264ChunkScratch,
+) -> f64 {
+    let f1: u8 = aq_fluid_at(l1, k1, by)
+    let f2: u8 = aq_fluid_at(l2, k2, by)
+    if (f1 == AQ_FLUID_LAVA && aq_is_water(dim, f2)) || (aq_is_water(dim, f1) && f2 == AQ_FLUID_LAVA) {
+        return 2.0f64
+    }
+    let diff: i32 = if l1 >= l2 { l1 - l2 } else { l2 - l1 }
+    if diff == 0i32 { return 0.0f64 }
+    let mid: f64 = 0.5f64 * (l1 + l2).to_f64()
+    let dist: f64 = (by.to_f64() + 0.5f64) - mid
+    let half_diff: f64 = diff.to_f64() / 2.0f64
+    let delta: f64 = half_diff - std.f64.abs(dist)
+    let q: f64 = if dist > 0.0f64 {
+        if delta > 0.0f64 { delta / 1.5f64 } else { delta / 2.5f64 }
+    } else {
+        let d3: f64 = 3.0f64 + delta
+        if d3 > 0.0f64 { d3 / 3.0f64 } else { d3 / 10.0f64 }
+    }
+    let bar: f64 = if q < -2.0f64 || q > 2.0f64 {
+        0.0f64
+    } else {
+        if !has_bar {
+            bar_val = mc264_eval_df_cached(dim, dim.aquifer_cfg.barrier_df, bx, by, bz, mut scratch).to_f64()
+            has_bar = true
+        }
+        bar_val
+    }
+    2.0f64 * (bar + q)
+}
+
+/// Exact `NoiseBasedAquifer.computeSubstance(bx, by, bz, density)`.
+/// Returns `MC264_COL_SOLID`, `MC264_COL_AIR`, `MC264_COL_FLUID`, or `MC264_COL_DEEP_LAVA`.
+pub fn mc264_aquifer_compute_substance(
+    dim: Mc264CompiledDim,
+    bx: i32,
+    by: i32,
+    bz: i32,
+    density: f64,
+    mut scratch: Mc264ChunkScratch,
+) -> u8 {
+    if density > 0.0f64 {
+        return MC264_COL_SOLID
+    }
+    let (g_lvl, g_kind): (i32, u8) = aq_global_fluid(dim, by)
+    let g_at: u8 = aq_fluid_at(g_lvl, g_kind, by)
+    if by > scratch.aq_skip_above_y {
+        return aq_kind_to_col(dim, g_at)
+    }
+    if g_at == AQ_FLUID_LAVA {
+        return MC264_COL_DEEP_LAVA
+    }
+
+    let gx0: i32 = aq_grid_x(bx - 5i32)
+    let gy0: i32 = aq_grid_y(by + 1i32)
+    let gz0: i32 = aq_grid_z(bz - 5i32)
+
+    // Cache the 12 surrounding aquifer cell centers for `(gx0, gy0, gz0)` (hits >95% across adjacent voxels!).
+    if !scratch.aq_c12_valid || scratch.aq_c12_gx != gx0 || scratch.aq_c12_gy != gy0 || scratch.aq_c12_gz != gz0 {
+        let min_gx: i32 = scratch.aq_min_gx
+        let min_gy: i32 = scratch.aq_min_gy
+        let min_gz: i32 = scratch.aq_min_gz
+        let sx: i32 = scratch.aq_size_x
+        let sz: i32 = scratch.aq_size_z
+        let k: u64 = 0u64
+        let ox: i32 = 0i32
+        while ox <= 1i32 {
+            let gx: i32 = gx0 + ox
+            let oy: i32 = -1i32
+            while oy <= 1i32 {
+                let gy: i32 = gy0 + oy
+                let oz: i32 = 0i32
+                while oz <= 1i32 {
+                    let gz: i32 = gz0 + oz
+                    let cidx: u64 = (((gy - min_gy) * sz + (gz - min_gz)) * sx + (gx - min_gx)).to_u64()
+                    let px: i32 = 0i32
+                    let py: i32 = 0i32
+                    let pz: i32 = 0i32
+                    if scratch.aq_loc_valid[cidx] != 0u8 {
+                        px = scratch.aq_loc_x[cidx]
+                        py = scratch.aq_loc_y[cidx]
+                        pz = scratch.aq_loc_z[cidx]
+                    } else {
+                        let r: McRng = dim.aquifer_cfg.pos_rng.at(gx, gy, gz)
+                        px = aq_from_grid_x(gx, r.next_int_bound(10i32))
+                        py = aq_from_grid_y(gy, r.next_int_bound(9i32))
+                        pz = aq_from_grid_z(gz, r.next_int_bound(10i32))
+                        scratch.aq_loc_x[cidx] = px
+                        scratch.aq_loc_y[cidx] = py
+                        scratch.aq_loc_z[cidx] = pz
+                        scratch.aq_loc_valid[cidx] = 1u8
+                    }
+                    scratch.aq_c12_x[k] = px
+                    scratch.aq_c12_y[k] = py
+                    scratch.aq_c12_z[k] = pz
+                    scratch.aq_c12_idx[k] = cidx.to_u32()
+                    k += 1u64
+                    oz += 1i32
+                }
+                oy += 1i32
+            }
+            ox += 1i32
+        }
+        scratch.aq_c12_gx = gx0
+        scratch.aq_c12_gy = gy0
+        scratch.aq_c12_gz = gz0
+        scratch.aq_c12_valid = true
+    }
+
+    let d1: i32 = MC264_I32_MAX
+    let d2: i32 = MC264_I32_MAX
+    let d3: i32 = MC264_I32_MAX
+    let i1: u64 = 0u64
+    let i2: u64 = 0u64
+    let i3: u64 = 0u64
+
+    let k: u64 = 0u64
+    while k < 12u64 {
+        let dx: i32 = scratch.aq_c12_x[k] - bx
+        let dy: i32 = scratch.aq_c12_y[k] - by
+        let dz: i32 = scratch.aq_c12_z[k] - bz
+        let dist: i32 = dx * dx + dy * dy + dz * dz
+        let cidx: u64 = scratch.aq_c12_idx[k].to_u64()
+        if d1 >= dist {
+            i3 = i2; i2 = i1; i1 = cidx
+            d3 = d2; d2 = d1; d1 = dist
+        } else if d2 >= dist {
+            i3 = i2; i2 = cidx
+            d3 = d2; d2 = dist
+        } else if d3 >= dist {
+            i3 = cidx
+            d3 = dist
+        }
+        k += 1u64
+    }
+
+    let (l1, k1): (i32, u8) = aq_get_status(dim, i1, mut scratch)
+    let sim12: f64 = 1.0f64 - (d2 - d1).to_f64() / 25.0f64
+    let f1: u8 = aq_fluid_at(l1, k1, by)
+    if sim12 <= 0.0f64 {
+        return aq_kind_to_col(dim, f1)
+    }
+    if aq_is_water(dim, f1) {
+        let (gb_lvl, gb_kind): (i32, u8) = aq_global_fluid(dim, by - 1i32)
+        if aq_fluid_at(gb_lvl, gb_kind, by - 1i32) == AQ_FLUID_LAVA {
+            return aq_kind_to_col(dim, f1)
+        }
+    }
+
+    let has_bar: bool = false
+    let bar_val: f64 = 0.0f64
+    let (l2, k2): (i32, u8) = aq_get_status(dim, i2, mut scratch)
+    let p12: f64 = sim12 * aq_calc_pressure(dim, bx, by, bz, l1, k1, l2, k2, mut has_bar, mut bar_val, mut scratch)
+    if density + p12 > 0.0f64 {
+        return MC264_COL_SOLID
+    }
+    let (l3, k3): (i32, u8) = aq_get_status(dim, i3, mut scratch)
+    let sim13: f64 = 1.0f64 - (d3 - d1).to_f64() / 25.0f64
+    if sim13 > 0.0f64 {
+        let p13: f64 = sim12 * sim13 * aq_calc_pressure(dim, bx, by, bz, l1, k1, l3, k3, mut has_bar, mut bar_val, mut scratch)
+        if density + p13 > 0.0f64 {
+            return MC264_COL_SOLID
+        }
+    }
+    let sim23: f64 = 1.0f64 - (d3 - d2).to_f64() / 25.0f64
+    if sim23 > 0.0f64 {
+        let p23: f64 = sim12 * sim23 * aq_calc_pressure(dim, bx, by, bz, l2, k2, l3, k3, mut has_bar, mut bar_val, mut scratch)
+        if density + p23 > 0.0f64 {
+            return MC264_COL_SOLID
+        }
+    }
+    aq_kind_to_col(dim, f1)
+}
+
+// ============================================================================
+// Exact Minecraft 26.4.1 `SurfaceExtensions` (Badlands Pillars + Icebergs)
+// ============================================================================
+
+/// Exact `SurfaceExtensions.extendErodedBadlands(NoiseColumn, wx, wz)`.
+/// Mutates `scratch.col_kinds` for column `col_idx` and returns the updated `top_iy`
+/// (leaving `scratch.col_max_y` untouched so neighboring column gradients stay exact!).
+pub fn mc264_extend_eroded_badlands(
+    dim: Mc264CompiledDim,
+    wx: i32,
+    wz: i32,
+    col_idx: u64,
+    orig_top_iy: i32,
+    mut scratch: Mc264ChunkScratch,
+) -> i32 {
+    let s_val: f64 = std.f64.abs(
+        dim.normal_noises[dim.badlands_surface_idx.to_u64()].get(wx.to_f64(), 0.0f64, wz.to_f64()).to_f64() * 8.25f64,
+    )
+    let p_val: f64 = (dim.normal_noises[dim.badlands_pillar_idx.to_u64()]
+        .get(wx.to_f64() * 0.2f64, 0.0f64, wz.to_f64() * 0.2f64) * 15.0f32).to_f64()
+    let pillar: f64 = if s_val < p_val { s_val } else { p_val }
+    if pillar <= 0.0f64 {
+        return orig_top_iy
+    }
+    let roof: f64 = std.f64.abs(
+        dim.normal_noises[dim.badlands_roof_idx.to_u64()]
+            .get(wx.to_f64() * 0.75f64, 0.0f64, wz.to_f64() * 0.75f64).to_f64() * 1.5f64,
+    )
+    let roof_h: f64 = std.f64.ceil(roof * 50.0f64) + 24.0f64
+    let pil_h: f64 = pillar * pillar * 2.5f64
+    let raw_top: f64 = 64.0f64 + (if pil_h < roof_h { pil_h } else { roof_h })
+    let max_by: i32 = dim.min_y + dim.height - 1i32
+    let top_y_f: i32 = mc_floor_f64(raw_top)
+    let cap_y: i32 = if top_y_f < max_by { top_y_f } else { max_by }
+    let orig_top_by: i32 = dim.min_y + orig_top_iy
+    if orig_top_by + 1i32 > cap_y {
+        return orig_top_iy
+    }
+
+    let h_u: u64 = dim.height.to_u64()
+    let base: u64 = col_idx * h_u
+    let is_water_default: bool = dim.water_state != 0u32 && dim.default_fluid_state == dim.water_state
+
+    // Scan down from cap_y: break on SOLID, abort on WATER!
+    let wy: i32 = cap_y
+    while wy >= dim.min_y {
+        let kind: u8 = scratch.col_kinds[base + (wy - dim.min_y).to_u64()]
+        if kind == MC264_COL_SOLID {
+            break
+        }
+        if kind == MC264_COL_FLUID && is_water_default {
+            return orig_top_iy
+        }
+        wy -= 1i32
+    }
+
+    // Fill down from cap_y while AIR.
+    let new_top: i32 = orig_top_iy
+    wy = cap_y
+    while wy >= dim.min_y {
+        let iy: i32 = wy - dim.min_y
+        if scratch.col_kinds[base + iy.to_u64()] != MC264_COL_AIR {
+            break
+        }
+        scratch.col_kinds[base + iy.to_u64()] = MC264_COL_SOLID
+        if iy > new_top { new_top = iy }
+        wy -= 1i32
+    }
+    new_top
+}
+
+/// Exact `SurfaceExtensions.extendFrozenOcean(min_surf_level, biome, blockCol, wx, wz, start_y)`.
+pub fn mc264_extend_frozen_ocean(
+    dim: Mc264CompiledDim,
+    min_surf_level: i32,
+    is_deep: bool,
+    wx: i32,
+    wz: i32,
+    lx: i32,
+    lz: i32,
+    start_y: i32,
+    mut work: worldgen.ChunkWork,
+    scratch: Mc264ChunkScratch,
+) {
+    let s_val: f64 = std.f64.abs(
+        dim.normal_noises[dim.iceberg_surface_idx.to_u64()].get(wx.to_f64(), 0.0f64, wz.to_f64()).to_f64() * 8.25f64,
+    )
+    let p_val: f64 = (dim.normal_noises[dim.iceberg_pillar_idx.to_u64()]
+        .get(wx.to_f64() * 1.28f64, 0.0f64, wz.to_f64() * 1.28f64) * 15.0f32).to_f64()
+    let pillar: f64 = if s_val < p_val { s_val } else { p_val }
+    if pillar <= 1.8f64 {
+        return
+    }
+    let roof: f64 = std.f64.abs(
+        dim.normal_noises[dim.iceberg_roof_idx.to_u64()]
+            .get(wx.to_f64() * 1.17f64, 0.0f64, wz.to_f64() * 1.17f64).to_f64() * 1.5f64,
+    )
+    let roof_h: f64 = std.f64.ceil(roof * 40.0f64) + 14.0f64
+    let pil_h: f64 = pillar * pillar * 1.2f64
+    let ice_h: f64 = if pil_h < roof_h { pil_h } else { roof_h }
+    if dim.frozen_ocean_noises.should_melt_iceberg(wx, wz, is_deep) {
+        ice_h -= 2.0f64
+    }
+    if ice_h <= 2.0f64 {
+        return
+    }
+
+    let sea: i32 = dim.sea_level
+    let ice_bot: f64 = sea.to_f64() - ice_h - 7.0f64
+    let ice_top: f64 = ice_h + sea.to_f64()
+    let rng: McRng = dim.world_pos_rng.at(wx, 0i32, wz)
+    let max_snow: i32 = 2i32 + rng.next_int_bound(4i32)
+    let snow_min_y: i32 = sea + 18i32 + rng.next_int_bound(10i32)
+    let snow_cnt: i32 = 0i32
+
+    let top_i: i32 = ice_top.to_i32()
+    let bot_i: i32 = ice_bot.to_i32()
+    let y: i32 = if start_y > top_i + 1i32 { start_y } else { top_i + 1i32 }
+
+    let min_y: i32 = dim.min_y
+    let max_y_excl: i32 = min_y + dim.height
+    let air: u32 = dim.air_state
+    let water: u32 = dim.water_state
+    let packed_ice: u32 = dim.block_ids[dim.packed_ice_block_idx.to_u64()]
+    let snow_blk: u32 = dim.block_ids[dim.snow_block_idx.to_u64()]
+    let xz_off: u64 = (lz.to_u64() << 4u64) | lx.to_u64()
+
+    while y >= min_surf_level {
+        let cur: u32 = if y >= min_y && y < max_y_excl {
+            work.voxels[((y - min_y).to_u64() << 8u64) | xz_off]
+        } else {
+            air
+        }
+        let place: bool = false
+        if cur == air && y < top_i && rng.next_double() > 0.01f64 {
+            place = true
+        } else if water != 0u32 && cur == water && y > bot_i && y < sea && rng.next_double() > 0.15f64 {
+            place = true
+        }
+        if place {
+            let st: u32 = if snow_cnt <= max_snow && y > snow_min_y {
+                snow_cnt += 1i32
+                snow_blk
+            } else {
+                packed_ice
+            }
+            if y >= min_y && y < max_y_excl {
+                if !dim.has_carvers || !scratch.carve_mask.is_carved(lx, y, lz) {
+                    work.voxels[((y - min_y).to_u64() << 8u64) | xz_off] = st
+                }
+            }
+        }
+        y -= 1i32
+    }
+}

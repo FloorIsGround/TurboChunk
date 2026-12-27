@@ -1,0 +1,1281 @@
+namespace chunk_turbo_lib
+
+// Exact Minecraft 26.4.1 `BiomeSource` (`fixed`, `the_end`, `checkerboard`, `multi_noise` with
+// `nether` / `overworld` presets or arbitrary inline datapack parameter lists), `Climate$RTree`,
+// and `BiomeManager` Voronoi zoom matching `minecraft-26.4.1-client.jar` bit-for-bit.
+
+pub const MC264_BS_FIXED: u8 = 0u8
+pub const MC264_BS_THE_END: u8 = 1u8
+pub const MC264_BS_CHECKERBOARD: u8 = 2u8
+pub const MC264_BS_MULTI_NOISE: u8 = 3u8
+
+priv const MC264_RTREE_MAX_CHILDREN: u64 = 19u64
+
+/// Exact `Climate.quantizeCoord(float)` (`(long)(v * 10000.0f)`).
+@inline(always)
+pub fn mc_climate_quantize(v: f32) -> i64 {
+    (v * 10000.0f32).to_i64()
+}
+
+/// Exact `Climate$Parameter` closed/quantized interval `[min, max]`.
+@derive(Copy, Eq)
+pub struct McClimateParam {
+    pub lo: i64
+    pub hi: i64
+}
+
+pub fn McClimateParam.point(v: f32) -> McClimateParam {
+    let q: i64 = mc_climate_quantize(v)
+    McClimateParam { lo: q, hi: q }
+}
+
+pub fn McClimateParam.span(a: f32, b: f32) -> McClimateParam {
+    McClimateParam { lo: mc_climate_quantize(a), hi: mc_climate_quantize(b) }
+}
+
+/// Exact `Climate$Parameter.distance(long)` matching MC 26.4.1 bytecode verbatim:
+/// `long l1 = value - max + 1L; long l2 = min - value; return l1 > 0L ? l1 : Math.max(l2, 0L);`
+@inline(always)
+pub fn McClimateParam.distance(p: McClimateParam, v: i64) -> i64 {
+    let d_hi: i64 = v - p.hi + 1i64
+    if d_hi > 0i64 {
+        return d_hi
+    }
+    let d_lo: i64 = p.lo - v
+    if d_lo > 0i64 { d_lo } else { 0i64 }
+}
+
+/// 7-axis parameter box (`temperature, humidity, continentalness, erosion, depth, weirdness, offset`)
+/// mapped to an interned biome index `biome_idx`.
+@derive(Copy, Eq)
+pub struct McClimateEntry {
+    pub lo: [i64; 7]
+    pub hi: [i64; 7]
+    pub biome_idx: u16
+}
+
+/// Flattened `Climate$RTree` node (either leaf with `child_count == 0` or internal subtree).
+@derive(Copy, Eq)
+pub struct McClimateRNode {
+    pub lo: [i64; 7]
+    pub hi: [i64; 7]
+    pub child_start: u32
+    pub child_count: u32
+    pub biome_idx: u16
+}
+
+@inline(always)
+priv fn rnode_distance(nd: McClimateRNode, target: [i64; 7]) -> i64 {
+    let sum: i64 = 0i64
+    let i: u64 = 0u64
+    while i < 7u64 {
+        let v: i64 = target[i]
+        let d_hi: i64 = v - nd.hi[i] + 1i64
+        let d: i64 = if d_hi > 0i64 {
+            d_hi
+        } else {
+            let d_lo: i64 = nd.lo[i] - v
+            if d_lo > 0i64 { d_lo } else { 0i64 }
+        }
+        sum += d * d
+        i += 1u64
+    }
+    sum
+}
+
+priv fn rnode_mid_sum(nd: McClimateRNode) -> i64 {
+    let s: i64 = 0i64
+    let i: u64 = 0u64
+    while i < 7u64 {
+        let m: i64 = (nd.lo[i] + nd.hi[i]) / 2i64
+        s += if m < 0i64 { -m } else { m }
+        i += 1u64
+    }
+    s
+}
+
+priv fn rnode_mid_key(nd: McClimateRNode, axis: u64, abs_val: bool) -> i64 {
+    let m: i64 = (nd.lo[axis] + nd.hi[axis]) / 2i64
+    if abs_val && m < 0i64 { -m } else { m }
+}
+
+priv fn rnode_cmp_axes(a: McClimateRNode, b: McClimateRNode, first_axis: u64, abs_val: bool) -> i32 {
+    let k: u64 = 0u64
+    while k < 7u64 {
+        let ax: u64 = (first_axis + k) % 7u64
+        let ka: i64 = rnode_mid_key(a, ax, abs_val)
+        let kb: i64 = rnode_mid_key(b, ax, abs_val)
+        if ka < kb { return -1i32 }
+        if ka > kb { return 1i32 }
+        k += 1u64
+    }
+    0i32
+}
+
+priv fn rnode_merge_box(children: [McClimateRNode]) -> ([i64; 7], [i64; 7]) {
+    let lo: [i64; 7] = children[0u64].lo
+    let hi: [i64; 7] = children[0u64].hi
+    let i: u64 = 1u64
+    while i < children.len() {
+        let ax: u64 = 0u64
+        while ax < 7u64 {
+            if children[i].lo[ax] < lo[ax] { lo[ax] = children[i].lo[ax] }
+            if children[i].hi[ax] > hi[ax] { hi[ax] = children[i].hi[ax] }
+            ax += 1u64
+        }
+        i += 1u64
+    }
+    (lo, hi)
+}
+
+priv fn rnode_box_cost(lo: [i64; 7], hi: [i64; 7]) -> i64 {
+    let c: i64 = 0i64
+    let ax: u64 = 0u64
+    while ax < 7u64 {
+        let d: i64 = hi[ax] - lo[ax]
+        c += if d < 0i64 { -d } else { d }
+        ax += 1u64
+    }
+    c
+}
+
+/// Stable merge/insertion sort for `Climate$RTree` node slices (matching Java TimSort tie stability).
+priv fn rnode_sort_by_axis(mut arr: Vec<McClimateRNode>, first_axis: u64, abs_val: bool) {
+    let n: u64 = arr.len()
+    if n <= 1u64 { return }
+    let tmp: Vec<McClimateRNode> = Vec.filled<McClimateRNode>(n, arr[0u64])
+    let width: u64 = 1u64
+    while width < n {
+        let left: u64 = 0u64
+        while left < n {
+            let mid: u64 = if left + width < n { left + width } else { n }
+            let right: u64 = if left + 2u64 * width < n { left + 2u64 * width } else { n }
+            let i: u64 = left
+            let j: u64 = mid
+            let k: u64 = left
+            while i < mid && j < right {
+                if rnode_cmp_axes(arr[i], arr[j], first_axis, abs_val) <= 0i32 {
+                    tmp[k] = arr[i]
+                    i += 1u64
+                } else {
+                    tmp[k] = arr[j]
+                    j += 1u64
+                }
+                k += 1u64
+            }
+            while i < mid { tmp[k] = arr[i]; i += 1u64; k += 1u64 }
+            while j < right { tmp[k] = arr[j]; j += 1u64; k += 1u64 }
+            let m: u64 = left
+            while m < right { arr[m] = tmp[m]; m += 1u64 }
+            left += 2u64 * width
+        }
+        width *= 2u64
+    }
+}
+
+priv fn rnode_sort_by_mid_sum(mut arr: Vec<McClimateRNode>) {
+    let n: u64 = arr.len()
+    let i: u64 = 1u64
+    while i < n {
+        let key: McClimateRNode = arr[i]
+        let kv: i64 = rnode_mid_sum(key)
+        let j: u64 = i
+        while j > 0u64 && rnode_mid_sum(arr[j - 1u64]) > kv {
+            arr[j] = arr[j - 1u64]
+            j -= 1u64
+        }
+        arr[j] = key
+        i += 1u64
+    }
+}
+
+priv fn rtree_bucket_size(n: u64) -> u64 {
+    let nf: f64 = n.to_f64() - 0.01f64
+    if nf <= 1.0f64 { return 1u64 }
+    let exp_f: f64 = std.f64.floor(std.f64.log2(nf) / std.f64.log2(MC264_RTREE_MAX_CHILDREN.to_f64()))
+    let sz: u64 = std.f64.pow(MC264_RTREE_MAX_CHILDREN.to_f64(), exp_f).to_u64()
+    if sz == 0u64 { 1u64 } else { sz }
+}
+
+priv fn rtree_build_rec(
+    mut items: Vec<McClimateRNode>,
+    mut arena: Vec<McClimateRNode>,
+) -> McClimateRNode {
+    let n: u64 = items.len()
+    if n == 1u64 {
+        return items[0u64]
+    }
+    if n <= MC264_RTREE_MAX_CHILDREN {
+        rnode_sort_by_mid_sum(mut items)
+        let (lo, hi): ([i64; 7], [i64; 7]) = rnode_merge_box(items.view_of())
+        let start: u32 = arena.len().to_u32()
+        let i: u64 = 0u64
+        while i < n {
+            arena.push(items[i])
+            i += 1u64
+        }
+        return McClimateRNode {
+            lo: lo,
+            hi: hi,
+            child_start: start,
+            child_count: n.to_u32(),
+            biome_idx: 0u16,
+        }
+    }
+
+    let bsize: u64 = rtree_bucket_size(n)
+    let best_cost: i64 = 9_223_372_036_854_775_807i64
+    let best_axis: u64 = 0u64
+    let ax: u64 = 0u64
+    while ax < 7u64 {
+        rnode_sort_by_axis(mut items, ax, false)
+        let cost: i64 = 0i64
+        let pos: u64 = 0u64
+        while pos < n {
+            let end: u64 = if pos + bsize < n { pos + bsize } else { n }
+            let (blo, bhi): ([i64; 7], [i64; 7]) = rnode_merge_box(items.view_of()[pos..end])
+            cost += rnode_box_cost(blo, bhi)
+            pos = end
+        }
+        if cost < best_cost {
+            best_cost = cost
+            best_axis = ax
+        }
+        ax += 1u64
+    }
+
+    rnode_sort_by_axis(mut items, best_axis, false)
+    // Bucketize along `best_axis`, build sub-boxes, sort buckets by `abs(mid)` along `best_axis`,
+    // then recursively build each bucket matching `Climate$RTree.build`.
+    let b_starts: Vec<u64> = Vec.new<u64>()
+    let b_ends: Vec<u64> = Vec.new<u64>()
+    let b_meta: Vec<McClimateRNode> = Vec.new<McClimateRNode>()
+    let pos: u64 = 0u64
+    let bi: u32 = 0u32
+    while pos < n {
+        let end: u64 = if pos + bsize < n { pos + bsize } else { n }
+        let (blo, bhi): ([i64; 7], [i64; 7]) = rnode_merge_box(items.view_of()[pos..end])
+        b_starts.push(pos)
+        b_ends.push(end)
+        b_meta.push(McClimateRNode {
+            lo: blo,
+            hi: bhi,
+            child_start: bi,
+            child_count: 0u32,
+            biome_idx: 0u16,
+        })
+        pos = end
+        bi += 1u32
+    }
+    rnode_sort_by_axis(mut b_meta, best_axis, true)
+
+    let built_children: Vec<McClimateRNode> = Vec.with_capacity<McClimateRNode>(b_meta.len())
+    let k: u64 = 0u64
+    while k < b_meta.len() {
+        let orig_b: u64 = b_meta[k].child_start.to_u64()
+        let s: u64 = b_starts[orig_b]
+        let e: u64 = b_ends[orig_b]
+        let sub_vec: Vec<McClimateRNode> = Vec.with_capacity<McClimateRNode>(e - s)
+        let j: u64 = s
+        while j < e {
+            sub_vec.push(items[j])
+            j += 1u64
+        }
+        built_children.push(rtree_build_rec(mut sub_vec, mut arena))
+        k += 1u64
+    }
+
+    let (rlo, rhi): ([i64; 7], [i64; 7]) = rnode_merge_box(built_children.view_of())
+    let cstart: u32 = arena.len().to_u32()
+    k = 0u64
+    while k < built_children.len() {
+        arena.push(built_children[k])
+        k += 1u64
+    }
+    McClimateRNode {
+        lo: rlo,
+        hi: rhi,
+        child_start: cstart,
+        child_count: built_children.len().to_u32(),
+        biome_idx: 0u16,
+    }
+}
+
+/// Flattened `Climate$RTree` with exact Mojang search semantics.
+pub struct McClimateRTree {
+    pub nodes: Vec<McClimateRNode>
+    pub root: u32
+}
+
+pub fn McClimateRTree.empty() -> McClimateRTree {
+    McClimateRTree { nodes: Vec.new<McClimateRNode>(), root: 0u32 }
+}
+
+pub fn McClimateRTree.build(entries: [McClimateEntry]) -> McClimateRTree {
+    if entries.len() == 0u64 {
+        return McClimateRTree.empty()
+    }
+    let leaves: Vec<McClimateRNode> = Vec.with_capacity<McClimateRNode>(entries.len())
+    let i: u64 = 0u64
+    while i < entries.len() {
+        leaves.push(McClimateRNode {
+            lo: entries[i].lo,
+            hi: entries[i].hi,
+            child_start: 0u32,
+            child_count: 0u32,
+            biome_idx: entries[i].biome_idx,
+        })
+        i += 1u64
+    }
+    let arena: Vec<McClimateRNode> = Vec.with_capacity<McClimateRNode>(entries.len() * 2u64)
+    let root_nd: McClimateRNode = rtree_build_rec(mut leaves, mut arena)
+    let root_idx: u32 = arena.len().to_u32()
+    arena.push(root_nd)
+    McClimateRTree { nodes: move arena, root: root_idx }
+}
+
+priv fn rtree_search_rec(
+    nodes: [McClimateRNode],
+    node_idx: u32,
+    target: [i64; 7],
+    best_leaf: u32,
+    best_dist: i64,
+) -> (u32, i64) {
+    let nd: McClimateRNode = nodes[node_idx.to_u64()]
+    if nd.child_count == 0u32 {
+        return (node_idx, rnode_distance(nd, target))
+    }
+    let cur_best: u32 = best_leaf
+    let cur_dist: i64 = best_dist
+    let i: u32 = 0u32
+    while i < nd.child_count {
+        let cidx: u32 = nd.child_start + i
+        let cd: i64 = rnode_distance(nodes[cidx.to_u64()], target)
+        if cd < cur_dist {
+            if nodes[cidx.to_u64()].child_count == 0u32 {
+                cur_dist = cd
+                cur_best = cidx
+            } else {
+                let (cand_leaf, cand_dist): (u32, i64) = rtree_search_rec(nodes, cidx, target, cur_best, cur_dist)
+                if cand_dist < cur_dist {
+                    cur_dist = cand_dist
+                    cur_best = cand_leaf
+                }
+            }
+        }
+        i += 1u32
+    }
+    (cur_best, cur_dist)
+}
+
+/// Exact `Climate$RTree.search(quantized_target, lastResult)` with stateful `last_leaf` hint.
+/// Matches Mojang's `Climate$RTree` tie-breaking AND returns O(1) whenever `last_leaf` contains
+/// `target` (`init_dist == 0`, mathematically impossible for any other leaf to have `dist < 0`).
+@inline(always)
+pub fn McClimateRTree.search_quantized_with_hint(
+    tree: McClimateRTree,
+    qt: i64,
+    qh: i64,
+    qc: i64,
+    qe: i64,
+    qd: i64,
+    qw: i64,
+    mut last_leaf: u32,
+) -> u16 {
+    let n: u64 = tree.nodes.len()
+    if n == 0u64 { return 0u16 }
+    let target: [i64; 7] = [qt, qh, qc, qe, qd, qw, 0i64]
+    let init_best: u32 = tree.root
+    let init_dist: i64 = 9_223_372_036_854_775_807i64
+    if last_leaf.to_u64() < n {
+        init_best = last_leaf
+        init_dist = rnode_distance(tree.nodes[last_leaf.to_u64()], target)
+        if init_dist == 0i64 {
+            return tree.nodes[last_leaf.to_u64()].biome_idx
+        }
+    }
+    let (leaf_idx, _dist): (u32, i64) = rtree_search_rec(
+        tree.nodes.view_of(),
+        tree.root,
+        target,
+        init_best,
+        init_dist,
+    )
+    last_leaf = leaf_idx
+    tree.nodes[leaf_idx.to_u64()].biome_idx
+}
+
+/// Exact `Climate$RTree.search(target, lastResult)` with stateful `last_leaf` hint.
+pub fn McClimateRTree.search_with_hint(
+    tree: McClimateRTree,
+    t: f32,
+    h: f32,
+    c: f32,
+    e: f32,
+    d: f32,
+    w: f32,
+    mut last_leaf: u32,
+) -> u16 {
+    tree.search_quantized_with_hint(
+        mc_climate_quantize(t),
+        mc_climate_quantize(h),
+        mc_climate_quantize(c),
+        mc_climate_quantize(e),
+        mc_climate_quantize(d),
+        mc_climate_quantize(w),
+        mut last_leaf,
+    )
+}
+
+/// Exact `Climate$RTree.search` returning the winning interned `biome_idx`.
+pub fn McClimateRTree.search(tree: McClimateRTree, t: f32, h: f32, c: f32, e: f32, d: f32, w: f32) -> u16 {
+    let none_hint: u32 = 0xFFFF_FFFFu32
+    tree.search_with_hint(t, h, c, e, d, w, mut none_hint)
+}
+
+/// Compiled `BiomeSource` for any MC 26.4.1 dimension.
+pub struct Mc264BiomeSource {
+    pub kind: u8
+    /// Interned canonical biome names (`"ns:path"`). Every biome index is `0..biome_names.len()-1`.
+    pub biome_names: Vec<str>
+    /// For `MC264_BS_CHECKERBOARD`: `bit_shift = scale + 2`, palette indices in `checker_biomes`.
+    pub checker_shift: i32
+    pub checker_biomes: Vec<u16>
+    /// For `MC264_BS_MULTI_NOISE`: compiled `Climate$RTree`.
+    pub rtree: McClimateRTree
+    /// For `MC264_BS_THE_END`: interned indices of the 5 End biomes.
+    pub end_main_idx: u16
+    pub end_high_idx: u16
+    pub end_mid_idx: u16
+    pub end_small_idx: u16
+    pub end_barrens_idx: u16
+}
+
+pub fn Mc264BiomeSource.intern_biome(mut names: Vec<str>, raw: str) -> u16 {
+    let cid: str = mc264_canonical_id(raw)
+    let i: u64 = 0u64
+    while i < names.len() {
+        if names[i] == cid { return i.to_u16() }
+        i += 1u64
+    }
+    let idx: u16 = names.len().to_u16()
+    names.push(move cid)
+    idx
+}
+
+priv fn parse_climate_param_json(doc: JsonDoc, idx: u32) -> Option<McClimateParam> {
+    let k: u8 = doc.kind(idx)
+    if k == JSON_NUM {
+        let .Some(v) = doc.as_f64(idx) else { return .None }
+        return .Some(McClimateParam.point(v.to_f32()))
+    }
+    if k == JSON_ARR && doc.arr_len(idx) == 2u32 {
+        let .Some(a_i) = doc.arr_get(idx, 0u32) else { return .None }
+        let .Some(b_i) = doc.arr_get(idx, 1u32) else { return .None }
+        let .Some(a) = doc.as_f64(a_i) else { return .None }
+        let .Some(b) = doc.as_f64(b_i) else { return .None }
+        return .Some(McClimateParam.span(a.to_f32(), b.to_f32()))
+    }
+    if k == JSON_OBJ {
+        let .Some(mn_i) = doc.obj_get(idx, "min") else { return .None }
+        let .Some(mx_i) = doc.obj_get(idx, "max") else { return .None }
+        let .Some(a) = doc.as_f64(mn_i) else { return .None }
+        let .Some(b) = doc.as_f64(mx_i) else { return .None }
+        return .Some(McClimateParam.span(a.to_f32(), b.to_f32()))
+    }
+    .None
+}
+
+priv fn make_nether_pt(mut names: Vec<str>, t: f32, h: f32, off: f32, bname: str) -> McClimateEntry {
+    let bidx: u16 = Mc264BiomeSource.intern_biome(mut names, bname)
+    let qt: i64 = mc_climate_quantize(t)
+    let qh: i64 = mc_climate_quantize(h)
+    let qo: i64 = mc_climate_quantize(off)
+    McClimateEntry {
+        lo: [qt, qh, 0i64, 0i64, 0i64, 0i64, qo],
+        hi: [qt, qh, 0i64, 0i64, 0i64, 0i64, qo],
+        biome_idx: bidx,
+    }
+}
+
+priv fn make_nether_entries(mut names: Vec<str>) -> Vec<McClimateEntry> {
+    let out: Vec<McClimateEntry> = Vec.with_capacity<McClimateEntry>(5u64)
+    out.push(make_nether_pt(mut names, 0.0f32, 0.0f32, 0.0f32, "minecraft:nether_wastes"))
+    out.push(make_nether_pt(mut names, 0.0f32, -0.5f32, 0.0f32, "minecraft:soul_sand_valley"))
+    out.push(make_nether_pt(mut names, 0.4f32, 0.0f32, 0.0f32, "minecraft:crimson_forest"))
+    out.push(make_nether_pt(mut names, 0.0f32, 0.5f32, 0.375f32, "minecraft:warped_forest"))
+    out.push(make_nether_pt(mut names, -0.5f32, 0.0f32, 0.175f32, "minecraft:basalt_deltas"))
+    out
+}
+
+// ============================================================================
+// Exact MC 26.4.1 `OverworldBiomeBuilder` (`"preset": "minecraft:overworld"`)
+// ============================================================================
+
+@inline(always)
+priv fn cparam_span(a: McClimateParam, b: McClimateParam) -> McClimateParam {
+    McClimateParam {
+        lo: if a.lo < b.lo { a.lo } else { b.lo },
+        hi: if a.hi > b.hi { a.hi } else { b.hi },
+    }
+}
+
+priv fn ow_push_pt(
+    mut out: Vec<McClimateEntry>,
+    t: McClimateParam,
+    h: McClimateParam,
+    c: McClimateParam,
+    e: McClimateParam,
+    d: McClimateParam,
+    w: McClimateParam,
+    off: f32,
+    bidx: u16,
+) {
+    let qo: i64 = mc_climate_quantize(off)
+    out.push(McClimateEntry {
+        lo: [t.lo, h.lo, c.lo, e.lo, d.lo, w.lo, qo],
+        hi: [t.hi, h.hi, c.hi, e.hi, d.hi, w.hi, qo],
+        biome_idx: bidx,
+    })
+}
+
+priv fn ow_add_surface(
+    mut out: Vec<McClimateEntry>,
+    t: McClimateParam, h: McClimateParam, c: McClimateParam, e: McClimateParam, w: McClimateParam,
+    off: f32, bidx: u16,
+) {
+    ow_push_pt(mut out, t, h, c, e, McClimateParam.point(0.0f32), w, off, bidx)
+    ow_push_pt(mut out, t, h, c, e, McClimateParam.point(1.0f32), w, off, bidx)
+}
+
+priv fn ow_add_underground(
+    mut out: Vec<McClimateEntry>,
+    t: McClimateParam, h: McClimateParam, c: McClimateParam, e: McClimateParam, w: McClimateParam,
+    off: f32, bidx: u16,
+) {
+    ow_push_pt(mut out, t, h, c, e, McClimateParam.span(0.2f32, 0.9f32), w, off, bidx)
+}
+
+priv fn ow_add_bottom(
+    mut out: Vec<McClimateEntry>,
+    t: McClimateParam, h: McClimateParam, c: McClimateParam, e: McClimateParam, w: McClimateParam,
+    off: f32, bidx: u16,
+) {
+    ow_push_pt(mut out, t, h, c, e, McClimateParam.point(1.1f32), w, off, bidx)
+}
+
+priv struct OwBiomeIds {
+    pub full: McClimateParam
+    pub temps: [McClimateParam; 5]
+    pub hums: [McClimateParam; 5]
+    pub eros: [McClimateParam; 7]
+    pub frozen: McClimateParam
+    pub unfrozen: McClimateParam
+    pub c_mush: McClimateParam
+    pub c_deep_ocean: McClimateParam
+    pub c_ocean: McClimateParam
+    pub c_coast: McClimateParam
+    pub c_inland: McClimateParam
+    pub c_near: McClimateParam
+    pub c_mid: McClimateParam
+    pub c_far: McClimateParam
+    pub oceans: [u16; 10]
+    pub middle: [u16; 25]
+    pub middle_var: [u16; 25]
+    pub plateau: [u16; 25]
+    pub plateau_var: [u16; 25]
+    pub shattered: [u16; 25]
+    pub mushroom_fields: u16
+    pub stony_shore: u16
+    pub swamp: u16
+    pub mangrove_swamp: u16
+    pub river: u16
+    pub frozen_river: u16
+    pub windswept_savanna: u16
+    pub snowy_beach: u16
+    pub desert: u16
+    pub beach: u16
+    pub badlands: u16
+    pub eroded_badlands: u16
+    pub wooded_badlands: u16
+    pub jagged_peaks: u16
+    pub frozen_peaks: u16
+    pub stony_peaks: u16
+    pub snowy_slopes: u16
+    pub grove: u16
+    pub dripstone_caves: u16
+    pub lush_caves: u16
+    pub sulfur_caves: u16
+    pub deep_dark: u16
+    pub ice_caves: u16
+}
+
+priv const OW_NONE_BIOME: u16 = 65_535u16
+
+priv fn ow_pick_middle(ow: OwBiomeIds, ti: u64, hi: u64, w: McClimateParam) -> u16 {
+    let idx: u64 = ti * 5u64 + hi
+    if w.hi < 0i64 { return ow.middle[idx] }
+    let v: u16 = ow.middle_var[idx]
+    if v == OW_NONE_BIOME { ow.middle[idx] } else { v }
+}
+
+priv fn ow_pick_badlands(ow: OwBiomeIds, hi: u64, w: McClimateParam) -> u16 {
+    if hi < 2u64 {
+        return if w.hi < 0i64 { ow.badlands } else { ow.eroded_badlands }
+    }
+    if hi < 3u64 { return ow.badlands }
+    ow.wooded_badlands
+}
+
+priv fn ow_pick_middle_or_badlands(ow: OwBiomeIds, ti: u64, hi: u64, w: McClimateParam) -> u16 {
+    if ti == 4u64 { ow_pick_badlands(ow, hi, w) } else { ow_pick_middle(ow, ti, hi, w) }
+}
+
+priv fn ow_pick_plateau(ow: OwBiomeIds, ti: u64, hi: u64, w: McClimateParam) -> u16 {
+    let idx: u64 = ti * 5u64 + hi
+    if w.hi >= 0i64 {
+        let v: u16 = ow.plateau_var[idx]
+        if v != OW_NONE_BIOME { return v }
+    }
+    ow.plateau[idx]
+}
+
+priv fn ow_pick_slope(ow: OwBiomeIds, ti: u64, hi: u64, w: McClimateParam) -> u16 {
+    if ti >= 3u64 { return ow_pick_plateau(ow, ti, hi, w) }
+    if hi <= 1u64 { ow.snowy_slopes } else { ow.grove }
+}
+
+priv fn ow_pick_middle_or_badlands_or_slope(ow: OwBiomeIds, ti: u64, hi: u64, w: McClimateParam) -> u16 {
+    if ti == 0u64 { ow_pick_slope(ow, ti, hi, w) } else { ow_pick_middle_or_badlands(ow, ti, hi, w) }
+}
+
+priv fn ow_maybe_windswept_savanna(ow: OwBiomeIds, ti: u64, hi: u64, w: McClimateParam, fallback: u16) -> u16 {
+    if ti > 1u64 && hi < 4u64 && w.hi >= 0i64 { ow.windswept_savanna } else { fallback }
+}
+
+priv fn ow_pick_beach(ow: OwBiomeIds, ti: u64) -> u16 {
+    if ti == 0u64 { ow.snowy_beach } else if ti == 4u64 { ow.desert } else { ow.beach }
+}
+
+priv fn ow_pick_shattered_coast(ow: OwBiomeIds, ti: u64, hi: u64, w: McClimateParam) -> u16 {
+    let b: u16 = if w.hi >= 0i64 { ow_pick_middle(ow, ti, hi, w) } else { ow_pick_beach(ow, ti) }
+    ow_maybe_windswept_savanna(ow, ti, hi, w, b)
+}
+
+priv fn ow_pick_peak(ow: OwBiomeIds, ti: u64, hi: u64, w: McClimateParam) -> u16 {
+    if ti <= 2u64 {
+        return if w.hi < 0i64 { ow.jagged_peaks } else { ow.frozen_peaks }
+    }
+    if ti == 3u64 { return ow.stony_peaks }
+    ow_pick_badlands(ow, hi, w)
+}
+
+priv fn ow_pick_shattered(ow: OwBiomeIds, ti: u64, hi: u64, w: McClimateParam) -> u16 {
+    let v: u16 = ow.shattered[ti * 5u64 + hi]
+    if v == OW_NONE_BIOME { ow_pick_middle(ow, ti, hi, w) } else { v }
+}
+
+priv fn ow_add_peaks(ow: OwBiomeIds, mut out: Vec<McClimateEntry>, w: McClimateParam) {
+    let ti: u64 = 0u64
+    while ti < 5u64 {
+        let tp: McClimateParam = ow.temps[ti]
+        let hi: u64 = 0u64
+        while hi < 5u64 {
+            let hp: McClimateParam = ow.hums[hi]
+            let b_mid: u16 = ow_pick_middle(ow, ti, hi, w)
+            let b_mb: u16 = ow_pick_middle_or_badlands(ow, ti, hi, w)
+            let b_mbs: u16 = ow_pick_middle_or_badlands_or_slope(ow, ti, hi, w)
+            let b_plat: u16 = ow_pick_plateau(ow, ti, hi, w)
+            let b_shat: u16 = ow_pick_shattered(ow, ti, hi, w)
+            let b_ws: u16 = ow_maybe_windswept_savanna(ow, ti, hi, w, b_shat)
+            let b_peak: u16 = ow_pick_peak(ow, ti, hi, w)
+            ow_add_surface(mut out, tp, hp, cparam_span(ow.c_coast, ow.c_far), ow.eros[0u64], w, 0.0f32, b_peak)
+            ow_add_surface(mut out, tp, hp, cparam_span(ow.c_coast, ow.c_near), ow.eros[1u64], w, 0.0f32, b_mbs)
+            ow_add_surface(mut out, tp, hp, cparam_span(ow.c_mid, ow.c_far), ow.eros[1u64], w, 0.0f32, b_peak)
+            ow_add_surface(mut out, tp, hp, cparam_span(ow.c_coast, ow.c_near), cparam_span(ow.eros[2u64], ow.eros[3u64]), w, 0.0f32, b_mid)
+            ow_add_surface(mut out, tp, hp, cparam_span(ow.c_mid, ow.c_far), ow.eros[2u64], w, 0.0f32, b_plat)
+            ow_add_surface(mut out, tp, hp, ow.c_mid, ow.eros[3u64], w, 0.0f32, b_mb)
+            ow_add_surface(mut out, tp, hp, ow.c_far, ow.eros[3u64], w, 0.0f32, b_plat)
+            ow_add_surface(mut out, tp, hp, cparam_span(ow.c_coast, ow.c_far), ow.eros[4u64], w, 0.0f32, b_mid)
+            ow_add_surface(mut out, tp, hp, cparam_span(ow.c_coast, ow.c_near), ow.eros[5u64], w, 0.0f32, b_ws)
+            ow_add_surface(mut out, tp, hp, cparam_span(ow.c_mid, ow.c_far), ow.eros[5u64], w, 0.0f32, b_shat)
+            ow_add_surface(mut out, tp, hp, cparam_span(ow.c_coast, ow.c_far), ow.eros[6u64], w, 0.0f32, b_mid)
+            hi += 1u64
+        }
+        ti += 1u64
+    }
+}
+
+priv fn ow_add_high_slice(ow: OwBiomeIds, mut out: Vec<McClimateEntry>, w: McClimateParam) {
+    let ti: u64 = 0u64
+    while ti < 5u64 {
+        let tp: McClimateParam = ow.temps[ti]
+        let hi: u64 = 0u64
+        while hi < 5u64 {
+            let hp: McClimateParam = ow.hums[hi]
+            let b_mid: u16 = ow_pick_middle(ow, ti, hi, w)
+            let b_mb: u16 = ow_pick_middle_or_badlands(ow, ti, hi, w)
+            let b_mbs: u16 = ow_pick_middle_or_badlands_or_slope(ow, ti, hi, w)
+            let b_plat: u16 = ow_pick_plateau(ow, ti, hi, w)
+            let b_shat: u16 = ow_pick_shattered(ow, ti, hi, w)
+            let b_ws: u16 = ow_maybe_windswept_savanna(ow, ti, hi, w, b_mid)
+            let b_slope: u16 = ow_pick_slope(ow, ti, hi, w)
+            let b_peak: u16 = ow_pick_peak(ow, ti, hi, w)
+            ow_add_surface(mut out, tp, hp, ow.c_coast, cparam_span(ow.eros[0u64], ow.eros[1u64]), w, 0.0f32, b_mid)
+            ow_add_surface(mut out, tp, hp, ow.c_near, ow.eros[0u64], w, 0.0f32, b_slope)
+            ow_add_surface(mut out, tp, hp, cparam_span(ow.c_mid, ow.c_far), ow.eros[0u64], w, 0.0f32, b_peak)
+            ow_add_surface(mut out, tp, hp, ow.c_near, ow.eros[1u64], w, 0.0f32, b_mbs)
+            ow_add_surface(mut out, tp, hp, cparam_span(ow.c_mid, ow.c_far), ow.eros[1u64], w, 0.0f32, b_slope)
+            ow_add_surface(mut out, tp, hp, cparam_span(ow.c_coast, ow.c_near), cparam_span(ow.eros[2u64], ow.eros[3u64]), w, 0.0f32, b_mid)
+            ow_add_surface(mut out, tp, hp, cparam_span(ow.c_mid, ow.c_far), ow.eros[2u64], w, 0.0f32, b_plat)
+            ow_add_surface(mut out, tp, hp, ow.c_mid, ow.eros[3u64], w, 0.0f32, b_mb)
+            ow_add_surface(mut out, tp, hp, ow.c_far, ow.eros[3u64], w, 0.0f32, b_plat)
+            ow_add_surface(mut out, tp, hp, cparam_span(ow.c_coast, ow.c_far), ow.eros[4u64], w, 0.0f32, b_mid)
+            ow_add_surface(mut out, tp, hp, cparam_span(ow.c_coast, ow.c_near), ow.eros[5u64], w, 0.0f32, b_ws)
+            ow_add_surface(mut out, tp, hp, cparam_span(ow.c_mid, ow.c_far), ow.eros[5u64], w, 0.0f32, b_shat)
+            ow_add_surface(mut out, tp, hp, cparam_span(ow.c_coast, ow.c_far), ow.eros[6u64], w, 0.0f32, b_mid)
+            hi += 1u64
+        }
+        ti += 1u64
+    }
+}
+
+priv fn ow_add_mid_slice(ow: OwBiomeIds, mut out: Vec<McClimateEntry>, w: McClimateParam) {
+    ow_add_surface(mut out, ow.full, ow.full, ow.c_coast, cparam_span(ow.eros[0u64], ow.eros[2u64]), w, 0.0f32, ow.stony_shore)
+    ow_add_surface(mut out, cparam_span(ow.temps[1u64], ow.temps[2u64]), ow.full, cparam_span(ow.c_near, ow.c_far), ow.eros[6u64], w, 0.0f32, ow.swamp)
+    ow_add_surface(mut out, cparam_span(ow.temps[3u64], ow.temps[4u64]), ow.full, cparam_span(ow.c_near, ow.c_far), ow.eros[6u64], w, 0.0f32, ow.mangrove_swamp)
+    let ti: u64 = 0u64
+    while ti < 5u64 {
+        let tp: McClimateParam = ow.temps[ti]
+        let hi: u64 = 0u64
+        while hi < 5u64 {
+            let hp: McClimateParam = ow.hums[hi]
+            let b_mid: u16 = ow_pick_middle(ow, ti, hi, w)
+            let b_mb: u16 = ow_pick_middle_or_badlands(ow, ti, hi, w)
+            let b_mbs: u16 = ow_pick_middle_or_badlands_or_slope(ow, ti, hi, w)
+            let b_shat: u16 = ow_pick_shattered(ow, ti, hi, w)
+            let b_plat: u16 = ow_pick_plateau(ow, ti, hi, w)
+            let b_beach: u16 = ow_pick_beach(ow, ti)
+            let b_ws: u16 = ow_maybe_windswept_savanna(ow, ti, hi, w, b_mid)
+            let b_sc: u16 = ow_pick_shattered_coast(ow, ti, hi, w)
+            let b_slope: u16 = ow_pick_slope(ow, ti, hi, w)
+            ow_add_surface(mut out, tp, hp, cparam_span(ow.c_near, ow.c_far), ow.eros[0u64], w, 0.0f32, b_slope)
+            ow_add_surface(mut out, tp, hp, cparam_span(ow.c_near, ow.c_mid), ow.eros[1u64], w, 0.0f32, b_mbs)
+            ow_add_surface(mut out, tp, hp, ow.c_far, ow.eros[1u64], w, 0.0f32, if ti == 0u64 { b_slope } else { b_plat })
+            ow_add_surface(mut out, tp, hp, ow.c_near, ow.eros[2u64], w, 0.0f32, b_mid)
+            ow_add_surface(mut out, tp, hp, ow.c_mid, ow.eros[2u64], w, 0.0f32, b_mb)
+            ow_add_surface(mut out, tp, hp, ow.c_far, ow.eros[2u64], w, 0.0f32, b_plat)
+            ow_add_surface(mut out, tp, hp, cparam_span(ow.c_coast, ow.c_near), ow.eros[3u64], w, 0.0f32, b_mid)
+            ow_add_surface(mut out, tp, hp, cparam_span(ow.c_mid, ow.c_far), ow.eros[3u64], w, 0.0f32, b_mb)
+            if w.hi < 0i64 {
+                ow_add_surface(mut out, tp, hp, ow.c_coast, ow.eros[4u64], w, 0.0f32, b_beach)
+                ow_add_surface(mut out, tp, hp, cparam_span(ow.c_near, ow.c_far), ow.eros[4u64], w, 0.0f32, b_mid)
+            } else {
+                ow_add_surface(mut out, tp, hp, cparam_span(ow.c_coast, ow.c_far), ow.eros[4u64], w, 0.0f32, b_mid)
+            }
+            ow_add_surface(mut out, tp, hp, ow.c_coast, ow.eros[5u64], w, 0.0f32, b_sc)
+            ow_add_surface(mut out, tp, hp, ow.c_near, ow.eros[5u64], w, 0.0f32, b_ws)
+            ow_add_surface(mut out, tp, hp, cparam_span(ow.c_mid, ow.c_far), ow.eros[5u64], w, 0.0f32, b_shat)
+            if w.hi < 0i64 {
+                ow_add_surface(mut out, tp, hp, ow.c_coast, ow.eros[6u64], w, 0.0f32, b_beach)
+            } else {
+                ow_add_surface(mut out, tp, hp, ow.c_coast, ow.eros[6u64], w, 0.0f32, b_mid)
+            }
+            if ti == 0u64 {
+                ow_add_surface(mut out, tp, hp, cparam_span(ow.c_near, ow.c_far), ow.eros[6u64], w, 0.0f32, b_mid)
+            }
+            hi += 1u64
+        }
+        ti += 1u64
+    }
+}
+
+priv fn ow_add_low_slice(ow: OwBiomeIds, mut out: Vec<McClimateEntry>, w: McClimateParam) {
+    ow_add_surface(mut out, ow.full, ow.full, ow.c_coast, cparam_span(ow.eros[0u64], ow.eros[2u64]), w, 0.0f32, ow.stony_shore)
+    ow_add_surface(mut out, cparam_span(ow.temps[1u64], ow.temps[2u64]), ow.full, cparam_span(ow.c_near, ow.c_far), ow.eros[6u64], w, 0.0f32, ow.swamp)
+    ow_add_surface(mut out, cparam_span(ow.temps[3u64], ow.temps[4u64]), ow.full, cparam_span(ow.c_near, ow.c_far), ow.eros[6u64], w, 0.0f32, ow.mangrove_swamp)
+    let ti: u64 = 0u64
+    while ti < 5u64 {
+        let tp: McClimateParam = ow.temps[ti]
+        let hi: u64 = 0u64
+        while hi < 5u64 {
+            let hp: McClimateParam = ow.hums[hi]
+            let b_mid: u16 = ow_pick_middle(ow, ti, hi, w)
+            let b_mb: u16 = ow_pick_middle_or_badlands(ow, ti, hi, w)
+            let b_mbs: u16 = ow_pick_middle_or_badlands_or_slope(ow, ti, hi, w)
+            let b_beach: u16 = ow_pick_beach(ow, ti)
+            let b_ws: u16 = ow_maybe_windswept_savanna(ow, ti, hi, w, b_mid)
+            let b_sc: u16 = ow_pick_shattered_coast(ow, ti, hi, w)
+            ow_add_surface(mut out, tp, hp, ow.c_near, cparam_span(ow.eros[0u64], ow.eros[1u64]), w, 0.0f32, b_mb)
+            ow_add_surface(mut out, tp, hp, cparam_span(ow.c_mid, ow.c_far), cparam_span(ow.eros[0u64], ow.eros[1u64]), w, 0.0f32, b_mbs)
+            ow_add_surface(mut out, tp, hp, ow.c_near, cparam_span(ow.eros[2u64], ow.eros[3u64]), w, 0.0f32, b_mid)
+            ow_add_surface(mut out, tp, hp, cparam_span(ow.c_mid, ow.c_far), cparam_span(ow.eros[2u64], ow.eros[3u64]), w, 0.0f32, b_mb)
+            ow_add_surface(mut out, tp, hp, ow.c_coast, cparam_span(ow.eros[3u64], ow.eros[4u64]), w, 0.0f32, b_beach)
+            ow_add_surface(mut out, tp, hp, cparam_span(ow.c_near, ow.c_far), ow.eros[4u64], w, 0.0f32, b_mid)
+            ow_add_surface(mut out, tp, hp, ow.c_coast, ow.eros[5u64], w, 0.0f32, b_sc)
+            ow_add_surface(mut out, tp, hp, ow.c_near, ow.eros[5u64], w, 0.0f32, b_ws)
+            ow_add_surface(mut out, tp, hp, cparam_span(ow.c_mid, ow.c_far), ow.eros[5u64], w, 0.0f32, b_mid)
+            ow_add_surface(mut out, tp, hp, ow.c_coast, ow.eros[6u64], w, 0.0f32, b_beach)
+            if ti == 0u64 {
+                ow_add_surface(mut out, tp, hp, cparam_span(ow.c_near, ow.c_far), ow.eros[6u64], w, 0.0f32, b_mid)
+            }
+            hi += 1u64
+        }
+        ti += 1u64
+    }
+}
+
+priv fn ow_add_valleys(ow: OwBiomeIds, mut out: Vec<McClimateEntry>, w: McClimateParam) {
+    ow_add_surface(mut out, ow.frozen, ow.full, ow.c_coast, cparam_span(ow.eros[0u64], ow.eros[1u64]), w, 0.0f32, if w.hi < 0i64 { ow.stony_shore } else { ow.frozen_river })
+    ow_add_surface(mut out, ow.unfrozen, ow.full, ow.c_coast, cparam_span(ow.eros[0u64], ow.eros[1u64]), w, 0.0f32, if w.hi < 0i64 { ow.stony_shore } else { ow.river })
+    ow_add_surface(mut out, ow.frozen, ow.full, ow.c_near, cparam_span(ow.eros[0u64], ow.eros[1u64]), w, 0.0f32, ow.frozen_river)
+    ow_add_surface(mut out, ow.unfrozen, ow.full, ow.c_near, cparam_span(ow.eros[0u64], ow.eros[1u64]), w, 0.0f32, ow.river)
+    ow_add_surface(mut out, ow.frozen, ow.full, cparam_span(ow.c_coast, ow.c_far), cparam_span(ow.eros[2u64], ow.eros[5u64]), w, 0.0f32, ow.frozen_river)
+    ow_add_surface(mut out, ow.unfrozen, ow.full, cparam_span(ow.c_coast, ow.c_far), cparam_span(ow.eros[2u64], ow.eros[5u64]), w, 0.0f32, ow.river)
+    ow_add_surface(mut out, ow.frozen, ow.full, ow.c_coast, ow.eros[6u64], w, 0.0f32, ow.frozen_river)
+    ow_add_surface(mut out, ow.unfrozen, ow.full, ow.c_coast, ow.eros[6u64], w, 0.0f32, ow.river)
+    ow_add_surface(mut out, cparam_span(ow.temps[1u64], ow.temps[2u64]), ow.full, cparam_span(ow.c_inland, ow.c_far), ow.eros[6u64], w, 0.0f32, ow.swamp)
+    ow_add_surface(mut out, cparam_span(ow.temps[3u64], ow.temps[4u64]), ow.full, cparam_span(ow.c_inland, ow.c_far), ow.eros[6u64], w, 0.0f32, ow.mangrove_swamp)
+    ow_add_surface(mut out, ow.frozen, ow.full, cparam_span(ow.c_inland, ow.c_far), ow.eros[6u64], w, 0.0f32, ow.frozen_river)
+    let ti: u64 = 0u64
+    while ti < 5u64 {
+        let tp: McClimateParam = ow.temps[ti]
+        let hi: u64 = 0u64
+        while hi < 5u64 {
+            let hp: McClimateParam = ow.hums[hi]
+            let b_mb: u16 = ow_pick_middle_or_badlands(ow, ti, hi, w)
+            ow_add_surface(mut out, tp, hp, cparam_span(ow.c_mid, ow.c_far), cparam_span(ow.eros[0u64], ow.eros[1u64]), w, 0.0f32, b_mb)
+            hi += 1u64
+        }
+        ti += 1u64
+    }
+}
+
+priv fn make_overworld_entries(mut names: Vec<str>) -> Vec<McClimateEntry> {
+    let b_deep_frozen_ocean: u16 = Mc264BiomeSource.intern_biome(mut names, "minecraft:deep_frozen_ocean")
+    let b_deep_cold_ocean: u16 = Mc264BiomeSource.intern_biome(mut names, "minecraft:deep_cold_ocean")
+    let b_deep_ocean: u16 = Mc264BiomeSource.intern_biome(mut names, "minecraft:deep_ocean")
+    let b_deep_lukewarm_ocean: u16 = Mc264BiomeSource.intern_biome(mut names, "minecraft:deep_lukewarm_ocean")
+    let b_warm_ocean: u16 = Mc264BiomeSource.intern_biome(mut names, "minecraft:warm_ocean")
+    let b_frozen_ocean: u16 = Mc264BiomeSource.intern_biome(mut names, "minecraft:frozen_ocean")
+    let b_cold_ocean: u16 = Mc264BiomeSource.intern_biome(mut names, "minecraft:cold_ocean")
+    let b_ocean: u16 = Mc264BiomeSource.intern_biome(mut names, "minecraft:ocean")
+    let b_lukewarm_ocean: u16 = Mc264BiomeSource.intern_biome(mut names, "minecraft:lukewarm_ocean")
+    let b_snowy_plains: u16 = Mc264BiomeSource.intern_biome(mut names, "minecraft:snowy_plains")
+    let b_snowy_taiga: u16 = Mc264BiomeSource.intern_biome(mut names, "minecraft:snowy_taiga")
+    let b_taiga: u16 = Mc264BiomeSource.intern_biome(mut names, "minecraft:taiga")
+    let b_plains: u16 = Mc264BiomeSource.intern_biome(mut names, "minecraft:plains")
+    let b_forest: u16 = Mc264BiomeSource.intern_biome(mut names, "minecraft:forest")
+    let b_old_growth_spruce_taiga: u16 = Mc264BiomeSource.intern_biome(mut names, "minecraft:old_growth_spruce_taiga")
+    let b_flower_forest: u16 = Mc264BiomeSource.intern_biome(mut names, "minecraft:flower_forest")
+    let b_birch_forest: u16 = Mc264BiomeSource.intern_biome(mut names, "minecraft:birch_forest")
+    let b_dark_forest: u16 = Mc264BiomeSource.intern_biome(mut names, "minecraft:dark_forest")
+    let b_savanna: u16 = Mc264BiomeSource.intern_biome(mut names, "minecraft:savanna")
+    let b_jungle: u16 = Mc264BiomeSource.intern_biome(mut names, "minecraft:jungle")
+    let b_desert: u16 = Mc264BiomeSource.intern_biome(mut names, "minecraft:desert")
+    let b_ice_spikes: u16 = Mc264BiomeSource.intern_biome(mut names, "minecraft:ice_spikes")
+    let b_dappled_forest: u16 = Mc264BiomeSource.intern_biome(mut names, "minecraft:dappled_forest")
+    let b_old_growth_pine_taiga: u16 = Mc264BiomeSource.intern_biome(mut names, "minecraft:old_growth_pine_taiga")
+    let b_sunflower_plains: u16 = Mc264BiomeSource.intern_biome(mut names, "minecraft:sunflower_plains")
+    let b_old_growth_birch_forest: u16 = Mc264BiomeSource.intern_biome(mut names, "minecraft:old_growth_birch_forest")
+    let b_sparse_jungle: u16 = Mc264BiomeSource.intern_biome(mut names, "minecraft:sparse_jungle")
+    let b_bamboo_jungle: u16 = Mc264BiomeSource.intern_biome(mut names, "minecraft:bamboo_jungle")
+    let b_meadow: u16 = Mc264BiomeSource.intern_biome(mut names, "minecraft:meadow")
+    let b_pale_garden: u16 = Mc264BiomeSource.intern_biome(mut names, "minecraft:pale_garden")
+    let b_savanna_plateau: u16 = Mc264BiomeSource.intern_biome(mut names, "minecraft:savanna_plateau")
+    let b_badlands: u16 = Mc264BiomeSource.intern_biome(mut names, "minecraft:badlands")
+    let b_wooded_badlands: u16 = Mc264BiomeSource.intern_biome(mut names, "minecraft:wooded_badlands")
+    let b_cherry_grove: u16 = Mc264BiomeSource.intern_biome(mut names, "minecraft:cherry_grove")
+    let b_eroded_badlands: u16 = Mc264BiomeSource.intern_biome(mut names, "minecraft:eroded_badlands")
+    let b_windswept_gravelly_hills: u16 = Mc264BiomeSource.intern_biome(mut names, "minecraft:windswept_gravelly_hills")
+    let b_windswept_hills: u16 = Mc264BiomeSource.intern_biome(mut names, "minecraft:windswept_hills")
+    let b_windswept_forest: u16 = Mc264BiomeSource.intern_biome(mut names, "minecraft:windswept_forest")
+
+    let temps: [McClimateParam; 5] = [
+        McClimateParam.span(-1.0f32, -0.45f32),
+        McClimateParam.span(-0.45f32, -0.15f32),
+        McClimateParam.span(-0.15f32, 0.2f32),
+        McClimateParam.span(0.2f32, 0.55f32),
+        McClimateParam.span(0.55f32, 1.0f32),
+    ]
+    let hums: [McClimateParam; 5] = [
+        McClimateParam.span(-1.0f32, -0.35f32),
+        McClimateParam.span(-0.35f32, -0.1f32),
+        McClimateParam.span(-0.1f32, 0.1f32),
+        McClimateParam.span(0.1f32, 0.3f32),
+        McClimateParam.span(0.3f32, 1.0f32),
+    ]
+    let eros: [McClimateParam; 7] = [
+        McClimateParam.span(-1.0f32, -0.78f32),
+        McClimateParam.span(-0.78f32, -0.375f32),
+        McClimateParam.span(-0.375f32, -0.2225f32),
+        McClimateParam.span(-0.2225f32, 0.05f32),
+        McClimateParam.span(0.05f32, 0.45f32),
+        McClimateParam.span(0.45f32, 0.55f32),
+        McClimateParam.span(0.55f32, 1.0f32),
+    ]
+    let ow: OwBiomeIds = OwBiomeIds {
+        full: McClimateParam.span(-1.0f32, 1.0f32),
+        temps: temps,
+        hums: hums,
+        eros: eros,
+        frozen: temps[0u64],
+        unfrozen: cparam_span(temps[1u64], temps[4u64]),
+        c_mush: McClimateParam.span(-1.2f32, -1.05f32),
+        c_deep_ocean: McClimateParam.span(-1.05f32, -0.455f32),
+        c_ocean: McClimateParam.span(-0.455f32, -0.19f32),
+        c_coast: McClimateParam.span(-0.19f32, -0.11f32),
+        c_inland: McClimateParam.span(-0.11f32, 0.55f32),
+        c_near: McClimateParam.span(-0.11f32, 0.03f32),
+        c_mid: McClimateParam.span(0.03f32, 0.3f32),
+        c_far: McClimateParam.span(0.3f32, 1.0f32),
+        oceans: [
+            b_deep_frozen_ocean, b_deep_cold_ocean, b_deep_ocean, b_deep_lukewarm_ocean, b_warm_ocean,
+            b_frozen_ocean, b_cold_ocean, b_ocean, b_lukewarm_ocean, b_warm_ocean,
+        ],
+        middle: [
+            b_snowy_plains, b_snowy_plains, b_snowy_plains, b_snowy_taiga, b_taiga,
+            b_plains, b_plains, b_forest, b_taiga, b_old_growth_spruce_taiga,
+            b_flower_forest, b_plains, b_forest, b_birch_forest, b_dark_forest,
+            b_savanna, b_savanna, b_forest, b_jungle, b_jungle,
+            b_desert, b_desert, b_desert, b_desert, b_desert,
+        ],
+        middle_var: [
+            b_ice_spikes, OW_NONE_BIOME, b_snowy_taiga, OW_NONE_BIOME, OW_NONE_BIOME,
+            b_dappled_forest, OW_NONE_BIOME, OW_NONE_BIOME, OW_NONE_BIOME, b_old_growth_pine_taiga,
+            b_sunflower_plains, OW_NONE_BIOME, OW_NONE_BIOME, b_old_growth_birch_forest, OW_NONE_BIOME,
+            OW_NONE_BIOME, OW_NONE_BIOME, b_plains, b_sparse_jungle, b_bamboo_jungle,
+            OW_NONE_BIOME, OW_NONE_BIOME, OW_NONE_BIOME, OW_NONE_BIOME, OW_NONE_BIOME,
+        ],
+        plateau: [
+            b_snowy_plains, b_snowy_plains, b_snowy_plains, b_snowy_taiga, b_snowy_taiga,
+            b_meadow, b_meadow, b_forest, b_taiga, b_old_growth_spruce_taiga,
+            b_meadow, b_meadow, b_meadow, b_meadow, b_pale_garden,
+            b_savanna_plateau, b_savanna_plateau, b_forest, b_forest, b_jungle,
+            b_badlands, b_badlands, b_badlands, b_wooded_badlands, b_wooded_badlands,
+        ],
+        plateau_var: [
+            b_ice_spikes, OW_NONE_BIOME, OW_NONE_BIOME, OW_NONE_BIOME, OW_NONE_BIOME,
+            b_cherry_grove, OW_NONE_BIOME, b_meadow, b_meadow, b_old_growth_pine_taiga,
+            b_cherry_grove, b_cherry_grove, b_forest, b_birch_forest, OW_NONE_BIOME,
+            OW_NONE_BIOME, OW_NONE_BIOME, OW_NONE_BIOME, OW_NONE_BIOME, OW_NONE_BIOME,
+            b_eroded_badlands, b_eroded_badlands, OW_NONE_BIOME, OW_NONE_BIOME, OW_NONE_BIOME,
+        ],
+        shattered: [
+            b_windswept_gravelly_hills, b_windswept_gravelly_hills, b_windswept_hills, b_windswept_forest, b_windswept_forest,
+            b_windswept_gravelly_hills, b_windswept_gravelly_hills, b_windswept_hills, b_windswept_forest, b_windswept_forest,
+            b_windswept_hills, b_windswept_hills, b_windswept_hills, b_windswept_forest, b_windswept_forest,
+            OW_NONE_BIOME, OW_NONE_BIOME, OW_NONE_BIOME, OW_NONE_BIOME, OW_NONE_BIOME,
+            OW_NONE_BIOME, OW_NONE_BIOME, OW_NONE_BIOME, OW_NONE_BIOME, OW_NONE_BIOME,
+        ],
+        mushroom_fields: Mc264BiomeSource.intern_biome(mut names, "minecraft:mushroom_fields"),
+        stony_shore: Mc264BiomeSource.intern_biome(mut names, "minecraft:stony_shore"),
+        swamp: Mc264BiomeSource.intern_biome(mut names, "minecraft:swamp"),
+        mangrove_swamp: Mc264BiomeSource.intern_biome(mut names, "minecraft:mangrove_swamp"),
+        river: Mc264BiomeSource.intern_biome(mut names, "minecraft:river"),
+        frozen_river: Mc264BiomeSource.intern_biome(mut names, "minecraft:frozen_river"),
+        windswept_savanna: Mc264BiomeSource.intern_biome(mut names, "minecraft:windswept_savanna"),
+        snowy_beach: Mc264BiomeSource.intern_biome(mut names, "minecraft:snowy_beach"),
+        desert: b_desert,
+        beach: Mc264BiomeSource.intern_biome(mut names, "minecraft:beach"),
+        badlands: b_badlands,
+        eroded_badlands: b_eroded_badlands,
+        wooded_badlands: b_wooded_badlands,
+        jagged_peaks: Mc264BiomeSource.intern_biome(mut names, "minecraft:jagged_peaks"),
+        frozen_peaks: Mc264BiomeSource.intern_biome(mut names, "minecraft:frozen_peaks"),
+        stony_peaks: Mc264BiomeSource.intern_biome(mut names, "minecraft:stony_peaks"),
+        snowy_slopes: Mc264BiomeSource.intern_biome(mut names, "minecraft:snowy_slopes"),
+        grove: Mc264BiomeSource.intern_biome(mut names, "minecraft:grove"),
+        dripstone_caves: Mc264BiomeSource.intern_biome(mut names, "minecraft:dripstone_caves"),
+        lush_caves: Mc264BiomeSource.intern_biome(mut names, "minecraft:lush_caves"),
+        sulfur_caves: Mc264BiomeSource.intern_biome(mut names, "minecraft:sulfur_caves"),
+        deep_dark: Mc264BiomeSource.intern_biome(mut names, "minecraft:deep_dark"),
+        ice_caves: Mc264BiomeSource.intern_biome(mut names, "minecraft:ice_caves"),
+    }
+
+    let out: Vec<McClimateEntry> = Vec.with_capacity<McClimateEntry>(8000u64)
+    // 1. addOffCoastBiomes
+    ow_add_surface(mut out, ow.full, ow.full, ow.c_mush, ow.full, ow.full, 0.0f32, ow.mushroom_fields)
+    let ti: u64 = 0u64
+    while ti < 5u64 {
+        ow_add_surface(mut out, ow.temps[ti], ow.full, ow.c_deep_ocean, ow.full, ow.full, 0.0f32, ow.oceans[ti])
+        ow_add_surface(mut out, ow.temps[ti], ow.full, ow.c_ocean, ow.full, ow.full, 0.0f32, ow.oceans[5u64 + ti])
+        ti += 1u64
+    }
+    // 2. addInlandBiomes
+    ow_add_mid_slice(ow, mut out, McClimateParam.span(-1.0f32, -0.93333334f32))
+    ow_add_high_slice(ow, mut out, McClimateParam.span(-0.93333334f32, -0.7666667f32))
+    ow_add_peaks(ow, mut out, McClimateParam.span(-0.7666667f32, -0.56666666f32))
+    ow_add_high_slice(ow, mut out, McClimateParam.span(-0.56666666f32, -0.4f32))
+    ow_add_mid_slice(ow, mut out, McClimateParam.span(-0.4f32, -0.26666668f32))
+    ow_add_low_slice(ow, mut out, McClimateParam.span(-0.26666668f32, -0.05f32))
+    ow_add_valleys(ow, mut out, McClimateParam.span(-0.05f32, 0.05f32))
+    ow_add_low_slice(ow, mut out, McClimateParam.span(0.05f32, 0.26666668f32))
+    ow_add_mid_slice(ow, mut out, McClimateParam.span(0.26666668f32, 0.4f32))
+    ow_add_high_slice(ow, mut out, McClimateParam.span(0.4f32, 0.56666666f32))
+    ow_add_peaks(ow, mut out, McClimateParam.span(0.56666666f32, 0.7666667f32))
+    ow_add_high_slice(ow, mut out, McClimateParam.span(0.7666667f32, 0.93333334f32))
+    ow_add_mid_slice(ow, mut out, McClimateParam.span(0.93333334f32, 1.0f32))
+    // 3. addUndergroundBiomes
+    ow_add_underground(mut out, ow.full, McClimateParam.span(-1.0f32, 0.7f32), McClimateParam.span(0.8f32, 1.0f32), ow.full, ow.full, 0.0f32, ow.dripstone_caves)
+    ow_add_underground(mut out, ow.full, McClimateParam.span(0.7f32, 1.0f32), ow.full, ow.full, ow.full, 0.0f32, ow.lush_caves)
+    ow_add_underground(mut out, ow.full, McClimateParam.span(-1.0f32, 0.7f32), cparam_span(ow.c_coast, ow.c_inland), cparam_span(ow.eros[5u64], ow.eros[6u64]), McClimateParam.span(-1.1f32, -0.85f32), 0.0f32, ow.sulfur_caves)
+    ow_add_bottom(mut out, ow.full, ow.full, ow.full, cparam_span(ow.eros[0u64], ow.eros[1u64]), ow.full, 0.0f32, ow.deep_dark)
+    ow_add_underground(mut out, McClimateParam.span(-1.0f32, -0.8f32), McClimateParam.span(-1.0f32, 0.7f32), cparam_span(ow.c_deep_ocean, ow.c_ocean), ow.full, McClimateParam.span(0.5f32, 1.1f32), 0.0f32, ow.ice_caves)
+    out
+}
+
+/// Parses a Minecraft 26.4.1 `BiomeSource` JSON (`DIM_WG_JSON_BIOME_SOURCE`) into `Mc264BiomeSource`.
+/// Supports `fixed`, `the_end`, `checkerboard`, and `multi_noise` (both `minecraft:nether` preset
+/// and arbitrary inline modded/datapack parameter lists). Returns `.None` on unsupported presets
+/// (fail-closed).
+pub fn parse_mc264_biome_source(raw: [u8]) -> Option<Mc264BiomeSource> {
+    let .Some(doc) = JsonDoc.parse(raw) else { return .None }
+    let root: u32 = doc.root
+    if doc.kind(root) != JSON_OBJ { return .None }
+    let .Some(t_idx) = doc.obj_get(root, "type") else { return .None }
+    let .Some(ty) = doc.as_str(t_idx) else { return .None }
+
+    if ty == "minecraft:fixed" {
+        let .Some(b_idx) = doc.obj_get(root, "biome") else { return .None }
+        let .Some(bname) = doc.as_str(b_idx) else { return .None }
+        let names: Vec<str> = Vec.new<str>()
+        let _ = Mc264BiomeSource.intern_biome(mut names, bname)
+        return .Some(Mc264BiomeSource {
+            kind: MC264_BS_FIXED,
+            biome_names: move names,
+            checker_shift: 0i32,
+            checker_biomes: Vec.new<u16>(),
+            rtree: McClimateRTree.empty(),
+            end_main_idx: 0u16,
+            end_high_idx: 0u16,
+            end_mid_idx: 0u16,
+            end_small_idx: 0u16,
+            end_barrens_idx: 0u16,
+        })
+    }
+
+    if ty == "minecraft:the_end" {
+        let names: Vec<str> = Vec.new<str>()
+        let m: u16 = Mc264BiomeSource.intern_biome(mut names, "minecraft:the_end")
+        let h: u16 = Mc264BiomeSource.intern_biome(mut names, "minecraft:end_highlands")
+        let md: u16 = Mc264BiomeSource.intern_biome(mut names, "minecraft:end_midlands")
+        let s: u16 = Mc264BiomeSource.intern_biome(mut names, "minecraft:small_end_islands")
+        let br: u16 = Mc264BiomeSource.intern_biome(mut names, "minecraft:end_barrens")
+        return .Some(Mc264BiomeSource {
+            kind: MC264_BS_THE_END,
+            biome_names: move names,
+            checker_shift: 0i32,
+            checker_biomes: Vec.new<u16>(),
+            rtree: McClimateRTree.empty(),
+            end_main_idx: m,
+            end_high_idx: h,
+            end_mid_idx: md,
+            end_small_idx: s,
+            end_barrens_idx: br,
+        })
+    }
+
+    if ty == "minecraft:checkerboard" {
+        let .Some(arr_i) = doc.obj_get(root, "biomes") else { return .None }
+        if doc.kind(arr_i) != JSON_ARR { return .None }
+        let n: u32 = doc.arr_len(arr_i)
+        if n == 0u32 { return .None }
+        let scale: i32 = if doc.obj_get(root, "scale") is .Some(sc_i) {
+            doc.as_i32(sc_i) ?? 2i32
+        } else {
+            2i32
+        }
+        let names: Vec<str> = Vec.new<str>()
+        let cb: Vec<u16> = Vec.with_capacity<u16>(n.to_u64())
+        let i: u32 = 0u32
+        while i < n {
+            let .Some(el) = doc.arr_get(arr_i, i) else { return .None }
+            let .Some(bname) = doc.as_str(el) else { return .None }
+            cb.push(Mc264BiomeSource.intern_biome(mut names, bname))
+            i += 1u32
+        }
+        return .Some(Mc264BiomeSource {
+            kind: MC264_BS_CHECKERBOARD,
+            biome_names: move names,
+            checker_shift: scale + 2i32,
+            checker_biomes: move cb,
+            rtree: McClimateRTree.empty(),
+            end_main_idx: 0u16,
+            end_high_idx: 0u16,
+            end_mid_idx: 0u16,
+            end_small_idx: 0u16,
+            end_barrens_idx: 0u16,
+        })
+    }
+
+    if ty == "minecraft:multi_noise" {
+        let names: Vec<str> = Vec.new<str>()
+        if doc.obj_get(root, "preset") is .Some(pr_i) {
+            let preset_id: str = if doc.kind(pr_i) == JSON_STR {
+                doc.as_str(pr_i) ?? ""
+            } else if doc.kind(pr_i) == JSON_OBJ {
+                if doc.obj_get(pr_i, "preset") is .Some(inner) {
+                    doc.as_str(inner) ?? ""
+                } else {
+                    ""
+                }
+            } else {
+                ""
+            }
+            if preset_id == "minecraft:nether" || preset_id == "nether" {
+                let entries: Vec<McClimateEntry> = make_nether_entries(mut names)
+                let tree: McClimateRTree = McClimateRTree.build(entries.view_of())
+                return .Some(Mc264BiomeSource {
+                    kind: MC264_BS_MULTI_NOISE,
+                    biome_names: move names,
+                    checker_shift: 0i32,
+                    checker_biomes: Vec.new<u16>(),
+                    rtree: move tree,
+                    end_main_idx: 0u16,
+                    end_high_idx: 0u16,
+                    end_mid_idx: 0u16,
+                    end_small_idx: 0u16,
+                    end_barrens_idx: 0u16,
+                })
+            }
+            if preset_id == "minecraft:overworld" || preset_id == "overworld" {
+                let entries: Vec<McClimateEntry> = make_overworld_entries(mut names)
+                let tree: McClimateRTree = McClimateRTree.build(entries.view_of())
+                return .Some(Mc264BiomeSource {
+                    kind: MC264_BS_MULTI_NOISE,
+                    biome_names: move names,
+                    checker_shift: 0i32,
+                    checker_biomes: Vec.new<u16>(),
+                    rtree: move tree,
+                    end_main_idx: 0u16,
+                    end_high_idx: 0u16,
+                    end_mid_idx: 0u16,
+                    end_small_idx: 0u16,
+                    end_barrens_idx: 0u16,
+                })
+            }
+            return .None
+        }
+        if doc.obj_get(root, "biomes") is .Some(arr_i) {
+            if doc.kind(arr_i) != JSON_ARR { return .None }
+            let n: u32 = doc.arr_len(arr_i)
+            if n == 0u32 { return .None }
+            let entries: Vec<McClimateEntry> = Vec.with_capacity<McClimateEntry>(n.to_u64())
+            let i: u32 = 0u32
+            while i < n {
+                let .Some(item) = doc.arr_get(arr_i, i) else { return .None }
+                let .Some(b_i) = doc.obj_get(item, "biome") else { return .None }
+                let .Some(bname) = doc.as_str(b_i) else { return .None }
+                let .Some(p_i) = doc.obj_get(item, "parameters") else { return .None }
+                let .Some(pt) = parse_climate_param_json(doc, doc.obj_get(p_i, "temperature") ?? 0u32) else { return .None }
+                let .Some(ph) = parse_climate_param_json(doc, doc.obj_get(p_i, "humidity") ?? 0u32) else { return .None }
+                let .Some(pc) = parse_climate_param_json(doc, doc.obj_get(p_i, "continentalness") ?? 0u32) else { return .None }
+                let .Some(pe) = parse_climate_param_json(doc, doc.obj_get(p_i, "erosion") ?? 0u32) else { return .None }
+                let .Some(pd) = parse_climate_param_json(doc, doc.obj_get(p_i, "depth") ?? 0u32) else { return .None }
+                let .Some(pw) = parse_climate_param_json(doc, doc.obj_get(p_i, "weirdness") ?? 0u32) else { return .None }
+                let off_f: f32 = (doc.as_f64(doc.obj_get(p_i, "offset") ?? 0u32) ?? 0.0f64).to_f32()
+                let qo: i64 = mc_climate_quantize(off_f)
+                let bidx: u16 = Mc264BiomeSource.intern_biome(mut names, bname)
+                entries.push(McClimateEntry {
+                    lo: [pt.lo, ph.lo, pc.lo, pe.lo, pd.lo, pw.lo, qo],
+                    hi: [pt.hi, ph.hi, pc.hi, pe.hi, pd.hi, pw.hi, qo],
+                    biome_idx: bidx,
+                })
+                i += 1u32
+            }
+            let tree: McClimateRTree = McClimateRTree.build(entries.view_of())
+            return .Some(Mc264BiomeSource {
+                kind: MC264_BS_MULTI_NOISE,
+                biome_names: move names,
+                checker_shift: 0i32,
+                checker_biomes: Vec.new<u16>(),
+                rtree: move tree,
+                end_main_idx: 0u16,
+                end_high_idx: 0u16,
+                end_mid_idx: 0u16,
+                end_small_idx: 0u16,
+                end_barrens_idx: 0u16,
+            })
+        }
+        return .None
+    }
+
+    .None
+}
+
+// ============================================================================
+// Exact `BiomeManager` Voronoi Zoom (`getFiddledDistance` + `getBiome`)
+// ============================================================================
+
+@inline(always)
+@overflow(wrap)
+priv fn biome_get_fiddle(s: u64) -> f64 {
+    // Java: `Math.floorMod(s >> 24, 1024)` (signed shift `>> 24` then floorMod 1024 == `((s >> 24) & 1023)`!)
+    let m: u64 = (s >> 24u64) & 1023u64
+    let d: f64 = m.to_f64() / 1024.0f64
+    (d - 0.5f64) * 0.9f64
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn biome_fiddled_dist(zoom_seed: u64, qx: i32, qy: i32, qz: i32, dx: f64, dy: f64, dz: f64) -> f64 {
+    let ux: u64 = qx.to_i64().to_u64()
+    let uy: u64 = qy.to_i64().to_u64()
+    let uz: u64 = qz.to_i64().to_u64()
+    let s: u64 = mc_lcg_next(zoom_seed, ux)
+    s = mc_lcg_next(s, uy)
+    s = mc_lcg_next(s, uz)
+    s = mc_lcg_next(s, ux)
+    s = mc_lcg_next(s, uy)
+    s = mc_lcg_next(s, uz)
+    let fx: f64 = biome_get_fiddle(s)
+    s = mc_lcg_next(s, zoom_seed)
+    let fy: f64 = biome_get_fiddle(s)
+    s = mc_lcg_next(s, zoom_seed)
+    let fz: f64 = biome_get_fiddle(s)
+    let tx: f64 = dx + fx
+    let ty: f64 = dy + fy
+    let tz: f64 = dz + fz
+    tz * tz + ty * ty + tx * tx
+}
+
+/// Exact `BiomeManager.getBiome(bx, by, bz)` Voronoi zoom returning the winning quart `(qx, qy, qz)`.
+@inline(always)
+@overflow(wrap)
+pub fn mc264_biome_zoom_quart(zoom_seed: u64, bx: i32, by: i32, bz: i32) -> (i32, i32, i32) {
+    let ox: i32 = bx - 2i32
+    let oy: i32 = by - 2i32
+    let oz: i32 = bz - 2i32
+    let qx: i32 = ox >> 2i32
+    let qy: i32 = oy >> 2i32
+    let qz: i32 = oz >> 2i32
+    let fx: f64 = (ox & 3i32).to_f64() / 4.0f64
+    let fy: f64 = (oy & 3i32).to_f64() / 4.0f64
+    let fz: f64 = (oz & 3i32).to_f64() / 4.0f64
+
+    let best_i: i32 = 0i32
+    let best_d: f64 = 1.0e300f64
+    let i: i32 = 0i32
+    while i < 8i32 {
+        let bx0: bool = (i & 4i32) == 0i32
+        let by0: bool = (i & 2i32) == 0i32
+        let bz0: bool = (i & 1i32) == 0i32
+        let cx: i32 = if bx0 { qx } else { qx + 1i32 }
+        let cy: i32 = if by0 { qy } else { qy + 1i32 }
+        let cz: i32 = if bz0 { qz } else { qz + 1i32 }
+        let dx: f64 = if bx0 { fx } else { fx - 1.0f64 }
+        let dy: f64 = if by0 { fy } else { fy - 1.0f64 }
+        let dz: f64 = if bz0 { fz } else { fz - 1.0f64 }
+        let d: f64 = biome_fiddled_dist(zoom_seed, cx, cy, cz, dx, dy, dz)
+        if d < best_d {
+            best_d = d
+            best_i = i
+        }
+        i += 1i32
+    }
+    let rx: i32 = if (best_i & 4i32) == 0i32 { qx } else { qx + 1i32 }
+    let ry: i32 = if (best_i & 2i32) == 0i32 { qy } else { qy + 1i32 }
+    let rz: i32 = if (best_i & 1i32) == 0i32 { qz } else { qz + 1i32 }
+    (rx, ry, rz)
+}

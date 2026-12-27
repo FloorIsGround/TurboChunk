@@ -1,0 +1,154 @@
+namespace chunk_turbo_lib
+
+// Dynamic Minecraft 26.4.1 server datapack registry cache.
+//
+// Populated generically from Marrow's `Data.list_data_resources(DATA_DOMAIN_SERVER, ...)` +
+// `Data.read_data_resource(...)` so vanilla dimensions (Overworld, Nether, The End) AND
+// arbitrary modded/datapack noise-based dimensions resolve their own `worldgen/noise`,
+// `worldgen/density_function`, `worldgen/material_rule`, `worldgen/material_condition`,
+// `worldgen/biome`, `worldgen/carver`, and `tags/block/uncarvable` JSONs with zero hardcoding.
+
+/// Linear-indexed string->JSON blob table for datapack resources.
+pub struct Mc264JsonTable {
+    pub keys: Vec<str>
+    pub blobs: Vec<Vec<u8>>
+}
+
+pub fn Mc264JsonTable.new() -> Mc264JsonTable {
+    Mc264JsonTable {
+        keys: Vec.new<str>(),
+        blobs: Vec.new<Vec<u8>>(),
+    }
+}
+
+/// Inserts or overwrites `key -> blob` in `tbl`.
+pub fn Mc264JsonTable.put(mut tbl: Mc264JsonTable, key: str, move blob: Vec<u8>) {
+    let i: u64 = 0u64
+    while i < tbl.keys.len() {
+        if tbl.keys[i] == key {
+            tbl.blobs[i] = move blob
+            return
+        }
+        i += 1u64
+    }
+    tbl.keys.push(key.clone())
+    tbl.blobs.push(move blob)
+}
+
+/// Looks up the index of `key` in `tbl` (caller reads `tbl.blobs[idx].view_of()`).
+pub fn Mc264JsonTable.find(tbl: Mc264JsonTable, key: str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < tbl.keys.len() {
+        if tbl.keys[i] == key {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Snapshot of live server worldgen datapack JSONs across all active namespaces/mods.
+pub struct Mc264DatapackRegistry {
+    pub data_revision: u64
+    pub noises: Mc264JsonTable
+    pub density_functions: Mc264JsonTable
+    pub material_rules: Mc264JsonTable
+    pub material_conditions: Mc264JsonTable
+    pub biomes: Mc264JsonTable
+    pub carvers: Mc264JsonTable
+    pub uncarvable_blocks: Vec<str>
+}
+
+pub fn Mc264DatapackRegistry.empty() -> Mc264DatapackRegistry {
+    Mc264DatapackRegistry {
+        data_revision: 0u64,
+        noises: Mc264JsonTable.new(),
+        density_functions: Mc264JsonTable.new(),
+        material_rules: Mc264JsonTable.new(),
+        material_conditions: Mc264JsonTable.new(),
+        biomes: Mc264JsonTable.new(),
+        carvers: Mc264JsonTable.new(),
+        uncarvable_blocks: Vec.new<str>(),
+    }
+}
+
+/// Normalizes a datapack resource path `<ns>:<dir_prefix><stem>.json` into its canonical
+/// Minecraft registry ID `<ns>:<stem>` (e.g. `minecraft:worldgen/noise/surface.json` -> `minecraft:surface`).
+pub fn mc264_registry_id_from_resource(res_id: str, dir_prefix: str, suffix: str) -> Option<str> {
+    let bytes: [u8] = res_id
+    let n: u64 = bytes.len()
+    let colon: u64 = n
+    let i: u64 = 0u64
+    while i < n {
+        if bytes[i] == 58u8 { // ':'
+            colon = i
+            break
+        }
+        i += 1u64
+    }
+    if colon == n || colon == 0u64 {
+        return .None
+    }
+    let path_start: u64 = colon + 1u64
+    let pref_b: [u8] = dir_prefix
+    let suf_b: [u8] = suffix
+    let plen: u64 = pref_b.len()
+    let slen: u64 = suf_b.len()
+    if n < path_start + plen + slen + 1u64 {
+        return .None
+    }
+    let k: u64 = 0u64
+    while k < plen {
+        if bytes[path_start + k] != pref_b[k] {
+            return .None
+        }
+        k += 1u64
+    }
+    let stem_start: u64 = path_start + plen
+    if plen > 0u64 && pref_b[plen - 1u64] != 47u8 {
+        if stem_start >= n || bytes[stem_start] != 47u8 {
+            return .None
+        }
+        stem_start += 1u64
+    }
+    let suf_start: u64 = n - slen
+    if suf_start <= stem_start {
+        return .None
+    }
+    k = 0u64
+    while k < slen {
+        if bytes[suf_start + k] != suf_b[k] {
+            return .None
+        }
+        k += 1u64
+    }
+    let stem_len: u64 = suf_start - stem_start
+    if stem_len == 0u64 {
+        return .None
+    }
+    let out: Vec<u8> = Vec.with_capacity<u8>(colon + 1u64 + stem_len)
+    k = 0u64
+    while k <= colon {
+        out.push(bytes[k])
+        k += 1u64
+    }
+    k = 0u64
+    while k < stem_len {
+        out.push(bytes[stem_start + k])
+        k += 1u64
+    }
+    .Some(str.from_utf8_lossy(out.view_of()))
+}
+
+/// Ensures an ID has an explicit namespace (`"surface"` -> `"minecraft:surface"`).
+pub fn mc264_canonical_id(raw: str) -> str {
+    let bytes: [u8] = raw
+    let i: u64 = 0u64
+    while i < bytes.len() {
+        if bytes[i] == 58u8 {
+            return raw.clone()
+        }
+        i += 1u64
+    }
+    "minecraft:${raw}"
+}

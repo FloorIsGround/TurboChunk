@@ -82,7 +82,10 @@ pub const DIM_PRESET_END_256: u8 = 3u8
 pub const DIM_PRESET_CAVES_384: u8 = 4u8
 
 /// Maximum per-dimension JSON probe/read buffer cap in `read_dimension_worldgen_json`.
-pub const MAX_WG_JSON_READ_BYTES: u64 = 65_536u64
+pub const MAX_WG_JSON_READ_BYTES: u64 = 2_097_152u64
+
+/// Maximum single datapack resource JSON read size (`512 KiB`).
+pub const MAX_DATAPACK_RES_BYTES: u64 = 524_288u64
 
 /// Cached per-dimension compilation & registry bindings resolved from `Data.dimension_worldgen_info`.
 pub struct DimPlan {
@@ -137,7 +140,7 @@ pub struct LiveMc264Plan {
     pub material_rule_json_bytes: i64
     pub compiled: chunk_turbo_lib.Mc264CompiledDim
     pub work: worldgen.ChunkWork
-    pub coarse: Vec<f32>
+    pub scratch: chunk_turbo_lib.Mc264ChunkScratch
 }
 
 /// Resident server-side state anchored via `marrow.state_claim_server`.
@@ -150,6 +153,9 @@ pub struct ChunkTurboState {
     pub managed_dim: i32
     /// Configured list of explicit dimension IDs opted into `on_chunk_noise`.
     pub managed_dims: Vec<i32>
+    /// Cached live server datapack worldgen registry (populated lazily, refreshed on data revision change).
+    pub registry_loaded: bool
+    pub registry: chunk_turbo_lib.Mc264DatapackRegistry
     /// Lazily resolved per-dimension dispatch table (passthrough, live 26.4.1, or demo preset).
     pub dim_entries: Vec<DimEntry>
     /// Live compiled Minecraft 26.4.1 dimension plans indexed by `DimEntry.plan_idx`.
@@ -574,18 +580,176 @@ priv fn build_dim_plan(dim: i32, fallback_seed: u64) -> DimPlan needs { marrow.D
     }
 }
 
+/// Reads one datapack resource layer `(domain, id, stack_index)` with bounded size.
+priv fn read_datapack_blob(id: str, stack_index: u32) -> Option<Vec<u8>> needs { marrow.Data } {
+    let empty: [u8; 0] = []
+    let total: i64 = marrow.Data.read_data_resource(marrow.DATA_DOMAIN_SERVER, id, stack_index, mut empty)
+    if total <= 0i64 || total.to_u64() > MAX_DATAPACK_RES_BYTES {
+        return .None
+    }
+    let out: Vec<u8> = Vec.filled<u8>(total.to_u64(), 0u8)
+    let got: i64 = marrow.Data.read_data_resource(marrow.DATA_DOMAIN_SERVER, id, stack_index, mut out.view_of_mut())
+    if got != total {
+        return .None
+    }
+    .Some(move out)
+}
+
+/// Lists `<ns>:<path>\t<stack_depth>\n` entries under `dir_prefix` ending in `suffix` from
+/// live server datapacks and populates `table` with each winning (top-of-stack) JSON blob.
+priv fn load_datapack_dir_into(
+    dir_prefix: str,
+    suffix: str,
+    mut table: chunk_turbo_lib.Mc264JsonTable,
+) needs { marrow.Data } {
+    let empty: [u8; 0] = []
+    let list_len: i64 = marrow.Data.list_data_resources(marrow.DATA_DOMAIN_SERVER, dir_prefix, suffix, mut empty)
+    if list_len <= 0i64 || list_len.to_u64() > MAX_WG_JSON_READ_BYTES {
+        return
+    }
+    let list_buf: Vec<u8> = Vec.filled<u8>(list_len.to_u64(), 0u8)
+    let got: i64 = marrow.Data.list_data_resources(marrow.DATA_DOMAIN_SERVER, dir_prefix, suffix, mut list_buf.view_of_mut())
+    if got != list_len {
+        return
+    }
+    let bytes: [u8] = list_buf.view_of()
+    let n: u64 = bytes.len()
+    let pos: u64 = 0u64
+    while pos < n {
+        let line_start: u64 = pos
+        let tab_pos: u64 = n
+        while pos < n && bytes[pos] != 10u8 {
+            if bytes[pos] == 9u8 && tab_pos == n {
+                tab_pos = pos
+            }
+            pos += 1u64
+        }
+        let line_end: u64 = pos
+        if pos < n && bytes[pos] == 10u8 {
+            pos += 1u64
+        }
+        if tab_pos > line_start && tab_pos < line_end {
+            let res_id: str = str.from_utf8_lossy(bytes[line_start..tab_pos])
+            let depth_val: u32 = 0u32
+            let dp: u64 = tab_pos + 1u64
+            while dp < line_end {
+                let b: u8 = bytes[dp]
+                if b >= 48u8 && b <= 57u8 {
+                    depth_val = depth_val * 10u32 + (b - 48u8).to_u32()
+                }
+                dp += 1u64
+            }
+            if depth_val > 0u32 {
+                if chunk_turbo_lib.mc264_registry_id_from_resource(res_id, dir_prefix, suffix) is .Some(reg_id) {
+                    if read_datapack_blob(res_id, depth_val - 1u32) is .Some(blob) {
+                        table.put(reg_id, move blob)
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Loads `minecraft:tags/block/uncarvable.json` across all datapack layers (respecting `replace`).
+priv fn load_uncarvable_tag(mut out: Vec<str>) needs { marrow.Data } {
+    let empty: [u8; 0] = []
+    let list_len: i64 = marrow.Data.list_data_resources(
+        marrow.DATA_DOMAIN_SERVER, "tags/block", ".json", mut empty,
+    )
+    if list_len <= 0i64 || list_len.to_u64() > MAX_WG_JSON_READ_BYTES {
+        return
+    }
+    let list_buf: Vec<u8> = Vec.filled<u8>(list_len.to_u64(), 0u8)
+    let got: i64 = marrow.Data.list_data_resources(
+        marrow.DATA_DOMAIN_SERVER, "tags/block", ".json", mut list_buf.view_of_mut(),
+    )
+    if got != list_len { return }
+    let bytes: [u8] = list_buf.view_of()
+    let n: u64 = bytes.len()
+    let pos: u64 = 0u64
+    while pos < n {
+        let line_start: u64 = pos
+        let tab_pos: u64 = n
+        while pos < n && bytes[pos] != 10u8 {
+            if bytes[pos] == 9u8 && tab_pos == n { tab_pos = pos }
+            pos += 1u64
+        }
+        let line_end: u64 = pos
+        if pos < n && bytes[pos] == 10u8 { pos += 1u64 }
+        if tab_pos > line_start && tab_pos < line_end {
+            let res_id: str = str.from_utf8_lossy(bytes[line_start..tab_pos])
+            if res_id == "minecraft:tags/block/uncarvable.json" {
+                let depth_val: u32 = 0u32
+                let dp: u64 = tab_pos + 1u64
+                while dp < line_end {
+                    let b: u8 = bytes[dp]
+                    if b >= 48u8 && b <= 57u8 { depth_val = depth_val * 10u32 + (b - 48u8).to_u32() }
+                    dp += 1u64
+                }
+                let layer: u32 = 0u32
+                while layer < depth_val {
+                    if read_datapack_blob(res_id, layer) is .Some(blob) {
+                        if chunk_turbo_lib.JsonDoc.parse(blob.view_of()) is .Some(doc) {
+                            if doc.obj_get(doc.root, "replace") is .Some(rep_i) {
+                                if doc.as_bool(rep_i) ?? false {
+                                    out = Vec.new<str>()
+                                }
+                            }
+                            if doc.obj_get(doc.root, "values") is .Some(vals_i) {
+                                let cnt: u32 = doc.arr_len(vals_i)
+                                let vi: u32 = 0u32
+                                while vi < cnt {
+                                    if doc.arr_get(vals_i, vi) is .Some(el) {
+                                        let bs_opt: Option<str> = if doc.kind(el) == chunk_turbo_lib.JSON_STR {
+                                            doc.as_str(el)
+                                        } else if doc.obj_get(el, "id") is .Some(id_i) {
+                                            doc.as_str(id_i)
+                                        } else {
+                                            .None
+                                        }
+                                        if bs_opt is .Some(bs) {
+                                            let sb: [u8] = bs
+                                            if sb.len() > 0u64 && sb[0u64] != 35u8 {
+                                                out.push(chunk_turbo_lib.mc264_canonical_id(bs))
+                                            }
+                                        }
+                                    }
+                                    vi += 1u32
+                                }
+                            }
+                        }
+                    }
+                    layer += 1u32
+                }
+            }
+        }
+    }
+}
+
+/// Loads all worldgen datapack JSON tables across vanilla + active mods/datapacks.
+priv fn load_datapack_registry() -> chunk_turbo_lib.Mc264DatapackRegistry needs { marrow.Data } {
+    let reg: chunk_turbo_lib.Mc264DatapackRegistry = chunk_turbo_lib.Mc264DatapackRegistry.empty()
+    reg.data_revision = marrow.Data.data_revision()
+    load_datapack_dir_into("worldgen/noise", ".json", mut reg.noises)
+    load_datapack_dir_into("worldgen/density_function", ".json", mut reg.density_functions)
+    load_datapack_dir_into("worldgen/material_rule", ".json", mut reg.material_rules)
+    load_datapack_dir_into("worldgen/material_condition", ".json", mut reg.material_conditions)
+    load_datapack_dir_into("worldgen/biome", ".json", mut reg.biomes)
+    load_datapack_dir_into("worldgen/carver", ".json", mut reg.carvers)
+    load_uncarvable_tag(mut reg.uncarvable_blocks)
+    reg
+}
+
 priv fn try_build_live_mc264_plan(
     dim: i32,
     fallback_seed: u64,
-) -> (Option<LiveMc264Plan>, u64, i64) needs { marrow.Data, marrow.WorldRead } {
+    registry: chunk_turbo_lib.Mc264DatapackRegistry,
+) -> (Option<LiveMc264Plan>, u64, i64, str) needs { marrow.Data, marrow.WorldRead } {
     let .Some(wg_info) = marrow.Data.dimension_worldgen_info(dim) else {
-        return (.None, fallback_seed, -1i64)
+        return (.None, fallback_seed, -1i64, "no dimension_worldgen_info")
     }
     if (wg_info.flags & marrow.DIM_WG_FLAG_NOISE_BASED) == 0u32 {
-        return (.None, wg_info.seed, -1i64)
-    }
-    if (wg_info.flags & marrow.DIM_WG_FLAG_AQUIFERS) != 0u32 {
-        return (.None, wg_info.seed, -1i64)
+        return (.None, wg_info.seed, -1i64, "non-noise chunk generator")
     }
 
     let .Some(ns_json) = read_dimension_worldgen_json(
@@ -593,29 +757,29 @@ priv fn try_build_live_mc264_plan(
         marrow.DIM_WG_JSON_NOISE_SETTINGS,
         MAX_WG_JSON_READ_BYTES,
     ) else {
-        return (.None, wg_info.seed, -1i64)
+        return (.None, wg_info.seed, -1i64, "missing NoiseGeneratorSettings JSON")
     }
     let ns_len: i64 = ns_json.len().to_i64()
 
-    // Require carver-free biome source (fail closed on carved dimensions like Overworld/Nether
-    // until exact 26.4.1 carvers are implemented).
     let bs_opt: Option<Vec<u8>> = read_dimension_worldgen_json(
         dim,
         marrow.DIM_WG_JSON_BIOME_SOURCE,
         MAX_WG_JSON_READ_BYTES,
     )
-    let bs_len: i64 = if bs_opt is .Some(bs_bytes) {
-        if !chunk_turbo_lib.mc264_biome_source_is_carver_free(bs_bytes.view_of()) {
-            return (.None, wg_info.seed, ns_len)
-        }
-        bs_bytes.len().to_i64()
-    } else {
-        let h_end_a: u64 = std.hash.xxh64("minecraft:end", 0u64)
-        let h_end_b: u64 = std.hash.xxh64("minecraft:the_end", 0u64)
-        if wg_info.settings_id_hash != h_end_a && wg_info.settings_id_hash != h_end_b {
-            return (.None, wg_info.seed, ns_len)
-        }
-        -1i64
+    let bs_len: i64 = -1i64
+    let bs_bytes: Vec<u8> = match bs_opt {
+        .Some(v) => {
+            bs_len = v.len().to_i64()
+            move v
+        },
+        .None => {
+            let h_end_a: u64 = std.hash.xxh64("minecraft:end", 0u64)
+            let h_end_b: u64 = std.hash.xxh64("minecraft:the_end", 0u64)
+            if wg_info.settings_id_hash != h_end_a && wg_info.settings_id_hash != h_end_b {
+                return (.None, wg_info.seed, ns_len, "missing BiomeSource JSON")
+            }
+            Vec.new<u8>()
+        },
     }
 
     let mr_opt: Option<Vec<u8>> = read_dimension_worldgen_json(
@@ -632,12 +796,15 @@ priv fn try_build_live_mc264_plan(
         .None => Vec.new<u8>(),
     }
 
-    let .Ok(compiled) = chunk_turbo_lib.compile_mc264_dimension(
+    let compiled: chunk_turbo_lib.Mc264CompiledDim = match chunk_turbo_lib.compile_mc264_dimension_full(
         wg_info.seed,
         ns_json.view_of(),
+        bs_bytes.view_of(),
         mr_bytes.view_of(),
-    ) else {
-        return (.None, wg_info.seed, ns_len)
+        registry,
+    ) {
+        .Ok(c) => move c,
+        .Unsupported(reason) => return (.None, wg_info.seed, ns_len, move reason),
     }
 
     // Verify compiled vertical noise range lies within the live dimension's vertical bounds.
@@ -645,13 +812,13 @@ priv fn try_build_live_mc264_plan(
         let c_top: i32 = compiled.min_y + compiled.height
         let d_top: i32 = wg_info.min_y + wg_info.height
         if compiled.min_y < wg_info.min_y || c_top > d_top {
-            return (.None, wg_info.seed, ns_len)
+            return (.None, wg_info.seed, ns_len, "compiled height outside dimension bounds")
         }
     }
 
-    // Fail-closed runtime block-state resolution for air, default_fluid, and every MaterialRule block.
+    // Fail-closed runtime block-state resolution for air, default_fluid, lava, dirt, uncarvables, and all MaterialRule blocks.
     let .Some(air_id) = marrow.WorldRead.block_state_id("minecraft:air") else {
-        return (.None, wg_info.seed, ns_len)
+        return (.None, wg_info.seed, ns_len, "unresolved minecraft:air")
     }
     compiled.air_state = air_id
 
@@ -662,16 +829,30 @@ priv fn try_build_live_mc264_plan(
     } else if wg_info.default_fluid_state != 0u32 {
         compiled.default_fluid_state = wg_info.default_fluid_state
     } else {
-        return (.None, wg_info.seed, ns_len)
+        return (.None, wg_info.seed, ns_len, "unresolved default_fluid")
     }
+
+    compiled.water_state = marrow.WorldRead.block_state_id("minecraft:water") ?? 0u32
+    compiled.lava_state = marrow.WorldRead.block_state_id("minecraft:lava") ?? compiled.default_fluid_state
+    compiled.dirt_state = marrow.WorldRead.block_state_id("minecraft:dirt") ?? 0u32
 
     let bi: u64 = 0u64
     while bi < compiled.block_names.len() {
         let .Some(bid) = marrow.WorldRead.block_state_id(compiled.block_names[bi]) else {
-            return (.None, wg_info.seed, ns_len)
+            return (.None, wg_info.seed, ns_len, "unresolved block: ${compiled.block_names[bi]}")
         }
         compiled.block_ids[bi] = bid
         bi += 1u64
+    }
+
+    let ui: u64 = 0u64
+    while ui < compiled.uncarvable_names.len() {
+        if marrow.WorldRead.block_state_id(compiled.uncarvable_names[ui]) is .Some(uid) {
+            compiled.uncarvable_ids[ui] = uid
+        } else {
+            return (.None, wg_info.seed, ns_len, "unresolved uncarvable block: ${compiled.uncarvable_names[ui]}")
+        }
+        ui += 1u64
     }
 
     let work: worldgen.ChunkWork = worldgen.ChunkWork.new(compiled.min_y.to_i16(), compiled.height.to_u16())
@@ -683,9 +864,9 @@ priv fn try_build_live_mc264_plan(
         material_rule_json_bytes: mr_len,
         compiled: move compiled,
         work: move work,
-        coarse: Vec.new<f32>(),
+        scratch: chunk_turbo_lib.Mc264ChunkScratch.new(),
     }
-    (.Some(move plan), wg_info.seed, ns_len)
+    (.Some(move plan), wg_info.seed, ns_len, "ok")
 }
 
 priv fn find_dim_entry_idx(entries: Vec<DimEntry>, dim: i32) -> Option<u64> {
@@ -709,6 +890,8 @@ priv fn build_state(seed: u64, raw_dims: str) -> ChunkTurboState {
         auto_all_dims: auto_all,
         managed_dim: primary_dim,
         managed_dims: move managed_dims,
+        registry_loaded: false,
+        registry: chunk_turbo_lib.Mc264DatapackRegistry.empty(),
         dim_entries: Vec.new<DimEntry>(),
         live_plans: Vec.new<LiveMc264Plan>(),
         dim_plans: Vec.new<DimPlan>(),
@@ -1044,25 +1227,26 @@ priv fn run_dim_plan_terrain(mut plan: DimPlan, cx: i32, cz: i32) {
 
 priv fn run_live_mc264_terrain(mut plan: LiveMc264Plan, cx: i32, cz: i32) {
     plan.work.reset(cx, cz, plan.seed)
-    chunk_turbo_lib.mc264_generate_chunk_with_buf(
+    chunk_turbo_lib.mc264_generate_chunk_with_scratch(
         plan.compiled,
         cx,
         cz,
         mut plan.work,
-        mut plan.coarse,
+        mut plan.scratch,
     )
 }
 
 /// `.ChunkNoise` hook (`HOOK_CHUNK_NOISE`, `ChunkStatus.TERRAIN` on Minecraft 26.4.1):
 ///
-/// - In `"auto"` mode (default), inspects every dimension once via `Data.dimension_worldgen_info`
-///   and `Data.dimension_worldgen_json`. Dimensions whose live `NoiseGeneratorSettings` +
-///   `MaterialRule` compile bit-for-bit (and are aquifer-free and carver-free, such as
-///   `minecraft:end` and compatible custom datapack dimensions) are accelerated directly,
+/// - In `"auto"` mode (default), inspects every dimension once via `Data.dimension_worldgen_info`,
+///   `Data.dimension_worldgen_json`, and live server datapack resources (`Mc264DatapackRegistry`).
+///   Any vanilla or modded/datapack noise-based dimension (`minecraft:overworld`, `minecraft:nether`,
+///   `minecraft:end`, or custom modded/datapack dimensions) whose live `NoiseGeneratorSettings` +
+///   `BiomeSource` + `MaterialRule` + carvers + aquifers compile bit-for-bit is accelerated directly,
 ///   preserving vanilla `ChunkStatus.BIOMES` and falling back to vanilla on structure-overlapping
 ///   `beardifier` chunks (`WorldRead.chunk_structure_refs > 0`).
-/// - Unsupported vanilla dimensions (e.g. Overworld aquifers, Nether carvers) are cached as
-///   `DIM_MODE_PASSTHROUGH` so vanilla `ChunkGenerator.buildTerrain` runs untouched.
+/// - Any genuinely unsupported dimension (e.g. non-noise generator or unknown modded DF node) is
+///   cached as `DIM_MODE_PASSTHROUGH` so vanilla `ChunkGenerator.buildTerrain` runs untouched.
 /// - Explicitly listed numeric dimension IDs (e.g. `"2641"` or `"auto,2641"`) also support
 ///   custom/demo preset generation with full block + quart-biome streaming.
 pub fn on_chunk_noise() needs { marrow.Core, marrow.Data, marrow.WorldRead, marrow.WorldWrite } {
@@ -1073,16 +1257,30 @@ pub fn on_chunk_noise() needs { marrow.Core, marrow.Data, marrow.WorldRead, marr
             let entry: DimEntry = match find_dim_entry_idx(lease.value.dim_entries, ev.dim) {
                 .Some(eidx) => lease.value.dim_entries[eidx],
                 .None => {
-                    let (live_opt, eff_seed, ns_len): (Option<LiveMc264Plan>, u64, i64) =
-                        try_build_live_mc264_plan(ev.dim, lease.value.seed)
+                    let cur_rev: u64 = marrow.Data.data_revision()
+                    if !lease.value.registry_loaded || lease.value.registry.data_revision != cur_rev {
+                        lease.value.registry = load_datapack_registry()
+                        lease.value.registry_loaded = true
+                        let nn: u64 = lease.value.registry.noises.keys.len()
+                        let ndf: u64 = lease.value.registry.density_functions.keys.len()
+                        let nmr: u64 = lease.value.registry.material_rules.keys.len()
+                        let nmc: u64 = lease.value.registry.material_conditions.keys.len()
+                        let nb: u64 = lease.value.registry.biomes.keys.len()
+                        let nc: u64 = lease.value.registry.carvers.keys.len()
+                        marrow.Core.log(.Info, "loaded server datapack worldgen registry (rev=${cur_rev}): noises=${nn} dfs=${ndf} rules=${nmr} conds=${nmc} biomes=${nb} carvers=${nc}")
+                    }
+                    let (live_opt, eff_seed, ns_len, reason): (Option<LiveMc264Plan>, u64, i64, str) =
+                        try_build_live_mc264_plan(ev.dim, lease.value.seed, lease.value.registry)
                     let new_entry: DimEntry = match live_opt {
                         .Some(live_plan) => {
                             let h_min: i32 = live_plan.compiled.min_y
                             let h_tot: i32 = live_plan.compiled.height
                             let has_bd: bool = live_plan.compiled.uses_beardifier
+                            let has_cv: bool = live_plan.compiled.has_carvers
+                            let has_aq: bool = live_plan.compiled.aquifer_cfg.enabled
                             let pidx: u64 = lease.value.live_plans.len()
                             lease.value.live_plans.push(move live_plan)
-                            marrow.Core.log(.Info, "dim ${ev.dim}: bound live MC 26.4.1 JSON accelerator (seed=${eff_seed}, y=${h_min}..${h_min + h_tot}, beardifier_guard=${has_bd}, json=${ns_len}B)")
+                            marrow.Core.log(.Info, "dim ${ev.dim}: bound live MC 26.4.1 JSON accelerator (seed=${eff_seed}, y=${h_min}..${h_min + h_tot}, beardifier_guard=${has_bd}, carvers=${has_cv}, aquifers=${has_aq}, json=${ns_len}B)")
                             DimEntry {
                                 dim: ev.dim,
                                 mode: DIM_MODE_MC264_LIVE,
@@ -1107,7 +1305,7 @@ pub fn on_chunk_noise() needs { marrow.Core, marrow.Data, marrow.WorldRead, marr
                                     noise_settings_json_bytes: p_ns,
                                 }
                             } else {
-                                marrow.Core.log(.Info, "dim ${ev.dim}: passthrough to vanilla buildTerrain (json=${ns_len}B)")
+                                marrow.Core.log(.Info, "dim ${ev.dim}: passthrough to vanilla buildTerrain (${reason}, json=${ns_len}B)")
                                 DimEntry {
                                     dim: ev.dim,
                                     mode: DIM_MODE_PASSTHROUGH,

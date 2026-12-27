@@ -82,9 +82,10 @@ pub fn LegacyRng.consume_count(mut r: LegacyRng, count: u32) {
 }
 
 /// Exact Java `Mth.getSeed(int x, int y, int z)` used by `PositionalRandomFactory.at`.
+/// Note: `(x * 3129871)` is a 32-bit wrapping `int` multiply in Java before sign-extension to `i64`!
 @overflow(wrap)
 pub fn mc_mth_get_seed(x: i32, y: i32, z: i32) -> u64 {
-    let i: i64 = (x.to_i64() * 3_129_871i64) ^ (z.to_i64() * 116_129_781i64) ^ y.to_i64()
+    let i: i64 = (x * 3_129_871i32).to_i64() ^ (z.to_i64() * 116_129_781i64) ^ y.to_i64()
     let j: i64 = i * i * 42_317_861i64 + i * 11i64
     (j >> 16i64).to_u64()
 }
@@ -111,6 +112,119 @@ pub struct LegacyPositionalRng {
 pub fn LegacyPositionalRng.from_world_seed(world_seed: u64) -> LegacyPositionalRng {
     let r: LegacyRng = LegacyRng.new(world_seed)
     LegacyPositionalRng { seed: r.next_long() }
+}
+
+pub fn LegacyRng.fork_positional(mut r: LegacyRng) -> LegacyPositionalRng {
+    LegacyPositionalRng { seed: r.next_long() }
+}
+
+/// Exact `WorldgenRandom(LegacyRandomSource).setLargeFeatureSeed(long, int, int)`.
+@overflow(wrap)
+pub fn mc_set_large_feature_seed(seed: u64, cx: i32, cz: i32) -> LegacyRng {
+    let r: LegacyRng = LegacyRng.new(seed)
+    let a: i64 = r.next_long().to_i64()
+    let b: i64 = r.next_long().to_i64()
+    let mixed: u64 = ((cx.to_i64() * a) ^ (cz.to_i64() * b) ^ seed.to_i64()).to_u64()
+    LegacyRng.new(mixed)
+}
+
+/// Exact `net.minecraft.util.LinearCongruentialGenerator.next(long, long)`.
+@overflow(wrap)
+pub fn mc_lcg_next(seed: u64, salt: u64) -> u64 {
+    let s: u64 = seed * (seed * 6_364_136_223_846_793_005u64 + 1_442_695_040_888_963_407u64)
+    s + salt
+}
+
+@overflow(wrap)
+priv fn rotr32(x: u32, k: u32) -> u32 {
+    (x >> k) | (x << (32u32 - k))
+}
+
+/// Exact `BiomeManager.obfuscateSeed(long)`: `Hashing.sha256().hashLong(seed).asLong()`
+/// (SHA-256 over the 8 little-endian bytes of `seed`, reading digest bytes `0..8` little-endian).
+@overflow(wrap)
+pub fn mc_sha256_obfuscate_seed(seed: u64) -> u64 {
+    let k: [u32; 64] = [
+        0x428A_2F98u32, 0x7137_4491u32, 0xB5C0_FBCFu32, 0xE9B5_DBA5u32,
+        0x3956_C25Bu32, 0x59F1_11F1u32, 0x923F_82A4u32, 0xAB1C_5ED5u32,
+        0xD807_AA98u32, 0x1283_5B01u32, 0x2431_85BEu32, 0x550C_7DC3u32,
+        0x72BE_5D74u32, 0x80DE_B1FEu32, 0x9BDC_06A7u32, 0xC19B_F174u32,
+        0xE49B_69C1u32, 0xEFBE_4786u32, 0x0FC1_9DC6u32, 0x240C_A1CCu32,
+        0x2DE9_2C6Fu32, 0x4A74_84AAu32, 0x5CB0_A9DCu32, 0x76F9_88DAu32,
+        0x983E_5152u32, 0xA831_C66Du32, 0xB003_27C8u32, 0xBF59_7FC7u32,
+        0xC6E0_0BF3u32, 0xD5A7_9147u32, 0x06CA_6351u32, 0x1429_2967u32,
+        0x27B7_0A85u32, 0x2E1B_2138u32, 0x4D2C_6DFCu32, 0x5338_0D13u32,
+        0x650A_7354u32, 0x766A_0ABBu32, 0x81C2_C92Eu32, 0x9272_2C85u32,
+        0xA2BF_E8A1u32, 0xA81A_664Bu32, 0xC24B_8B70u32, 0xC76C_51A3u32,
+        0xD192_E819u32, 0xD699_0624u32, 0xF40E_3585u32, 0x106A_A070u32,
+        0x19A4_C116u32, 0x1E37_6C08u32, 0x2748_774Cu32, 0x34B0_BCB5u32,
+        0x391C_0CB3u32, 0x4ED8_AA4Au32, 0x5B9C_CA4Fu32, 0x682E_6FF3u32,
+        0x748F_82EEu32, 0x78A5_636Fu32, 0x84C8_7814u32, 0x8CC7_0208u32,
+        0x90BE_FFFAu32, 0xA450_6CEBu32, 0xBEF9_A3F7u32, 0xC671_78F2u32,
+    ]
+    let block: [u8; 64] = [0u8; 64]
+    wire.put_u64_le(mut block, 0u64, seed)
+    block[8u64] = 0x80u8
+    block[63u64] = 64u8 // 8 bytes = 64 bits (big-endian u64 at bytes 56..64)
+
+    let w: [u32; 64] = [0u32; 64]
+    let i: u64 = 0u64
+    while i < 16u64 {
+        let off: u64 = i * 4u64
+        w[i] = (block[off].to_u32() << 24u32)
+            | (block[off + 1u64].to_u32() << 16u32)
+            | (block[off + 2u64].to_u32() << 8u32)
+            | block[off + 3u64].to_u32()
+        i += 1u64
+    }
+    while i < 64u64 {
+        let s0: u32 = rotr32(w[i - 15u64], 7u32) ^ rotr32(w[i - 15u64], 18u32) ^ (w[i - 15u64] >> 3u32)
+        let s1: u32 = rotr32(w[i - 2u64], 17u32) ^ rotr32(w[i - 2u64], 19u32) ^ (w[i - 2u64] >> 10u32)
+        w[i] = w[i - 16u64] + s0 + w[i - 7u64] + s1
+        i += 1u64
+    }
+
+    let a: u32 = 0x6A09_E667u32
+    let b: u32 = 0xBB67_AE85u32
+    let c: u32 = 0x3C6E_F372u32
+    let d: u32 = 0xA54F_F53Au32
+    let e: u32 = 0x510E_527Fu32
+    let f: u32 = 0x9B05_688Cu32
+    let g: u32 = 0x1F83_D9ABu32
+    let h: u32 = 0x5BE0_CD19u32
+
+    i = 0u64
+    while i < 64u64 {
+        let s1: u32 = rotr32(e, 6u32) ^ rotr32(e, 11u32) ^ rotr32(e, 25u32)
+        let ch: u32 = (e & f) ^ ((e ^ 0xFFFF_FFFFu32) & g)
+        let t1: u32 = h + s1 + ch + k[i] + w[i]
+        let s0: u32 = rotr32(a, 2u32) ^ rotr32(a, 13u32) ^ rotr32(a, 22u32)
+        let maj: u32 = (a & b) ^ (a & c) ^ (b & c)
+        let t2: u32 = s0 + maj
+        h = g
+        g = f
+        f = e
+        e = d + t1
+        d = c
+        c = b
+        b = a
+        a = t1 + t2
+        i += 1u64
+    }
+
+    let h0: u32 = 0x6A09_E667u32 + a
+    let h1: u32 = 0xBB67_AE85u32 + b
+    let digest: [u8; 8] = [
+        ((h0 >> 24u32) & 0xFFu32).to_u8(),
+        ((h0 >> 16u32) & 0xFFu32).to_u8(),
+        ((h0 >> 8u32) & 0xFFu32).to_u8(),
+        (h0 & 0xFFu32).to_u8(),
+        ((h1 >> 24u32) & 0xFFu32).to_u8(),
+        ((h1 >> 16u32) & 0xFFu32).to_u8(),
+        ((h1 >> 8u32) & 0xFFu32).to_u8(),
+        (h1 & 0xFFu32).to_u8(),
+    ]
+    wire.get_u64_le(digest, 0u64)
 }
 
 @overflow(wrap)
@@ -349,6 +463,41 @@ pub fn XoroshiroPositionalRng.from_world_seed(world_seed: u64) -> XoroshiroPosit
     XoroshiroPositionalRng { lo: lo, hi: hi }
 }
 
+pub fn XoroshiroRng.fork_positional(mut r: XoroshiroRng) -> XoroshiroPositionalRng {
+    let lo: u64 = r.next_long()
+    let hi: u64 = r.next_long()
+    XoroshiroPositionalRng { lo: lo, hi: hi }
+}
+
+/// Unified positional RNG wrapper supporting both Legacy and Xoroshiro.
+@derive(Copy, Eq)
+pub enum McPositionalRng {
+    Legacy(LegacyPositionalRng)
+    Xoroshiro(XoroshiroPositionalRng)
+}
+
+pub fn McPositionalRng.from_world_seed(seed: u64, legacy: bool) -> McPositionalRng {
+    if legacy {
+        .Legacy(LegacyPositionalRng.from_world_seed(seed))
+    } else {
+        .Xoroshiro(XoroshiroPositionalRng.from_world_seed(seed))
+    }
+}
+
+pub fn McPositionalRng.at(p: McPositionalRng, x: i32, y: i32, z: i32) -> McRng {
+    match p {
+        .Legacy(lp) => .Legacy(lp.at(x, y, z)),
+        .Xoroshiro(xp) => .Xoroshiro(xp.at(x, y, z)),
+    }
+}
+
+pub fn McPositionalRng.from_hash_of(p: McPositionalRng, name: str) -> McRng {
+    match p {
+        .Legacy(lp) => .Legacy(lp.from_hash_of(name)),
+        .Xoroshiro(xp) => .Xoroshiro(xp.from_hash_of(name)),
+    }
+}
+
 @overflow(wrap)
 pub fn XoroshiroPositionalRng.at(p: XoroshiroPositionalRng, x: i32, y: i32, z: i32) -> XoroshiroRng {
     let ps: u64 = mc_mth_get_seed(x, y, z)
@@ -434,4 +583,45 @@ pub fn McRng.next_long(mut m: McRng) -> u64 {
             v
         },
     }
+}
+
+pub fn McRng.fork_positional(mut m: McRng) -> McPositionalRng {
+    match m {
+        .Legacy(r) => {
+            let rv: LegacyRng = r
+            let p: LegacyPositionalRng = rv.fork_positional()
+            m = .Legacy(rv)
+            .Legacy(p)
+        },
+        .Xoroshiro(r) => {
+            let rv: XoroshiroRng = r
+            let p: XoroshiroPositionalRng = rv.fork_positional()
+            m = .Xoroshiro(rv)
+            .Xoroshiro(p)
+        },
+    }
+}
+
+pub fn McRng.next_boolean(mut m: McRng) -> bool {
+    match m {
+        .Legacy(r) => {
+            let rv: LegacyRng = r
+            let v: bool = rv.next_bits(1u32) != 0i32
+            m = .Legacy(rv)
+            v
+        },
+        .Xoroshiro(r) => {
+            let rv: XoroshiroRng = r
+            let v: bool = (rv.next_long() & 1u64) != 0u64
+            m = .Xoroshiro(rv)
+            v
+        },
+    }
+}
+
+pub fn McRng.next_int_between_inclusive(mut m: McRng, lo: i32, hi: i32) -> i32 {
+    if lo >= hi {
+        return lo
+    }
+    m.next_int_bound(hi - lo + 1i32) + lo
 }
