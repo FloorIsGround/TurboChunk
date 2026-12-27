@@ -61,6 +61,50 @@ priv fn run_dim_autotune(
     ctx.close()
 }
 
+priv fn verify_zero_config_lazy_auto(seed: u64) -> bool needs { std.sys.Stdio, std.tasks.Tasks, chunk_turbo_gpu.CudaShim } {
+    let t0: u64 = std.perf.now_ns()
+    let ctx: chunk_turbo_gpu.HybridContext = chunk_turbo_gpu.HybridContext.new(
+        chunk_turbo_lib.preset_overworld_384(seed),
+        128u32,
+    )
+    let init_ms: f64 = (std.perf.now_ns() - t0).to_f64() / 1_000_000.0f64
+    let coords: [chunk_turbo_lib.ChunkCoord; 16] = [
+        chunk_turbo_lib.ChunkCoord { cx: 0i32, cz: 0i32 },
+        chunk_turbo_lib.ChunkCoord { cx: 1i32, cz: 0i32 },
+        chunk_turbo_lib.ChunkCoord { cx: 2i32, cz: 0i32 },
+        chunk_turbo_lib.ChunkCoord { cx: 3i32, cz: 0i32 },
+        chunk_turbo_lib.ChunkCoord { cx: 0i32, cz: 1i32 },
+        chunk_turbo_lib.ChunkCoord { cx: 1i32, cz: 1i32 },
+        chunk_turbo_lib.ChunkCoord { cx: 2i32, cz: 1i32 },
+        chunk_turbo_lib.ChunkCoord { cx: 3i32, cz: 1i32 },
+        chunk_turbo_lib.ChunkCoord { cx: 0i32, cz: 2i32 },
+        chunk_turbo_lib.ChunkCoord { cx: 1i32, cz: 2i32 },
+        chunk_turbo_lib.ChunkCoord { cx: 2i32, cz: 2i32 },
+        chunk_turbo_lib.ChunkCoord { cx: 3i32, cz: 2i32 },
+        chunk_turbo_lib.ChunkCoord { cx: 0i32, cz: 3i32 },
+        chunk_turbo_lib.ChunkCoord { cx: 1i32, cz: 3i32 },
+        chunk_turbo_lib.ChunkCoord { cx: 2i32, cz: 3i32 },
+        chunk_turbo_lib.ChunkCoord { cx: 3i32, cz: 3i32 },
+    ]
+    // Calling `.Auto` WITHOUT calling `ctx.autotune()` manually must auto-tune on first batch!
+    let t1: u64 = std.perf.now_ns()
+    let r1: chunk_turbo_gpu.BatchRunResult = ctx.generate_batch_full(seed, coords, .Auto, false)
+    let first_ms: f64 = (std.perf.now_ns() - t1).to_f64() / 1_000_000.0f64
+    assert r1.error_code == 0i32
+    if ctx.has_cuda() || ctx.has_vulkan() {
+        assert ctx.is_tuned()
+    }
+    let t2: u64 = std.perf.now_ns()
+    let r2: chunk_turbo_gpu.BatchRunResult = ctx.generate_batch_full(seed, coords, .Auto, false)
+    let second_ms: f64 = (std.perf.now_ns() - t2).to_f64() / 1_000_000.0f64
+    assert r2.error_code == 0i32
+    assert r2.actual_backend == r1.actual_backend
+    let has_vk: bool = ctx.has_vulkan()
+    println("Zero-config `.Auto` check: init=${init_ms} ms | 1st batch (lazy autotune)=${first_ms} ms | 2nd batch=${second_ms} ms | locked=${chunk_turbo_gpu.backend_name(r1.actual_backend)} | cuda=${ctx.has_cuda()} vk=${has_vk} workers=${ctx.effective_workers()}T")
+    ctx.close()
+    has_vk
+}
+
 pub fn main() {
     provide { std.sys.Host, std.tasks.PoolTasks, chunk_turbo_gpu.CudaShim } {
         if chunk_turbo_gpu.cuda_device_info() is .Some(ci) {
@@ -68,13 +112,16 @@ pub fn main() {
         } else {
             println("CUDA   detected: none / disabled")
         }
-        if chunk_turbo_gpu.vulkan_device_info() is .Some(vi) {
-            println("Vulkan detected: ${vi.name} (vendor=0x${vi.vendor_id}, type=${vi.device_type}, ${vi.vram_mb} MiB VRAM, fp64=${vi.has_f64})")
+        let seed: u64 = 0x51F02026CAFEBEEFu64
+        let vk_active: bool = verify_zero_config_lazy_auto(seed)
+        if vk_active {
+            if chunk_turbo_gpu.vulkan_device_info() is .Some(vi) {
+                println("Vulkan detected: ${vi.name} (vendor=0x${vi.vendor_id}, type=${vi.device_type}, ${vi.vram_mb} MiB VRAM, fp64=${vi.has_f64})")
+            }
         } else {
-            println("Vulkan detected: none / disabled")
+            println("Vulkan detected: skipped (CUDA active or disabled — zero cold shader compile!)")
         }
 
-        let seed: u64 = 0x51F02026CAFEBEEFu64
         run_dim_autotune("1/4 Overworld H=384",       chunk_turbo_lib.preset_overworld_384(seed),       seed, 128u32)
         run_dim_autotune("2/4 Nether H=128",          chunk_turbo_lib.preset_nether_demo(seed),         seed, 128u32)
         run_dim_autotune("3/4 The End H=256",         chunk_turbo_lib.preset_end_demo(seed),            seed, 128u32)

@@ -11,10 +11,13 @@
 
 #include <dlfcn.h>
 #include <ctype.h>
+#include <errno.h>
 #include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 typedef struct VkFns {
     void* lib;
@@ -43,6 +46,9 @@ typedef struct VkFns {
     PFN_vkDestroyDescriptorSetLayout vkDestroyDescriptorSetLayout;
     PFN_vkCreatePipelineLayout vkCreatePipelineLayout;
     PFN_vkDestroyPipelineLayout vkDestroyPipelineLayout;
+    PFN_vkCreatePipelineCache vkCreatePipelineCache;
+    PFN_vkDestroyPipelineCache vkDestroyPipelineCache;
+    PFN_vkGetPipelineCacheData vkGetPipelineCacheData;
     PFN_vkCreateComputePipelines vkCreateComputePipelines;
     PFN_vkDestroyPipeline vkDestroyPipeline;
     PFN_vkCreateDescriptorPool vkCreateDescriptorPool;
@@ -86,6 +92,7 @@ typedef struct VkGlobal {
     VkShaderModule shader;
     VkDescriptorSetLayout dsl;
     VkPipelineLayout pipe_layout;
+    VkPipelineCache pipe_cache;
     VkPipeline pipe_exact_f64;
     VkPipeline pipe_spec_fp32;
 } VkGlobal;
@@ -329,6 +336,9 @@ static int vk_init_once_locked(void) {
     LOAD_VK_INST(vkDestroyDescriptorSetLayout);
     LOAD_VK_INST(vkCreatePipelineLayout);
     LOAD_VK_INST(vkDestroyPipelineLayout);
+    LOAD_VK_INST(vkCreatePipelineCache);
+    LOAD_VK_INST(vkDestroyPipelineCache);
+    LOAD_VK_INST(vkGetPipelineCacheData);
     LOAD_VK_INST(vkCreateComputePipelines);
     LOAD_VK_INST(vkDestroyPipeline);
     LOAD_VK_INST(vkCreateDescriptorPool);
@@ -438,6 +448,64 @@ static int vk_init_once_locked(void) {
     };
     if (g_vk.fn.vkCreatePipelineLayout(g_vk.device, &plci, NULL, &g_vk.pipe_layout) != VK_SUCCESS) return 0;
 
+    // Optional persistent VkPipelineCache so cold Vulkan shader compilation only happens once!
+    char cache_path[512] = {0};
+    void* cache_in = NULL;
+    size_t cache_in_sz = 0;
+    const char* no_cache = getenv("CHUNK_TURBO_NO_PIPELINE_CACHE");
+    if (!(no_cache && no_cache[0] == '1')) {
+        const char* xdg = getenv("XDG_CACHE_HOME");
+        const char* home = getenv("HOME");
+        char cache_dir[384] = {0};
+        if (xdg && xdg[0]) {
+            snprintf(cache_dir, sizeof(cache_dir), "%s/chunk-turbo", xdg);
+        } else if (home && home[0]) {
+            snprintf(cache_dir, sizeof(cache_dir), "%s/.cache/chunk-turbo", home);
+        }
+        if (cache_dir[0]) {
+            // Compute simple FNV-1a hash of embedded SPIR-V words so cache invalidates automatically on shader edits.
+            uint64_t sh = 14695981039346656037ULL;
+            for (uint32_t wi = 0; wi < CT_VK_TERRAIN_SPV_WORDS; ++wi) {
+                sh ^= (uint64_t)CT_VK_TERRAIN_SPV[wi];
+                sh *= 1099511628211ULL;
+            }
+            snprintf(
+                cache_path, sizeof(cache_path),
+                "%s/vk_pc_%04x_%04x_%08x_%016llx.bin",
+                cache_dir,
+                (unsigned)g_vk.props.vendorID,
+                (unsigned)g_vk.props.deviceID,
+                (unsigned)g_vk.props.driverVersion,
+                (unsigned long long)sh
+            );
+            FILE* f = fopen(cache_path, "rb");
+            if (f) {
+                if (fseek(f, 0, SEEK_END) == 0) {
+                    long sz = ftell(f);
+                    if (sz > 0 && sz <= (32L * 1024L * 1024L)) {
+                        rewind(f);
+                        cache_in = malloc((size_t)sz);
+                        if (cache_in && fread(cache_in, 1, (size_t)sz, f) == (size_t)sz) {
+                            cache_in_sz = (size_t)sz;
+                        } else {
+                            free(cache_in); cache_in = NULL;
+                        }
+                    }
+                }
+                fclose(f);
+            }
+        }
+    }
+
+    VkPipelineCacheCreateInfo pcci = {
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO,
+        .initialDataSize = cache_in_sz,
+        .pInitialData = cache_in,
+    };
+    g_vk.pipe_cache = VK_NULL_HANDLE;
+    (void)g_vk.fn.vkCreatePipelineCache(g_vk.device, &pcci, NULL, &g_vk.pipe_cache);
+    free(cache_in);
+
     // Create 2 specialized compute pipelines: SPEC_MODE=0 (Exact FP64) and SPEC_MODE=1 (Spec FP32 -> FP64)
     VkSpecializationMapEntry sme = { .constantID = 0, .offset = 0, .size = sizeof(uint32_t) };
     uint32_t mode0 = 0u, mode1 = 1u;
@@ -469,9 +537,42 @@ static int vk_init_once_locked(void) {
         },
     };
     VkPipeline pipes[2] = { VK_NULL_HANDLE, VK_NULL_HANDLE };
-    if (g_vk.fn.vkCreateComputePipelines(g_vk.device, VK_NULL_HANDLE, 2, cpci, NULL, pipes) != VK_SUCCESS) return 0;
+    if (g_vk.fn.vkCreateComputePipelines(g_vk.device, g_vk.pipe_cache, 2, cpci, NULL, pipes) != VK_SUCCESS) return 0;
     g_vk.pipe_exact_f64 = pipes[0];
     g_vk.pipe_spec_fp32 = pipes[1];
+
+    // Save updated pipeline cache back to disk atomically (temp file + rename) on first miss.
+    if (g_vk.pipe_cache != VK_NULL_HANDLE && cache_path[0] && cache_in_sz == 0) {
+        size_t out_sz = 0;
+        if (g_vk.fn.vkGetPipelineCacheData(g_vk.device, g_vk.pipe_cache, &out_sz, NULL) == VK_SUCCESS
+            && out_sz > 0 && out_sz <= (32u * 1024u * 1024u)) {
+            void* out_buf = malloc(out_sz);
+            if (out_buf && g_vk.fn.vkGetPipelineCacheData(g_vk.device, g_vk.pipe_cache, &out_sz, out_buf) == VK_SUCCESS) {
+                // Ensure parent dir exists
+                char dir_copy[512];
+                snprintf(dir_copy, sizeof(dir_copy), "%s", cache_path);
+                char* slash = strrchr(dir_copy, '/');
+                if (slash) {
+                    *slash = '\0';
+                    char* parent = strrchr(dir_copy, '/');
+                    if (parent) { *parent = '\0'; mkdir(dir_copy, 0755); *parent = '/'; }
+                    mkdir(dir_copy, 0755);
+                }
+                char tmp_path[560];
+                snprintf(tmp_path, sizeof(tmp_path), "%s.tmp.%d", cache_path, (int)getpid());
+                FILE* wf = fopen(tmp_path, "wb");
+                if (wf) {
+                    if (fwrite(out_buf, 1, out_sz, wf) == out_sz && fclose(wf) == 0) {
+                        rename(tmp_path, cache_path);
+                    } else {
+                        fclose(wf);
+                        remove(tmp_path);
+                    }
+                }
+            }
+            free(out_buf);
+        }
+    }
 
     g_vk.available = 1;
     return 1;

@@ -1,9 +1,54 @@
+#define _GNU_SOURCE
 #include <stdint.h>
 #include <stddef.h>
+#include <ctype.h>
 #include <dlfcn.h>
 #include <pthread.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
+
+// Safe shared-library discovery helper:
+//   1. Explicit env var path (if non-empty)
+//   2. Standard dynamic linker path (`soname`)
+//   3. Executable-sibling paths (`<exe_dir>/<soname>`, `<exe_dir>/native/<soname>`)
+// Never searches untrusted current working directory.
+static void* ct_dlopen_safe(const char* env_var, const char* soname) {
+    const char* env_path = getenv(env_var);
+    if (env_path && env_path[0]) {
+        return dlopen(env_path, RTLD_NOW | RTLD_LOCAL);
+    }
+    void* h = dlopen(soname, RTLD_NOW | RTLD_LOCAL);
+    if (h) return h;
+
+    char exe_buf[512];
+    ssize_t n = readlink("/proc/self/exe", exe_buf, sizeof(exe_buf) - 1);
+    if (n > 0) {
+        exe_buf[n] = '\0';
+        char* slash = strrchr(exe_buf, '/');
+        if (slash) {
+            *slash = '\0';
+            char cand[768];
+            snprintf(cand, sizeof(cand), "%s/%s", exe_buf, soname);
+            h = dlopen(cand, RTLD_NOW | RTLD_LOCAL);
+            if (h) return h;
+            snprintf(cand, sizeof(cand), "%s/native/%s", exe_buf, soname);
+            h = dlopen(cand, RTLD_NOW | RTLD_LOCAL);
+            if (h) return h;
+        }
+    }
+    return NULL;
+}
+
+static int ct_str_ieq(const char* a, const char* b) {
+    if (!a || !b) return 0;
+    while (*a && *b) {
+        if (tolower((unsigned char)*a) != tolower((unsigned char)*b)) return 0;
+        a++; b++;
+    }
+    return *a == '\0' && *b == '\0';
+}
 
 #define CT_EXPECTED_CUDA_ABI_VERSION 4
 
@@ -57,14 +102,7 @@ static void ct_load_impl(void) {
     const char* disable = getenv("CHUNK_TURBO_DISABLE_CUDA");
     if (disable && disable[0] == '1') return;
 
-    // Only load from an explicit CHUNK_TURBO_CUDA_LIB path or standard dynamic linker search
-    // (never silently pick up an untrusted shared library from the current working directory).
-    const char* env_path = getenv("CHUNK_TURBO_CUDA_LIB");
-    if (env_path && env_path[0]) {
-        g_cuda_so = dlopen(env_path, RTLD_NOW | RTLD_LOCAL);
-    } else {
-        g_cuda_so = dlopen("libchunk_turbo_cuda.so", RTLD_NOW | RTLD_LOCAL);
-    }
+    g_cuda_so = ct_dlopen_safe("CHUNK_TURBO_CUDA_LIB", "libchunk_turbo_cuda.so");
     if (!g_cuda_so) return;
 
     // Enforce explicit ABI version handshake before resolving or publishing any entrypoints.
@@ -262,12 +300,7 @@ static void ct_vk_load_impl(void) {
     const char* disable = getenv("CHUNK_TURBO_DISABLE_VULKAN");
     if (disable && disable[0] == '1') return;
 
-    const char* env_path = getenv("CHUNK_TURBO_VULKAN_LIB");
-    if (env_path && env_path[0]) {
-        g_vk_so = dlopen(env_path, RTLD_NOW | RTLD_LOCAL);
-    } else {
-        g_vk_so = dlopen("libchunk_turbo_vulkan.so", RTLD_NOW | RTLD_LOCAL);
-    }
+    g_vk_so = ct_dlopen_safe("CHUNK_TURBO_VULKAN_LIB", "libchunk_turbo_vulkan.so");
     if (!g_vk_so) return;
 
     fn_abi_version_t f_abi = (fn_abi_version_t)dlsym(g_vk_so, "ct_vk_abi_version");
@@ -364,4 +397,41 @@ int32_t ct_vk_shim_unpack_pinned_chunk(
 int32_t ct_vk_shim_get_spec_stats(uint64_t handle, void* out_stats) {
     if (!g_vk_abi_ready) return -99;
     return g_vk_get_spec_stats(handle, out_stats);
+}
+
+// ============================================================================
+// Zero-Config Environment Override Helpers
+//   CHUNK_TURBO_BACKEND: auto (0) | cpu (1) | cuda (2) | vulkan (3) |
+//                        cuda_f64 (4) | cuda_spec_fp32 (5) | cuda_spec_int16 (6) |
+//                        cuda_spec_fp16 (7) | vk_f64 (8) | vk_spec_fp32 (9)
+//   CHUNK_TURBO_THREADS: half (-1, default) | full (0) | <positive int N>
+//   CHUNK_TURBO_PROBE_ALL_GPUS: 1 => initialize Vulkan even when CUDA is present
+// ============================================================================
+
+int32_t ct_shim_env_backend_override(void) {
+    const char* v = getenv("CHUNK_TURBO_BACKEND");
+    if (!v || !v[0] || ct_str_ieq(v, "auto") || ct_str_ieq(v, "autotune")) return 0;
+    if (ct_str_ieq(v, "cpu") || ct_str_ieq(v, "cpumulti")) return 1;
+    if (ct_str_ieq(v, "cuda")) return 2;
+    if (ct_str_ieq(v, "vulkan") || ct_str_ieq(v, "vk")) return 3;
+    if (ct_str_ieq(v, "cuda_f64") || ct_str_ieq(v, "cuda_exact")) return 4;
+    if (ct_str_ieq(v, "cuda_spec_fp32") || ct_str_ieq(v, "cuda_fp32")) return 5;
+    if (ct_str_ieq(v, "cuda_spec_int16") || ct_str_ieq(v, "cuda_int16")) return 6;
+    if (ct_str_ieq(v, "cuda_spec_fp16") || ct_str_ieq(v, "cuda_fp16")) return 7;
+    if (ct_str_ieq(v, "vk_f64") || ct_str_ieq(v, "vulkan_f64")) return 8;
+    if (ct_str_ieq(v, "vk_spec_fp32") || ct_str_ieq(v, "vulkan_spec_fp32")) return 9;
+    return 0;
+}
+
+int32_t ct_shim_env_thread_budget(void) {
+    const char* v = getenv("CHUNK_TURBO_THREADS");
+    if (!v || !v[0] || ct_str_ieq(v, "half")) return -1;
+    if (ct_str_ieq(v, "full") || ct_str_ieq(v, "all") || ct_str_ieq(v, "max")) return 0;
+    int n = atoi(v);
+    return (n > 0) ? n : -1;
+}
+
+int32_t ct_shim_env_probe_all_gpus(void) {
+    const char* v = getenv("CHUNK_TURBO_PROBE_ALL_GPUS");
+    return (v && v[0] == '1') ? 1 : 0;
 }

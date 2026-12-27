@@ -55,26 +55,39 @@ PY
 echo "==> Compiling multi-vendor AutoTune benchmark (--opt 3 --lto thin)..."
 (cd "$WS" && blood build chunk_turbo_autotune_bench.main --opt 3 --lto thin --db "$TMP/db" -o "$TMP/autotune_bench")
 
-echo ""
-echo "=========================================================================="
-echo "PROFILE 1: Full Host (CPU .Half + CUDA + Vulkan Auto)"
-echo "=========================================================================="
-CHUNK_TURBO_CUDA_LIB="$CUDA_SO" CHUNK_TURBO_VULKAN_LIB="$VK_SO" "$TMP/autotune_bench"
+# Place built .so files next to the binary in a clean subdir to prove zero-env-var auto-discovery!
+mkdir -p "$TMP/dist/native"
+cp "$TMP/autotune_bench" "$TMP/dist/autotune_bench"
+if [[ -f "$CUDA_SO" ]]; then cp "$CUDA_SO" "$TMP/dist/native/libchunk_turbo_cuda.so"; fi
+if [[ -f "$VK_SO" ]]; then cp "$VK_SO" "$TMP/dist/native/libchunk_turbo_vulkan.so"; fi
 
 echo ""
 echo "=========================================================================="
-echo "PROFILE 2: Non-CUDA Vulkan Discrete GPU (CHUNK_TURBO_DISABLE_CUDA=1)"
+echo "PROFILE 0: True Zero-Config (ZERO env vars, sibling native/*.so, skips Vulkan when CUDA present)"
 echo "=========================================================================="
-CHUNK_TURBO_DISABLE_CUDA=1 CHUNK_TURBO_VULKAN_LIB="$VK_SO" "$TMP/autotune_bench"
+env -u CHUNK_TURBO_CUDA_LIB -u CHUNK_TURBO_VULKAN_LIB -u CHUNK_TURBO_BACKEND -u CHUNK_TURBO_THREADS -u CHUNK_TURBO_PROBE_ALL_GPUS \
+    "$TMP/dist/autotune_bench"
 
 echo ""
 echo "=========================================================================="
-echo "PROFILE 3: Real AMD RDNA2 Hardware (CHUNK_TURBO_VULKAN_DEVICE=amd)"
+echo "PROFILE 1: Full Multi-GPU Shootout (CHUNK_TURBO_PROBE_ALL_GPUS=1)"
 echo "=========================================================================="
-CHUNK_TURBO_DISABLE_CUDA=1 CHUNK_TURBO_VULKAN_LIB="$VK_SO" CHUNK_TURBO_VULKAN_DEVICE=amd "$TMP/autotune_bench"
+CHUNK_TURBO_PROBE_ALL_GPUS=1 "$TMP/dist/autotune_bench"
 
 echo ""
 echo "=========================================================================="
-echo "PROFILE 4: CPU-Only Fallback (CUDA + Vulkan disabled)"
+echo "PROFILE 2: Non-CUDA Vulkan Discrete GPU (CHUNK_TURBO_BACKEND=vulkan)"
 echo "=========================================================================="
-CHUNK_TURBO_DISABLE_CUDA=1 CHUNK_TURBO_DISABLE_VULKAN=1 "$TMP/autotune_bench"
+CHUNK_TURBO_BACKEND=vulkan "$TMP/dist/autotune_bench"
+
+echo ""
+echo "=========================================================================="
+echo "PROFILE 3: Real AMD RDNA2 Hardware (CHUNK_TURBO_BACKEND=vulkan + DEVICE=amd)"
+echo "=========================================================================="
+CHUNK_TURBO_BACKEND=vulkan CHUNK_TURBO_VULKAN_DEVICE=amd "$TMP/dist/autotune_bench"
+
+echo ""
+echo "=========================================================================="
+echo "PROFILE 4: Simple User Override (CHUNK_TURBO_BACKEND=cpu CHUNK_TURBO_THREADS=full)"
+echo "=========================================================================="
+CHUNK_TURBO_BACKEND=cpu CHUNK_TURBO_THREADS=full "$TMP/dist/autotune_bench"

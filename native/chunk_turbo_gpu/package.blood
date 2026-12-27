@@ -22,6 +22,9 @@ Package {
             "ct_vk_shim_generate_batch_compact",
             "ct_vk_shim_unpack_pinned_chunk",
             "ct_vk_shim_get_spec_stats",
+            "ct_shim_env_backend_override",
+            "ct_shim_env_thread_budget",
+            "ct_shim_env_probe_all_gpus",
         ]
         linux: Link {
             c_sources: ["cuda_loader.c"]

@@ -316,6 +316,9 @@ pub shareable extern service CudaShim {
         handle: u64,
         mut out_stats: CtSpecStats,
     ) -> i32 = "ct_vk_shim_get_spec_stats"
+    fn env_backend_override() -> i32 = "ct_shim_env_backend_override"
+    fn env_thread_budget() -> i32 = "ct_shim_env_thread_budget"
+    fn env_probe_all_gpus() -> i32 = "ct_shim_env_probe_all_gpus"
 }
 
 /// Returns true when `libchunk_turbo_cuda.so` loaded AND a CUDA GPU is available.
@@ -752,8 +755,10 @@ pub struct HybridContext {
     priv cuda_handle: u64
     /// Opaque Vulkan Compute handle (`0` when Vulkan is unavailable or disabled).
     priv vk_handle: u64
-    /// Winning bit-exact backend selected by `autotune` (defaults to `.Auto`).
+    /// Winning bit-exact backend selected by `autotune` (or env override).
     priv tuned_backend: Backend
+    /// `true` once `autotune` (or an explicit env backend override) has locked `tuned_backend`.
+    priv has_tuned: bool
     /// Maximum batch size allocated on GPU.
     priv max_batch: u32
     /// Chunk voxel volume (`256 * height`).
@@ -785,6 +790,41 @@ pub fn HybridContext.has_vulkan(ctx: HybridContext) -> bool {
 /// Returns the winning backend cached by the last `autotune()` run (`.Auto` before tuning).
 pub fn HybridContext.tuned_backend(ctx: HybridContext) -> Backend {
     ctx.tuned_backend
+}
+
+/// Returns `true` when this context has already auto-tuned (or locked an env backend override).
+pub fn HybridContext.is_tuned(ctx: HybridContext) -> bool {
+    ctx.has_tuned
+}
+
+priv fn resolve_env_thread_budget() -> chunk_turbo_lib.ThreadBudget needs { CudaShim } {
+    let raw: i32 = CudaShim.env_thread_budget()
+    if raw == 0i32 {
+        .Full
+    } else if raw > 0i32 {
+        .Fixed(raw.to_u32())
+    } else {
+        .Half
+    }
+}
+
+priv fn env_override_wants_vulkan(ov: i32) -> bool {
+    ov == 3i32 || ov == 8i32 || ov == 9i32
+}
+
+priv fn env_override_wants_cuda(ov: i32) -> bool {
+    ov == 0i32 || ov == 2i32 || ov == 4i32 || ov == 5i32 || ov == 6i32 || ov == 7i32
+}
+
+priv fn env_override_fixed_backend(ov: i32) -> Option<Backend> {
+    if ov == 1i32 { .Some(.CpuMulti) }
+    else if ov == 4i32 { .Some(.CudaExactF64) }
+    else if ov == 5i32 { .Some(.CudaSpecFp32) }
+    else if ov == 6i32 { .Some(.CudaSpecInt16) }
+    else if ov == 7i32 { .Some(.CudaSpecFp16) }
+    else if ov == 8i32 { .Some(.VulkanExactF64) }
+    else if ov == 9i32 { .Some(.VulkanSpecFp32) }
+    else { .None }
 }
 
 /// Returns the currently configured dynamic CPU thread budget.
@@ -845,21 +885,38 @@ pub fn HybridContext.new_scratch(ctx: HybridContext) -> chunk_turbo_lib.ChunkScr
     chunk_turbo_lib.ChunkScratch.new(ctx.compiled)
 }
 
-/// Creates a `HybridContext` for `cfg`, automatically uploading to CUDA and/or Vulkan if available.
+/// Creates a `HybridContext` for `cfg` with zero-configuration defaults:
+/// - Applies `CHUNK_TURBO_THREADS` (`half` default, `full`, or integer thread count).
+/// - Skips Vulkan shader pipeline creation when CUDA is already present (eliminating
+///   cold Vulkan compile latency on NVIDIA hosts) unless `CHUNK_TURBO_BACKEND` explicitly
+///   requests Vulkan or `CHUNK_TURBO_PROBE_ALL_GPUS=1` is set.
+/// - First `.Auto` / `.AutoTune` batch automatically runs a one-shot `BLAKE3`-verified
+///   micro-autotune to pick the fastest bit-exact backend for this hardware & dimension.
 pub fn HybridContext.new(move cfg: worldgen.GenConfig, max_batch: u32) -> HybridContext needs { CudaShim } {
     let compiled: chunk_turbo_lib.CompiledGenConfig = chunk_turbo_lib.CompiledGenConfig.compile(cfg)
     let cv: u64 = worldgen.CHUNK_COLUMNS * cfg.height.to_u64()
     let cb: u64 = worldgen.QUARTS_PER_LAYER * worldgen.quart_layers_for(cfg.height)
+    let ov: i32 = CudaShim.env_backend_override()
+    let probe_all: bool = CudaShim.env_probe_all_gpus() != 0i32
     let cuda_h: u64 = 0u64
     let vk_h: u64 = 0u64
-    let want_cuda: bool = cuda_available()
-    let want_vk: bool = vulkan_available()
-    if (want_cuda || want_vk) && max_batch > 0u32 {
+
+    let try_cuda: bool = env_override_wants_cuda(ov) && cuda_available()
+    let try_vk: bool = if probe_all || env_override_wants_vulkan(ov) {
+        vulkan_available()
+    } else if ov == 0i32 && !try_cuda {
+        // Only initialize Vulkan in default `.Auto` mode when CUDA is NOT already available!
+        vulkan_available()
+    } else {
+        false
+    }
+
+    if (try_cuda || try_vk) && max_batch > 0u32 {
         if pack_config_desc(cfg, compiled) is .Some(desc) {
-            if want_cuda {
+            if try_cuda {
                 cuda_h = CudaShim.config_create(desc, max_batch)
             }
-            if want_vk {
+            if try_vk || (ov == 0i32 && cuda_h == 0u64 && vulkan_available()) {
                 vk_h = CudaShim.vk_config_create(desc, max_batch)
             }
         }
@@ -867,12 +924,21 @@ pub fn HybridContext.new(move cfg: worldgen.GenConfig, max_batch: u32) -> Hybrid
     let has_any_gpu: bool = cuda_h != 0u64 || vk_h != 0u64
     let alloc_b: u64 = if cuda_h != 0u64 { max_batch.to_u64() } else { 0u64 }
     let coord_b: u64 = if has_any_gpu { max_batch.to_u64() } else { 0u64 }
+
+    let init_tuned: Backend = .Auto
+    let init_has_tuned: bool = false
+    if env_override_fixed_backend(ov) is .Some(fixed_be) {
+        init_tuned = fixed_be
+        init_has_tuned = true
+    }
+
     HybridContext {
         cfg: move cfg,
         compiled: move compiled,
         cuda_handle: cuda_h,
         vk_handle: vk_h,
-        tuned_backend: .Auto,
+        tuned_backend: init_tuned,
+        has_tuned: init_has_tuned,
         max_batch: max_batch,
         chunk_voxels: cv,
         chunk_biomes: cb,
@@ -880,7 +946,7 @@ pub fn HybridContext.new(move cfg: worldgen.GenConfig, max_batch: u32) -> Hybrid
         host_biomes: Vec.filled<u16>(alloc_b * cb, 0u16),
         host_max_ne: Vec.filled<i32>(alloc_b, -1i32),
         host_coords: Vec.filled<i32>(coord_b * 2u64, 0i32),
-        thread_budget: .Half,
+        thread_budget: resolve_env_thread_budget(),
     }
 }
 
@@ -1192,8 +1258,17 @@ pub fn HybridContext.generate_batch_full(
     req_backend: Backend,
     compute_digest: bool,
 ) -> BatchRunResult needs { std.tasks.Tasks, CudaShim } {
-    let backend: Backend = if req_backend is .AutoTune { ctx.tuned_backend } else { req_backend }
     let n: u64 = coords.len()
+    // Zero-config default: `.Auto` and `.AutoTune` run a one-shot BLAKE3-verified
+    // micro-autotune on the first non-trivial batch (`n >= 16`) if not yet tuned!
+    let backend: Backend = if (req_backend is .Auto) || (req_backend is .AutoTune) {
+        if !ctx.has_tuned && n >= 16u64 && (ctx.cuda_handle != 0u64 || ctx.vk_handle != 0u64) {
+            let _rep: AutoTuneReport = ctx.autotune(seed, 64u32)
+        }
+        if ctx.has_tuned { ctx.tuned_backend } else { req_backend }
+    } else {
+        req_backend
+    }
     let cfg: worldgen.GenConfig = ctx.cfg
 
     if backend is .CpuSingle {
@@ -1422,9 +1497,16 @@ pub fn HybridContext.generate_batches_pipelined(
     req_backend: Backend,
     compute_digest: bool,
 ) -> PipelinedRunResult needs { std.tasks.Tasks, CudaShim } {
-    let backend: Backend = if req_backend is .AutoTune { ctx.tuned_backend } else { req_backend }
     let n_batches: u64 = batch_sizes.len()
     let total_chunks: u64 = coords.len()
+    let backend: Backend = if (req_backend is .Auto) || (req_backend is .AutoTune) {
+        if !ctx.has_tuned && total_chunks >= 16u64 && (ctx.cuda_handle != 0u64 || ctx.vk_handle != 0u64) {
+            let _rep: AutoTuneReport = ctx.autotune(seed, 64u32)
+        }
+        if ctx.has_tuned { ctx.tuned_backend } else { req_backend }
+    } else {
+        req_backend
+    }
     if n_batches == 0u64 || total_chunks == 0u64 {
         return PipelinedRunResult {
             actual_backend: backend,
@@ -1989,6 +2071,7 @@ pub fn HybridContext.autotune(
         winner = sel.backend
     }
     ctx.tuned_backend = winner
+    ctx.has_tuned = true
 
     let elapsed_ms: f64 = (std.perf.now_ns() - t_start).to_f64() / 1_000_000.0f64
     AutoTuneReport {
