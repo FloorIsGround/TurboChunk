@@ -4,13 +4,18 @@
 
 This branch promotes the **3 winning bit-exact speculative CUDA tiers** (`Spec FP32`, `Spec INT16 Q15`, `Spec FP16 __half2` — dropping the `INT8`/`FP8` dead weight and removing the CUDA-12-only `cuda_fp8.h` requirement), adds a **portable cross-vendor Vulkan 1.2 Compute backend** (`libchunk_turbo_vulkan.so`), and introduces a **self-verifying Startup Hardware Auto-Tuner** (`HybridContext.autotune` + `Backend.AutoTune`).
 
-## 1. Self-Verifying Startup Hardware Auto-Tuner (`HybridContext.autotune`)
+## 1. Zero-Configuration Default & Self-Verifying Startup Auto-Tuner
 
-When a server boots (or initializes a dimension), calling `ctx.autotune(seed, probe_chunks)` automatically discovers and benchmarks every available bit-exact backend on the host (`CpuMulti`, `CudaExactF64`, `CudaSpecFp32`, `CudaSpecInt16`, `CudaSpecFp16`, `VulkanExactF64`, `VulkanSpecFp32`) under the active `ThreadBudget` (default `.Half`):
+Out of the box — with **zero environment variables and zero manual tuning calls** — `Backend.Auto` now handles everything automatically:
 
-1. **Mandatory Live `BLAKE3` Canary Gate (Near + `±1,000,000` Blocks):** Every candidate must match stock CPU `worldgen.generate_chunk_full` bit-for-bit on `8/8` canary chunks (4 near spawn + 4 at `cx, cz = ±62,500`). Any driver bug or FP64 FMA contraction mismatch immediately disqualifies that candidate (`AutoTuneStatus.DisqualifiedMismatch`) so corrupt chunks can never be emitted.
-2. **Per-Dimension E2E Micro-Benchmark:** Each verified candidate runs a warm-up + timed equal-population E2E batch (`128` chunks) and the fastest verified winner is cached on `HybridContext` for `.AutoTune` dispatch.
-3. **Smart iGPU Protection:** If a machine only has a weak integrated GPU (like a 2-CU Ryzen Raphael iGPU) that is slower than multi-core CPU SIMD, the auto-tuner verifies it cleanly and still picks `CPU Multi-Core` automatically.
+1. **Zero-env-var library discovery:** Automatically locates `libchunk_turbo_cuda.so` and `libchunk_turbo_vulkan.so` in standard linker paths or `<exe_dir>/` / `<exe_dir>/native/` (never untrusted CWD).
+2. **Instant NVIDIA startup + persistent `VkPipelineCache`:** Skips Vulkan shader compilation completely when CUDA is already present (so startup takes `< 50 ms` instead of compiling redundant Vulkan pipelines), and caches compiled Vulkan compute pipelines under `${XDG_CACHE_HOME:-$HOME/.cache}/chunk-turbo/` so non-CUDA Vulkan restarts take `< 5 ms`.
+3. **Automatic lazy one-shot auto-tune on first `.Auto` batch:** Enforces a mandatory live `8/8` `BLAKE3` canary check (4 near-spawn + 4 far at `x = ±1,000,000` blocks) against stock CPU `worldgen.generate_chunk_full`, disqualifies any mismatched driver/backend immediately, times equal-population batches under `.Half` threads, and locks the fastest verified winner per dimension (including smartly keeping `CPU Multi-Core` over a weak integrated GPU).
+4. **Optional 1-line user overrides (never required):**
+   - `CHUNK_TURBO_BACKEND=auto|cpu|cuda|vulkan|cuda_f64|cuda_spec_fp32|cuda_spec_int16|cuda_spec_fp16|vk_f64|vk_spec_fp32`
+   - `CHUNK_TURBO_THREADS=half|full|<N>`
+   - `CHUNK_TURBO_VULKAN_DEVICE=auto|nvidia|amd|intel|llvmpipe|<substring>|<index>`
+   - `CHUNK_TURBO_PROBE_ALL_GPUS=1` (force probing both CUDA and Vulkan simultaneously)
 
 ## 2. Cross-Vendor Vulkan 1.2 Compute (`native/chunk_turbo_vulkan/`)
 
