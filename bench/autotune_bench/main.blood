@@ -1,0 +1,83 @@
+namespace chunk_turbo_autotune_bench
+
+// Multi-Vendor Auto-Tuner & Cross-GPU Verification Bench
+// Tests startup hardware auto-tuning across CPU Multi-Core (.Half),
+// CUDA (Exact FP64 + Spec FP32/INT16/FP16), and cross-vendor Vulkan Compute
+// (Exact FP64 + Spec FP32 on AMD RDNA2 RADV, NVIDIA Vulkan, or llvmpipe!)
+// across all 4 dimension topologies with mandatory 8/8 near+far (+/-1M) BLAKE3 gate.
+
+priv fn println(s: str) needs { std.sys.Stdio } {
+    let _ = try { std.sys.Stdio.write_out("${s}\n")?; true } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn run_dim_autotune(
+    title: str,
+    move cfg: worldgen.GenConfig,
+    seed: u64,
+    probe_chunks: u32,
+) needs { std.sys.Stdio, std.tasks.Tasks, chunk_turbo_gpu.CudaShim } {
+    let ctx: chunk_turbo_gpu.HybridContext = chunk_turbo_gpu.HybridContext.new(move cfg, 128u32)
+    ctx.set_thread_budget(.Half)
+    let report: chunk_turbo_gpu.AutoTuneReport = ctx.autotune(seed, probe_chunks)
+    println("=== ${title} (budget=.Half ${ctx.effective_workers()}T, probe=${probe_chunks} ch, tuned in ${report.tune_elapsed_ms} ms) ===")
+    let i: u64 = 0u64
+    while i < report.candidates.len() {
+        let c: chunk_turbo_gpu.AutoTuneCandidate = report.candidates[i]
+        let name: str = chunk_turbo_gpu.backend_name(c.backend)
+        let st: str = chunk_turbo_gpu.autotune_status_name(c.status)
+        if c.status is .Selected || c.status is .Verified {
+            println("  ${name} | ${st} | BLAKE3=${c.canary_matched}/${c.canary_total} (near+1M) | E2E=${c.us_per_chunk} us/ch (${c.chunks_per_sec} ch/s)")
+        } else {
+            println("  ${name} | ${st} | BLAKE3=${c.canary_matched}/${c.canary_total}")
+        }
+        // Fail loudly if ANY available backend ever disagrees with stock CPU!
+        assert !(c.status is .DisqualifiedMismatch)
+        i += 1u64
+    }
+    println("  ==> AUTO-SELECTED WINNER: ${chunk_turbo_gpu.backend_name(report.winner)} (${report.winner_us_per_chunk} us/ch)")
+
+    // Confirm `.AutoTune` dispatches cleanly to the locked winner!
+    let verify_coords: [chunk_turbo_lib.ChunkCoord; 16] = [
+        chunk_turbo_lib.ChunkCoord { cx: 0i32, cz: 0i32 },
+        chunk_turbo_lib.ChunkCoord { cx: 1i32, cz: 0i32 },
+        chunk_turbo_lib.ChunkCoord { cx: 2i32, cz: 0i32 },
+        chunk_turbo_lib.ChunkCoord { cx: 3i32, cz: 0i32 },
+        chunk_turbo_lib.ChunkCoord { cx: 0i32, cz: 1i32 },
+        chunk_turbo_lib.ChunkCoord { cx: 1i32, cz: 1i32 },
+        chunk_turbo_lib.ChunkCoord { cx: 2i32, cz: 1i32 },
+        chunk_turbo_lib.ChunkCoord { cx: 3i32, cz: 1i32 },
+        chunk_turbo_lib.ChunkCoord { cx: 0i32, cz: 2i32 },
+        chunk_turbo_lib.ChunkCoord { cx: 1i32, cz: 2i32 },
+        chunk_turbo_lib.ChunkCoord { cx: 2i32, cz: 2i32 },
+        chunk_turbo_lib.ChunkCoord { cx: 3i32, cz: 2i32 },
+        chunk_turbo_lib.ChunkCoord { cx: 0i32, cz: 3i32 },
+        chunk_turbo_lib.ChunkCoord { cx: 1i32, cz: 3i32 },
+        chunk_turbo_lib.ChunkCoord { cx: 2i32, cz: 3i32 },
+        chunk_turbo_lib.ChunkCoord { cx: 3i32, cz: 3i32 },
+    ]
+    let run_res: chunk_turbo_gpu.BatchRunResult = ctx.generate_batch_full(seed, verify_coords, .AutoTune, false)
+    assert run_res.error_code == 0i32
+    assert run_res.actual_backend == report.winner
+    ctx.close()
+}
+
+pub fn main() {
+    provide { std.sys.Host, std.tasks.PoolTasks, chunk_turbo_gpu.CudaShim } {
+        if chunk_turbo_gpu.cuda_device_info() is .Some(ci) {
+            println("CUDA   detected: ${ci.name} (${ci.sm_count} SMs, ${ci.vram_mb} MiB VRAM)")
+        } else {
+            println("CUDA   detected: none / disabled")
+        }
+        if chunk_turbo_gpu.vulkan_device_info() is .Some(vi) {
+            println("Vulkan detected: ${vi.name} (vendor=0x${vi.vendor_id}, type=${vi.device_type}, ${vi.vram_mb} MiB VRAM, fp64=${vi.has_f64})")
+        } else {
+            println("Vulkan detected: none / disabled")
+        }
+
+        let seed: u64 = 0x51F02026CAFEBEEFu64
+        run_dim_autotune("1/4 Overworld H=384",       chunk_turbo_lib.preset_overworld_384(seed),       seed, 128u32)
+        run_dim_autotune("2/4 Nether H=128",          chunk_turbo_lib.preset_nether_demo(seed),         seed, 128u32)
+        run_dim_autotune("3/4 The End H=256",         chunk_turbo_lib.preset_end_demo(seed),            seed, 128u32)
+        run_dim_autotune("4/4 Overworld Caves H=384", chunk_turbo_lib.preset_overworld_caves_384(seed), seed, 128u32)
+    }
+}
