@@ -1,0 +1,20 @@
+Mod {
+    id: "chunk-turbo"
+    name: "ChunkTurbo"
+    version: "0.1.0"
+    description: "Accelerated deterministic chunk generation, off-thread terrain previews, and chunkgen IPC for Marrow."
+    license: "MIT"
+    authors: ["FloorIsGround"]
+    namespaces: ["chunk_turbo_mod"]
+    sdk: "^0.3.9"
+    side: .Both
+    mc: ["26.4.1"]
+    caps: [.Gen, .WorldRead, .WorldWrite]
+    hooks: [.Init, .Shutdown, .ServerTick, .ChunkGen, .ChunkDecorate]
+    terrain_preview: true
+    has_services: true
+    provides: ["chunk_turbo.gen.v1"]
+    deps: [
+        Dep { id: "chunk-turbo-lib", req: "^0.1.0" },
+    ]
+}

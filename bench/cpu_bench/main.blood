@@ -1,0 +1,237 @@
+namespace chunk_turbo_bench
+
+priv fn println(s: str) needs { std.sys.Stdio } {
+    let _ = try { std.sys.Stdio.write_out("${s}\n")?; true } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn digests_eq(a: [u8; 32], b: [u8; 32]) -> bool {
+    let i: u64 = 0u64
+    while i < 32u64 {
+        if a[i] != b[i] { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv fn run_profile_suite(label: str, cfg: worldgen.GenConfig, seed: u64, nx: u32, nz: u32) needs { std.sys.Stdio, std.tasks.Tasks } {
+    let total: u64 = nx.to_u64() * nz.to_u64()
+    let compiled: chunk_turbo_lib.CompiledGenConfig = chunk_turbo_lib.CompiledGenConfig.compile(cfg)
+    let work_ref: worldgen.ChunkWork = worldgen.ChunkWork.new(cfg.min_y, cfg.height)
+    let work_fast: worldgen.ChunkWork = worldgen.ChunkWork.new(cfg.min_y, cfg.height)
+    let scratch: chunk_turbo_lib.ChunkScratch = chunk_turbo_lib.ChunkScratch.new(compiled)
+
+    // 1. Warmup + exact BLAKE3 verification on first 16 chunks across Turbo 1T, Strip 1T, and RegPar!
+    let v_ok: u64 = 0u64
+    let ref_digests: Vec<[u8; 32]> = Vec.with_capacity<[u8; 32]>(16u64)
+    let vz: u32 = 0u32
+    while vz < 4u32 && vz < nz {
+        let vx: u32 = 0u32
+        while vx < 4u32 && vx < nx {
+            let cx: i32 = vx.to_i32() - 2i32
+            let cz: i32 = vz.to_i32() - 2i32
+            work_ref.reset(cx, cz, seed)
+            worldgen.generate_chunk_full(mut work_ref, cfg)
+            let rd: [u8; 32] = work_ref.blake3_digest()
+            ref_digests.push(rd)
+            work_fast.reset(cx, cz, seed)
+            chunk_turbo_lib.generate_chunk_fast(mut work_fast, cfg, compiled, mut scratch)
+            assert digests_eq(rd, work_fast.blake3_digest())
+            v_ok += 1u64
+            vx += 1u32
+        }
+        vz += 1u32
+    }
+    let strip_v: Vec<chunk_turbo_lib.ChunkResultDigest> = chunk_turbo_lib.generate_region_cpu_strip(
+        cfg, compiled, seed, -2i32, -2i32, 4u32, 4u32, true,
+    )
+    let regpar_v: Vec<chunk_turbo_lib.ChunkResultDigest> = chunk_turbo_lib.generate_region_par(
+        cfg, compiled, seed, -2i32, -2i32, 4u32, 4u32, true,
+    )
+    assert strip_v.len() == v_ok && regpar_v.len() == v_ok
+    let vi: u64 = 0u64
+    while vi < v_ok {
+        assert digests_eq(ref_digests[vi], strip_v[vi].digest)
+        assert digests_eq(ref_digests[vi], regpar_v[vi].digest)
+        vi += 1u64
+    }
+
+    // 2. Stage-by-stage timing: Stock vs Fast 1T.
+    let ref_reset_ns: u64 = 0u64
+    let ref_noise_ns: u64 = 0u64
+    let ref_surf_ns: u64 = 0u64
+    let ref_carve_ns: u64 = 0u64
+    let ref_dec_ns: u64 = 0u64
+    let ref_hm_ns: u64 = 0u64
+    let ref_sink: u64 = 0u64
+
+    let fast_reset_ns: u64 = 0u64
+    let fast_noise_ns: u64 = 0u64
+    let fast_surf_ns: u64 = 0u64
+    let fast_carve_ns: u64 = 0u64
+    let fast_dec_ns: u64 = 0u64
+    let fast_hm_ns: u64 = 0u64
+    let fast_sink: u64 = 0u64
+
+    // Interleave stock and fast runs across 3 rounds to eliminate drift.
+    let rounds: u64 = 3u64
+    let r: u64 = 0u64
+    while r < rounds {
+        let dz: u32 = 0u32
+        while dz < nz {
+            let dx: u32 = 0u32
+            while dx < nx {
+                let cx: i32 = dx.to_i32() - (nx / 2u32).to_i32()
+                let cz: i32 = dz.to_i32() - (nz / 2u32).to_i32()
+                let t0: u64 = std.perf.now_ns()
+                work_ref.reset(cx, cz, seed)
+                let t1: u64 = std.perf.now_ns()
+                worldgen.stage_noise(mut work_ref, cfg)
+                let t2: u64 = std.perf.now_ns()
+                worldgen.stage_surface(mut work_ref, cfg)
+                let t3: u64 = std.perf.now_ns()
+                worldgen.stage_carve(mut work_ref, cfg)
+                let t4: u64 = std.perf.now_ns()
+                worldgen.stage_decorate(mut work_ref, cfg)
+                let t5: u64 = std.perf.now_ns()
+                work_ref.recompute_heightmaps(worldgen.default_preset_solid_table())
+                let t6: u64 = std.perf.now_ns()
+                ref_reset_ns += t1 - t0
+                ref_noise_ns += t2 - t1
+                ref_surf_ns += t3 - t2
+                ref_carve_ns += t4 - t3
+                ref_dec_ns += t5 - t4
+                ref_hm_ns += t6 - t5
+                ref_sink = ref_sink.wrapping_add(work_ref.hm_world_surface[0u64].to_i64().to_u64())
+                dx += 1u32
+            }
+            dz += 1u32
+        }
+
+        let dz2: u32 = 0u32
+        while dz2 < nz {
+            let dx2: u32 = 0u32
+            while dx2 < nx {
+                let cx: i32 = dx2.to_i32() - (nx / 2u32).to_i32()
+                let cz: i32 = dz2.to_i32() - (nz / 2u32).to_i32()
+                let t0: u64 = std.perf.now_ns()
+                work_fast.reset(cx, cz, seed)
+                let t1: u64 = std.perf.now_ns()
+                chunk_turbo_lib.stage_noise_fast(mut work_fast, cfg, compiled, mut scratch)
+                let t2: u64 = std.perf.now_ns()
+                chunk_turbo_lib.stage_surface_fast(mut work_fast, cfg, compiled, mut scratch)
+                let t3: u64 = std.perf.now_ns()
+                chunk_turbo_lib.stage_carve_fast(mut work_fast, cfg, compiled, scratch)
+                let t4: u64 = std.perf.now_ns()
+                chunk_turbo_lib.stage_decorate_fast(mut work_fast, cfg, mut scratch)
+                let t5: u64 = std.perf.now_ns()
+                chunk_turbo_lib.recompute_heightmaps_fast(mut work_fast, cfg, compiled, scratch.max_non_empty_ry)
+                let t6: u64 = std.perf.now_ns()
+                fast_reset_ns += t1 - t0
+                fast_noise_ns += t2 - t1
+                fast_surf_ns += t3 - t2
+                fast_carve_ns += t4 - t3
+                fast_dec_ns += t5 - t4
+                fast_hm_ns += t6 - t5
+                fast_sink = fast_sink.wrapping_add(work_fast.hm_world_surface[0u64].to_i64().to_u64())
+                dx2 += 1u32
+            }
+            dz2 += 1u32
+        }
+        r += 1u64
+    }
+
+    let denom: u64 = total * rounds
+    let ref_tot_us: f64 = (ref_reset_ns + ref_noise_ns + ref_surf_ns + ref_carve_ns + ref_dec_ns + ref_hm_ns).to_f64() / (denom.to_f64() * 1000.0f64)
+    let fast_tot_us: f64 = (fast_reset_ns + fast_noise_ns + fast_surf_ns + fast_carve_ns + fast_dec_ns + fast_hm_ns).to_f64() / (denom.to_f64() * 1000.0f64)
+
+    // 3. Shared-border region strip (1T) timing.
+    let strip_ns: u64 = 0u64
+    let rs: u64 = 0u64
+    while rs < rounds {
+        let ts0: u64 = std.perf.now_ns()
+        let sr: Vec<chunk_turbo_lib.ChunkResultDigest> = chunk_turbo_lib.generate_region_cpu_strip(
+            cfg, compiled, seed, -(nx / 2u32).to_i32(), -(nz / 2u32).to_i32(), nx, nz, false,
+        )
+        let ts1: u64 = std.perf.now_ns()
+        strip_ns += ts1 - ts0
+        let si: u64 = 0u64
+        while si < sr.len() {
+            fast_sink = fast_sink ^ sr[si].heightmap_checksum
+            si += 1u64
+        }
+        rs += 1u64
+    }
+    let strip_us: f64 = strip_ns.to_f64() / (denom.to_f64() * 1000.0f64)
+
+    // 4. Multi-core parallel batch (`PoolTasks`, all threads).
+    let coords: Vec<chunk_turbo_lib.ChunkCoord> = chunk_turbo_lib.order_chunk_coords_spiral(
+        -(nx / 2u32).to_i32(), -(nz / 2u32).to_i32(), nx, nz, 0i32, 0i32,
+    )
+    // Warmup pool once.
+    let _warm: Vec<chunk_turbo_lib.ChunkResultDigest> = chunk_turbo_lib.generate_batch_par(cfg, compiled, seed, coords.view_of(), false)
+    let par_ns: u64 = 0u64
+    let rp: u64 = 0u64
+    while rp < rounds {
+        let tp0: u64 = std.perf.now_ns()
+        let pr: Vec<chunk_turbo_lib.ChunkResultDigest> = chunk_turbo_lib.generate_batch_par(cfg, compiled, seed, coords.view_of(), false)
+        let tp1: u64 = std.perf.now_ns()
+        par_ns += tp1 - tp0
+        let pi: u64 = 0u64
+        while pi < pr.len() {
+            fast_sink = fast_sink ^ pr[pi].heightmap_checksum
+            pi += 1u64
+        }
+        rp += 1u64
+    }
+    let par_us: f64 = par_ns.to_f64() / (denom.to_f64() * 1000.0f64)
+
+    // 5. Parallel shared-border region (`generate_region_par`).
+    let _warm2: Vec<chunk_turbo_lib.ChunkResultDigest> = chunk_turbo_lib.generate_region_par(
+        cfg, compiled, seed, -(nx / 2u32).to_i32(), -(nz / 2u32).to_i32(), nx, nz, false,
+    )
+    let rpar_ns: u64 = 0u64
+    let rrp: u64 = 0u64
+    while rrp < rounds {
+        let tr0: u64 = std.perf.now_ns()
+        let rr: Vec<chunk_turbo_lib.ChunkResultDigest> = chunk_turbo_lib.generate_region_par(
+            cfg, compiled, seed, -(nx / 2u32).to_i32(), -(nz / 2u32).to_i32(), nx, nz, false,
+        )
+        let tr1: u64 = std.perf.now_ns()
+        rpar_ns += tr1 - tr0
+        let ri: u64 = 0u64
+        while ri < rr.len() {
+            fast_sink = fast_sink ^ rr[ri].heightmap_checksum
+            ri += 1u64
+        }
+        rrp += 1u64
+    }
+    let rpar_us: f64 = rpar_ns.to_f64() / (denom.to_f64() * 1000.0f64)
+
+    let _ = ref_sink.black_box()
+    let _ = fast_sink.black_box()
+
+    println("=== ${label} (${total} chunks x ${rounds} rounds, threads=${std.tasks.Tasks.width()}, verified=${v_ok} BLAKE3 exact across 1T/Strip/RegPar) ===")
+    println("  Stock 1T      : ${ref_tot_us} us/chunk (${1000000.0f64 / ref_tot_us} chunks/s)")
+    println("    stages (us) : reset=${ref_reset_ns.to_f64() / (denom.to_f64() * 1000.0f64)} noise=${ref_noise_ns.to_f64() / (denom.to_f64() * 1000.0f64)} surf=${ref_surf_ns.to_f64() / (denom.to_f64() * 1000.0f64)} carve=${ref_carve_ns.to_f64() / (denom.to_f64() * 1000.0f64)} dec=${ref_dec_ns.to_f64() / (denom.to_f64() * 1000.0f64)} hm=${ref_hm_ns.to_f64() / (denom.to_f64() * 1000.0f64)}")
+    println("  Turbo 1T      : ${fast_tot_us} us/chunk (${1000000.0f64 / fast_tot_us} chunks/s) -> ${ref_tot_us / fast_tot_us}x")
+    println("    stages (us) : reset=${fast_reset_ns.to_f64() / (denom.to_f64() * 1000.0f64)} noise=${fast_noise_ns.to_f64() / (denom.to_f64() * 1000.0f64)} surf=${fast_surf_ns.to_f64() / (denom.to_f64() * 1000.0f64)} carve=${fast_carve_ns.to_f64() / (denom.to_f64() * 1000.0f64)} dec=${fast_dec_ns.to_f64() / (denom.to_f64() * 1000.0f64)} hm=${fast_hm_ns.to_f64() / (denom.to_f64() * 1000.0f64)}")
+    println("  Turbo Strip 1T: ${strip_us} us/chunk (${1000000.0f64 / strip_us} chunks/s) -> ${ref_tot_us / strip_us}x")
+    println("  Turbo MultiT  : ${par_us} us/chunk (${1000000.0f64 / par_us} chunks/s) -> ${ref_tot_us / par_us}x")
+    println("  Turbo RegPar  : ${rpar_us} us/chunk (${1000000.0f64 / rpar_us} chunks/s) -> ${ref_tot_us / rpar_us}x")
+}
+
+pub fn main() {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let seed: u64 = 0x51F02026CAFEBEEFu64
+        let cfg128: worldgen.GenConfig = worldgen.preset_overworld_demo(seed)
+        run_profile_suite("Overworld Demo H=128", cfg128, seed, 16u32, 16u32)
+
+        let cfg384: worldgen.GenConfig = worldgen.preset_overworld_demo(seed)
+        cfg384.min_y = -64i16
+        cfg384.height = 384u16
+        run_profile_suite("Overworld MC 26.4.1 H=384 (-64..320)", cfg384, seed, 16u32, 16u32)
+
+        let cfg_isle: worldgen.GenConfig = worldgen.preset_floating_isles_demo(seed)
+        run_profile_suite("Floating Isles H=128", cfg_isle, seed, 16u32, 16u32)
+    }
+}

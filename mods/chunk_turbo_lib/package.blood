@@ -1,0 +1,13 @@
+Package {
+    name: "chunk_turbo_lib"
+    caps: []
+    unloaded: ["marrow.blood"]
+    deps: [
+        Dep { name: "prim", caps: [] },
+        Dep { name: "wire", caps: [] },
+        Dep { name: "math", caps: [] },
+        Dep { name: "noise", caps: [] },
+        Dep { name: "schematic", caps: [] },
+        Dep { name: "worldgen", caps: [] },
+    ]
+}

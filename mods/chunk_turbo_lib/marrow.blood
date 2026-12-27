@@ -1,0 +1,22 @@
+Library {
+    id: "chunk-turbo-lib"
+    name: "ChunkTurbo Engine Library"
+    version: "0.1.0"
+    description: "Bit-exact, zero-allocation SIMD and multi-core chunk generation accelerator for Marrow worldgen."
+    license: "MIT"
+    authors: ["FloorIsGround"]
+    sdk: "^0.3.9"
+    side: .Both
+    mc: ["26.4.1"]
+    caps: []
+    hooks: []
+    provides: ["chunk_turbo.engine.v1"]
+    exports: [
+        "chunk_turbo_lib.CompiledGenConfig",
+        "chunk_turbo_lib.ChunkScratch",
+        "chunk_turbo_lib.generate_chunk_fast",
+        "chunk_turbo_lib.generate_batch_par",
+        "chunk_turbo_lib.generate_region_cpu_strip",
+    ]
+    deps: []
+}

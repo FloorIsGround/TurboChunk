@@ -1,0 +1,377 @@
+namespace chunk_turbo_lib
+
+priv fn digests_eq(a: [u8; 32], b: [u8; 32]) -> bool {
+    let i: u64 = 0u64
+    while i < 32u64 {
+        if a[i] != b[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+test "fast_perlin_and_normal_noise_bit_exact_parity" {
+    let seed: u64 = 0x51F02026CAFEBEEFu64
+    let amps: [f64; 3] = [1.0f64, 0.5f64, 0.25f64]
+    let ref_n: noise.NormalNoise = noise.NormalNoise.from_seed(seed, -5i32, amps)
+    let fast_n: FastNormalNoise = FastNormalNoise.from_normal(ref_n)
+
+    let cz: i32 = -4i32
+    while cz <= 4i32 {
+        let wz: f64 = (cz * 16i32 + 4i32).to_f64()
+        let wx0: f64 = (cz * 20i32 - 32i32).to_f64()
+        let xs: [f64; 5] = [wx0, wx0 + 4.0f64, wx0 + 8.0f64, wx0 + 12.0f64, wx0 + 16.0f64]
+        let row2: [f64; 5] = fast_n.sample2_row5(xs, wz)
+        let row3: [f64; 5] = fast_n.sample3_row5(xs, 36.0f64, wz)
+        let k: u64 = 0u64
+        while k < 5u64 {
+            let r2: f64 = ref_n.sample2(xs[k], wz)
+            let r3: f64 = ref_n.sample3(xs[k], 36.0f64, wz)
+            assert row2[k].to_bits() == r2.to_bits()
+            assert row3[k].to_bits() == r3.to_bits()
+            assert fast_n.sample2(xs[k], wz).to_bits() == r2.to_bits()
+            assert fast_n.sample3(xs[k], 36.0f64, wz).to_bits() == r3.to_bits()
+            k += 1u64
+        }
+        cz += 1i32
+    }
+}
+
+test "compiled_density_graph_bit_exact_slab_parity" {
+    let seed: u64 = 0x123456789ABCDEF0u64
+    let cfg: worldgen.GenConfig = worldgen.preset_overworld_demo(seed)
+    let cg: CompiledDensityGraph = CompiledDensityGraph.compile(cfg.density)
+    assert cg.valid
+    // Overworld demo hoists Noise2D & Mul(Noise2D, Const) into xz_ops and YGrad into y_ops!
+    assert cg.xz_ops.len() == 2u64
+    assert cg.y_ops.len() == 1u64
+
+    let st: DensitySlabScratch = DensitySlabScratch.new(cg)
+    let ref_scratch: [f64; 64] = [0.0f64; 64]
+    let wx0: i64 = -48i64
+    let wz0: i64 = 80i64
+    cg.prepare_chunk_2d(wx0, wz0, mut st)
+
+    let slab: [f64; 25] = [0.0f64; 25]
+    let y: i32 = 0i32
+    while y <= 128i32 {
+        let wy: f64 = y.to_f64()
+        slab = cg.eval_slab(wx0, wz0, wy, mut st, mut slab)
+        let cz: i64 = 0i64
+        while cz < 5i64 {
+            let wz: f64 = (wz0 + cz * 4i64).to_f64()
+            let cx: i64 = 0i64
+            while cx < 5i64 {
+                let wx: f64 = (wx0 + cx * 4i64).to_f64()
+                let ref_v: f64 = cfg.density.eval_point(wx, wy, wz, mut ref_scratch)
+                let got_v: f64 = slab[cz.to_u64() * 5u64 + cx.to_u64()]
+                assert got_v.to_bits() == ref_v.to_bits()
+                cx += 1i64
+            }
+            cz += 1i64
+        }
+        y += 16i32
+    }
+}
+
+test "overworld_h128_bit_exact_blake3_parity" {
+    let seed: u64 = 0x51F02026CAFEBEEFu64
+    let cfg: worldgen.GenConfig = worldgen.preset_overworld_demo(seed)
+    let compiled: CompiledGenConfig = CompiledGenConfig.compile(cfg)
+    assert compiled.biomes_depth_invariant
+    assert !compiled.needs_depth_below
+    assert !compiled.needs_surface_noise
+    assert compiled.has_depth_cap
+    assert compiled.max_depth_above == 3i32
+
+    let ref_w: worldgen.ChunkWork = worldgen.ChunkWork.new(cfg.min_y, cfg.height)
+    let fast_w: worldgen.ChunkWork = worldgen.ChunkWork.new(cfg.min_y, cfg.height)
+    let scratch: ChunkScratch = ChunkScratch.new(compiled)
+
+    let cz: i32 = -2i32
+    while cz <= 2i32 {
+        let cx: i32 = -2i32
+        while cx <= 2i32 {
+            ref_w.reset(cx, cz, seed)
+            worldgen.generate_chunk_full(mut ref_w, cfg)
+
+            fast_w.reset(cx, cz, seed)
+            generate_chunk_fast(mut fast_w, cfg, compiled, mut scratch)
+
+            assert digests_eq(ref_w.blake3_digest(), fast_w.blake3_digest())
+            cx += 1i32
+        }
+        cz += 1i32
+    }
+}
+
+test "overworld_mc264_h384_negative_y_bit_exact_blake3_parity" {
+    let seed: u64 = 0x2641_C0FFEE_7777u64
+    let cfg: worldgen.GenConfig = worldgen.preset_overworld_demo(seed)
+    cfg.min_y = -64i16
+    cfg.height = 384u16
+    let compiled: CompiledGenConfig = CompiledGenConfig.compile(cfg)
+
+    let ref_w: worldgen.ChunkWork = worldgen.ChunkWork.new(cfg.min_y, cfg.height)
+    let fast_w: worldgen.ChunkWork = worldgen.ChunkWork.new(cfg.min_y, cfg.height)
+    let scratch: ChunkScratch = ChunkScratch.new(compiled)
+
+    let coords_x: [i32; 4] = [0i32, -5i32, 12i32, -19i32]
+    let coords_z: [i32; 4] = [0i32, 7i32, -11i32, -3i32]
+    let i: u64 = 0u64
+    while i < 4u64 {
+        ref_w.reset(coords_x[i], coords_z[i], seed)
+        worldgen.generate_chunk_full(mut ref_w, cfg)
+
+        fast_w.reset(coords_x[i], coords_z[i], seed)
+        generate_chunk_fast(mut fast_w, cfg, compiled, mut scratch)
+
+        assert digests_eq(ref_w.blake3_digest(), fast_w.blake3_digest())
+        i += 1u64
+    }
+}
+
+test "floating_isles_and_degenerate_heights_bit_exact_blake3_parity" {
+    let seed: u64 = 0x0F10A71E_2026u64
+    let cfg: worldgen.GenConfig = worldgen.preset_floating_isles_demo(seed)
+    let compiled: CompiledGenConfig = CompiledGenConfig.compile(cfg)
+
+    let ref_w: worldgen.ChunkWork = worldgen.ChunkWork.new(cfg.min_y, cfg.height)
+    let fast_w: worldgen.ChunkWork = worldgen.ChunkWork.new(cfg.min_y, cfg.height)
+    let scratch: ChunkScratch = ChunkScratch.new(compiled)
+
+    let cx: i32 = -1i32
+    while cx <= 1i32 {
+        ref_w.reset(cx, 2i32, seed)
+        worldgen.generate_chunk_full(mut ref_w, cfg)
+
+        fast_w.reset(cx, 2i32, seed)
+        generate_chunk_fast(mut fast_w, cfg, compiled, mut scratch)
+
+        assert digests_eq(ref_w.blake3_digest(), fast_w.blake3_digest())
+        cx += 1i32
+    }
+
+    // Odd non-multiple-of-4 height.
+    let odd_ref: worldgen.ChunkWork = worldgen.ChunkWork.new(-10i16, 13u16)
+    let odd_fast: worldgen.ChunkWork = worldgen.ChunkWork.new(-10i16, 13u16)
+    odd_ref.reset(3i32, -4i32, seed)
+    worldgen.generate_chunk_full(mut odd_ref, cfg)
+    odd_fast.reset(3i32, -4i32, seed)
+    generate_chunk_fast(mut odd_fast, cfg, compiled, mut scratch)
+    assert digests_eq(odd_ref.blake3_digest(), odd_fast.blake3_digest())
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_fast_hot_path(
+    mut work: worldgen.ChunkWork,
+    cfg: worldgen.GenConfig,
+    compiled: CompiledGenConfig,
+    mut scratch: ChunkScratch,
+) -> [u8; 32] {
+    work.reset(2i32, -3i32, 0xABCDu64)
+    generate_chunk_fast(mut work, cfg, compiled, mut scratch)
+    work.blake3_digest()
+}
+
+test "zero_heap_allocations_fast_hot_path" {
+    let cfg: worldgen.GenConfig = worldgen.preset_overworld_demo(0xABCDu64)
+    let compiled: CompiledGenConfig = CompiledGenConfig.compile(cfg)
+    let work: worldgen.ChunkWork = worldgen.ChunkWork.new(cfg.min_y, cfg.height)
+    let scratch: ChunkScratch = ChunkScratch.new(compiled)
+    let d1: [u8; 32] = zero_alloc_fast_hot_path(mut work, cfg, compiled, mut scratch)
+    let d2: [u8; 32] = zero_alloc_fast_hot_path(mut work, cfg, compiled, mut scratch)
+    assert digests_eq(d1, d2)
+}
+
+test "region_strip_shared_border_bit_exact_parity" {
+    let seed: u64 = 0x51F02026CAFEBEEFu64
+    let cfg: worldgen.GenConfig = worldgen.preset_overworld_demo(seed)
+    let compiled: CompiledGenConfig = CompiledGenConfig.compile(cfg)
+
+    // Verify shared-border region strip matches stock `worldgen.generate_chunk_full` bit-for-bit.
+    let ref_w: worldgen.ChunkWork = worldgen.ChunkWork.new(cfg.min_y, cfg.height)
+    let strip_res: Vec<ChunkResultDigest> = generate_region_cpu_strip(cfg, compiled, seed, -1i32, -1i32, 3u32, 3u32, true)
+    assert strip_res.len() == 9u64
+    let si: u64 = 0u64
+    while si < strip_res.len() {
+        ref_w.reset(strip_res[si].cx, strip_res[si].cz, seed)
+        worldgen.generate_chunk_full(mut ref_w, cfg)
+        assert digests_eq(ref_w.blake3_digest(), strip_res[si].digest)
+        si += 1u64
+    }
+}
+
+test "spiral_coord_ordering_is_distance_sorted" {
+    let coords: Vec<ChunkCoord> = order_chunk_coords_spiral(-2i32, -2i32, 5u32, 5u32, 0i32, 0i32)
+    assert coords.len() == 25u64
+    assert coords[0u64].cx == 0i32 && coords[0u64].cz == 0i32
+    let i: u64 = 1u64
+    while i < coords.len() {
+        let p: ChunkCoord = coords[i - 1u64]
+        let c: ChunkCoord = coords[i]
+        let dp: i64 = p.cx.to_i64() * p.cx.to_i64() + p.cz.to_i64() * p.cz.to_i64()
+        let dc: i64 = c.cx.to_i64() * c.cx.to_i64() + c.cz.to_i64() * c.cz.to_i64()
+        assert dp <= dc
+        i += 1u64
+    }
+}
+
+test "parallel_batch_deterministic_smoke" {
+    // Minimal 1-layer config keeps Blood's Deterministic VM interpreter well under its step cap
+    // (full H=128 / H=384 multi-core PoolTasks parity is verified natively in the benchmark suite).
+    let cfg: worldgen.GenConfig = worldgen.preset_floating_isles_demo(7u64)
+    cfg.height = 4u16
+    cfg.trees.clear()
+    let compiled: CompiledGenConfig = CompiledGenConfig.compile(cfg)
+    let coords: [ChunkCoord; 1] = [ChunkCoord { cx: 0i32, cz: 0i32 }]
+    let par_res: Vec<ChunkResultDigest> = provide { std.tasks.Tasks.Deterministic } {
+        generate_batch_par(cfg, compiled, 7u64, coords, false)
+    }
+    assert par_res.len() == 1u64
+    assert par_res[0u64].cx == 0i32 && par_res[0u64].cz == 0i32
+}
+
+test "regression_h2_interpolate_cancellation_and_saturated_spline" {
+    // Reproduces Astra H2: `a = 1e20 + zero_noise3d`, `b = 1.0`, `t = 1.0` evaluates to 0.0
+    // in IEEE-754 `a + (b - a) * t`, which must NOT be misclassified as SLAB_ALL_POS!
+    let g: noise.DensityGraph = noise.DensityGraph.new()
+    let zero_amps: [f64; 1] = [0.0f64]
+    let nid: u32 = g.add_noise(noise.NormalNoise.from_seed(1u64, 0i32, zero_amps))
+    let c_big: u32 = g.op_const(1.0e20f64)
+    let n3: u32 = g.op_noise3d(nid, 1.0f64, 1.0f64)
+    let a: u32 = g.op_add(c_big, n3)
+    let b: u32 = g.op_const(1.0f64)
+    let t: u32 = g.op_const(1.0f64)
+    let root: u32 = g.op_interpolate(a, b, t)
+    g.set_root(root)
+
+    let cfg: worldgen.GenConfig = worldgen.preset_overworld_demo(1u64)
+    cfg.height = 16u16
+    cfg.bedrock_state = cfg.air_state
+    cfg.water_state = cfg.air_state
+    cfg.ores.clear()
+    cfg.trees.clear()
+    cfg.density = move g
+
+    let compiled: CompiledGenConfig = CompiledGenConfig.compile(cfg)
+    let ref_w: worldgen.ChunkWork = worldgen.ChunkWork.new(0i16, 16u16)
+    let fast_w: worldgen.ChunkWork = worldgen.ChunkWork.new(0i16, 16u16)
+    let scratch: ChunkScratch = ChunkScratch.new(compiled)
+    ref_w.reset(0i32, 0i32, 1u64)
+    worldgen.generate_chunk_full(mut ref_w, cfg)
+    fast_w.reset(0i32, 0i32, 1u64)
+    generate_chunk_fast(mut fast_w, cfg, compiled, mut scratch)
+    assert digests_eq(ref_w.blake3_digest(), fast_w.blake3_digest())
+
+    // Also test a saturated spline (`|val| > INTERVAL_SAFE_MAG`) AND a manually populated
+    // spline with a non-finite derivative on its first knot (must NOT be dropped by compile!).
+    let g_sat: noise.DensityGraph = noise.DensityGraph.new()
+    let sp_sat: noise.CubicSpline = noise.CubicSpline.new()
+    sp_sat.knots.push(noise.SplineKnot { loc: -1.0f64, val: 1.0e20f64, deriv: 1.0e20f64 })
+    sp_sat.knots.push(noise.SplineKnot { loc: 1.0f64, val: -1.0e20f64, deriv: 1.0e20f64 })
+    let sid_sat: u32 = g_sat.add_spline(move sp_sat)
+    let yg_sat: u32 = g_sat.op_y_grad(0.0f64, 15.0f64, -1.0f64, 1.0f64)
+    let r_sat: u32 = g_sat.op_spline(sid_sat, yg_sat)
+    g_sat.set_root(r_sat)
+    cfg.density = move g_sat
+    let comp_sat: CompiledGenConfig = CompiledGenConfig.compile(cfg)
+    let sc_sat: ChunkScratch = ChunkScratch.new(comp_sat)
+    ref_w.reset(0i32, 0i32, 1u64)
+    worldgen.generate_chunk_full(mut ref_w, cfg)
+    fast_w.reset(0i32, 0i32, 1u64)
+    generate_chunk_fast(mut fast_w, cfg, comp_sat, mut sc_sat)
+    assert digests_eq(ref_w.blake3_digest(), fast_w.blake3_digest())
+
+    let g_nan: noise.DensityGraph = noise.DensityGraph.new()
+    let sp_nan: noise.CubicSpline = noise.CubicSpline.new()
+    sp_nan.knots.push(noise.SplineKnot { loc: 0.0f64, val: 1.0f64, deriv: 0.0f64 / 0.0f64 })
+    sp_nan.knots.push(noise.SplineKnot { loc: 1.0f64, val: -1.0f64, deriv: 0.0f64 })
+    let sid_nan: u32 = g_nan.add_spline(move sp_nan)
+    let yg_nan: u32 = g_nan.op_y_grad(0.0f64, 15.0f64, -0.5f64, 1.5f64)
+    let r_nan: u32 = g_nan.op_spline(sid_nan, yg_nan)
+    g_nan.set_root(r_nan)
+    cfg.density = move g_nan
+    let comp_nan: CompiledGenConfig = CompiledGenConfig.compile(cfg)
+    assert comp_nan.density.splines[0u64].knots.len() == 2u64
+    let sc_nan: ChunkScratch = ChunkScratch.new(comp_nan)
+    ref_w.reset(0i32, 0i32, 1u64)
+    worldgen.generate_chunk_full(mut ref_w, cfg)
+    fast_w.reset(0i32, 0i32, 1u64)
+    generate_chunk_fast(mut fast_w, cfg, comp_nan, mut sc_nan)
+    assert digests_eq(ref_w.blake3_digest(), fast_w.blake3_digest())
+}
+
+test "regression_h3_shared_border_high_low_high_strip" {
+    // Reproduces Astra H3: high terrain at cz=0, low terrain at cz=1 (skipping upper cave slabs),
+    // high terrain again at cz=2. Must NOT carry stale row-4 data from cz=0 into cz=2!
+    let seed: u64 = 0x51F02026CAFEBEEFu64
+    let cfg: worldgen.GenConfig = worldgen.preset_overworld_demo(seed)
+    let compiled: CompiledGenConfig = CompiledGenConfig.compile(cfg)
+    let strip: Vec<ChunkResultDigest> = generate_region_cpu_strip(cfg, compiled, seed, 0i32, 0i32, 2u32, 5u32, true)
+    let ref_w: worldgen.ChunkWork = worldgen.ChunkWork.new(cfg.min_y, cfg.height)
+    let i: u64 = 0u64
+    while i < strip.len() {
+        ref_w.reset(strip[i].cx, strip[i].cz, seed)
+        worldgen.generate_chunk_full(mut ref_w, cfg)
+        assert digests_eq(ref_w.blake3_digest(), strip[i].digest)
+        i += 1u64
+    }
+}
+
+test "regression_h4_ore_replacing_air_at_top_updates_heightmaps" {
+    // Reproduces Astra H4: OreRule with replace_state == air_state at BelowTop(0) above terrain.
+    let seed: u64 = 0x4444u64
+    let cfg: worldgen.GenConfig = worldgen.preset_overworld_demo(seed)
+    cfg.ores.push(worldgen.OreRule {
+        block_state: worldgen.STATE_IRON_ORE,
+        replace_state: cfg.air_state,
+        min_y: .BelowTop(2u16),
+        max_y: .BelowTop(0u16),
+        count_per_chunk: 12u8,
+        vein_size: 4u8,
+        triangle_peak: false,
+        biome_filter: -1i32,
+        salt: 0x0AE0_A120u64,
+    })
+    let compiled: CompiledGenConfig = CompiledGenConfig.compile(cfg)
+    let ref_w: worldgen.ChunkWork = worldgen.ChunkWork.new(cfg.min_y, cfg.height)
+    let fast_w: worldgen.ChunkWork = worldgen.ChunkWork.new(cfg.min_y, cfg.height)
+    let scratch: ChunkScratch = ChunkScratch.new(compiled)
+    ref_w.reset(1i32, -2i32, seed)
+    worldgen.generate_chunk_full(mut ref_w, cfg)
+    fast_w.reset(1i32, -2i32, seed)
+    generate_chunk_fast(mut fast_w, cfg, compiled, mut scratch)
+    assert digests_eq(ref_w.blake3_digest(), fast_w.blake3_digest())
+}
+
+test "regression_h1_nonzero_air_state_and_low_perlin_2d_nan_yo_and_extreme_spiral" {
+    // Non-zero air_state on CPU path.
+    let seed: u64 = 0x9999u64
+    let cfg: worldgen.GenConfig = worldgen.preset_overworld_demo(seed)
+    cfg.height = 32u16
+    cfg.air_state = 42u32
+    cfg.water_state = 42u32
+    cfg.bedrock_state = 42u32
+    let compiled: CompiledGenConfig = CompiledGenConfig.compile(cfg)
+    let ref_w: worldgen.ChunkWork = worldgen.ChunkWork.new(cfg.min_y, cfg.height)
+    let fast_w: worldgen.ChunkWork = worldgen.ChunkWork.new(cfg.min_y, cfg.height)
+    let scratch: ChunkScratch = ChunkScratch.new(compiled)
+    ref_w.reset(0i32, 0i32, seed)
+    worldgen.generate_chunk_full(mut ref_w, cfg)
+    fast_w.reset(0i32, 0i32, seed)
+    generate_chunk_fast(mut fast_w, cfg, compiled, mut scratch)
+    assert digests_eq(ref_w.blake3_digest(), fast_w.blake3_digest())
+
+    // Low #2: NaN `yo` must not zero out 2D Perlin sampling (matches SDK `PerlinNoise.sample2`).
+    let ref_p: noise.PerlinNoise = noise.PerlinNoise.from_seed(123u64)
+    ref_p.yo = 0.0f64 / 0.0f64
+    let fast_p: FastPerlin = FastPerlin.from_perlin(ref_p)
+    assert fast_p.sample2(12.5f64, -7.25f64).to_bits() == ref_p.sample2(12.5f64, -7.25f64).to_bits()
+    assert fast_p.sample3(12.5f64, 3.0f64, -7.25f64).to_bits() == ref_p.sample3(12.5f64, 3.0f64, -7.25f64).to_bits()
+
+    // Low #1: Extreme opposite `i32` coordinates in spiral ordering must not overflow/trap.
+    let ext: Vec<ChunkCoord> = order_chunk_coords_spiral(-2147483640i32, -2147483640i32, 2u32, 2u32, 2147483640i32, 2147483640i32)
+    assert ext.len() == 4u64
+}

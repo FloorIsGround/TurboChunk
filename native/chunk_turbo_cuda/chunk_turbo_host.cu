@@ -1,0 +1,381 @@
+#include "chunk_turbo_cuda.h"
+#include <cuda_runtime.h>
+#include <stdlib.h>
+#include <string.h>
+#include <stdio.h>
+
+extern "C" void ct_launch_exact_f64(
+    const CtGenConfigDesc* d_cfg,
+    uint64_t seed,
+    const int32_t* d_coords_xz,
+    uint32_t count,
+    uint32_t* d_voxels,
+    uint16_t* d_biomes,
+    int32_t* d_max_ne,
+    cudaStream_t stream
+);
+
+extern "C" void ct_launch_fast_f32(
+    const CtGenConfigDesc* d_cfg,
+    uint64_t seed,
+    const int32_t* d_coords_xz,
+    uint32_t count,
+    uint32_t* d_voxels,
+    uint16_t* d_biomes,
+    int32_t* d_max_ne,
+    cudaStream_t stream
+);
+
+typedef struct CtCudaContext {
+    CtGenConfigDesc* d_cfg;
+    CtGenConfigDesc h_cfg_copy;
+    int32_t* d_coords_xz;
+    uint32_t* d_voxels;
+    uint8_t* d_voxels_u8;
+    uint16_t* d_biomes;
+    int32_t* d_max_ne;
+    int32_t* d_batch_max_ne;
+    int32_t* h_coords_pinned;
+    uint32_t* h_voxels_pinned;
+    uint8_t* h_voxels_u8_pinned;
+    uint16_t* h_biomes_pinned;
+    int32_t* h_max_ne_pinned;
+    int32_t* h_batch_max_ne_pinned;
+    cudaStream_t stream;
+    uint32_t max_batch;
+    int32_t height;
+    int32_t layers;
+} CtCudaContext;
+
+__global__ void k_reduce_batch_max_ne(const int32_t* __restrict__ max_ne, uint32_t count, int32_t* __restrict__ out_max) {
+    __shared__ int32_t s_m[256];
+    int32_t tid = threadIdx.x;
+    int32_t m = -1;
+    for (uint32_t i = (uint32_t)tid; i < count; i += 256u) {
+        int32_t v = max_ne[i];
+        if (v > m) m = v;
+    }
+    s_m[tid] = m;
+    __syncthreads();
+    for (int stride = 128; stride > 0; stride >>= 1) {
+        if (tid < stride && s_m[tid + stride] > s_m[tid]) s_m[tid] = s_m[tid + stride];
+        __syncthreads();
+    }
+    if (tid == 0) *out_max = s_m[0];
+}
+
+__global__ void k_pack_voxels_u8(
+    const CtGenConfigDesc* __restrict__ cfg,
+    const uint32_t* __restrict__ d_voxels,
+    const int32_t* __restrict__ d_batch_max_ne,
+    uint32_t count,
+    int32_t height,
+    uint8_t* __restrict__ d_voxels_u8
+) {
+    uint32_t chunk_idx = blockIdx.x;
+    if (chunk_idx >= count) return;
+    int32_t max_ne = *d_batch_max_ne;
+    int32_t packed_layers = (max_ne >= 0) ? (max_ne + 1) : 0;
+    if (packed_layers > height) packed_layers = height;
+    if (packed_layers <= 0) return;
+
+    int32_t tid = threadIdx.x; // 0..255
+    uint32_t pal_len = cfg->compact_palette_len;
+    __shared__ uint32_t s_pal[256];
+    if ((uint32_t)tid < pal_len) {
+        s_pal[tid] = cfg->compact_palette[tid];
+    }
+    __syncthreads();
+
+    const uint32_t* src = d_voxels + (size_t)chunk_idx * (size_t)(256 * height);
+    uint8_t* dst = d_voxels_u8 + (size_t)chunk_idx * (size_t)(256 * packed_layers);
+
+    for (int32_t ry = 0; ry < packed_layers; ++ry) {
+        uint32_t st = src[ry * 256 + tid];
+        uint8_t idx = 0u;
+        // Fast path: most demo/vanilla palettes have st == s_pal[st]!
+        if (st < pal_len && s_pal[st] == st) {
+            idx = (uint8_t)st;
+        } else {
+            for (uint32_t p = 0; p < pal_len; ++p) {
+                if (s_pal[p] == st) { idx = (uint8_t)p; break; }
+            }
+        }
+        dst[ry * 256 + tid] = idx;
+    }
+}
+
+extern "C" int32_t ct_cuda_available(void) {
+    int count = 0;
+    cudaError_t err = cudaGetDeviceCount(&count);
+    if (err != cudaSuccess || count <= 0) {
+        return 0;
+    }
+    return 1;
+}
+
+extern "C" int32_t ct_cuda_device_info(
+    uint8_t* name_buf,
+    size_t name_cap,
+    int32_t* out_sm_count,
+    int32_t* out_vram_mb
+) {
+    if (!ct_cuda_available()) return 0;
+    cudaDeviceProp prop;
+    if (cudaGetDeviceProperties(&prop, 0) != cudaSuccess) return 0;
+    if (name_buf && name_cap > 0) {
+        size_t len = strlen(prop.name);
+        if (len >= name_cap) len = name_cap - 1;
+        memcpy(name_buf, prop.name, len);
+        name_buf[len] = '\0';
+    }
+    if (out_sm_count) *out_sm_count = prop.multiProcessorCount;
+    if (out_vram_mb) *out_vram_mb = (int32_t)(prop.totalGlobalMem / (1024ULL * 1024ULL));
+    return 1;
+}
+
+extern "C" uint64_t ct_cuda_config_create(const CtGenConfigDesc* cfg, uint32_t max_batch_chunks) {
+    if (!cfg || max_batch_chunks == 0u || cfg->height <= 0 || !ct_cuda_available()) {
+        return 0ULL;
+    }
+    CtCudaContext* ctx = (CtCudaContext*)calloc(1, sizeof(CtCudaContext));
+    if (!ctx) return 0ULL;
+
+    ctx->max_batch = max_batch_chunks;
+    ctx->height = cfg->height;
+    ctx->layers = (cfg->height + 3) / 4;
+    memcpy(&ctx->h_cfg_copy, cfg, sizeof(CtGenConfigDesc));
+
+    size_t vox_bytes = (size_t)max_batch_chunks * (size_t)cfg->height * 256ULL * sizeof(uint32_t);
+    size_t vox_u8_bytes = (size_t)max_batch_chunks * (size_t)cfg->height * 256ULL * sizeof(uint8_t);
+    size_t bio_bytes = (size_t)max_batch_chunks * (size_t)ctx->layers * 16ULL * sizeof(uint16_t);
+    size_t crd_bytes = (size_t)max_batch_chunks * 2ULL * sizeof(int32_t);
+    size_t mne_bytes = (size_t)max_batch_chunks * sizeof(int32_t);
+
+    if (cudaStreamCreate(&ctx->stream) != cudaSuccess) goto fail;
+    if (cudaMalloc((void**)&ctx->d_cfg, sizeof(CtGenConfigDesc)) != cudaSuccess) goto fail;
+    if (cudaMemcpy(ctx->d_cfg, cfg, sizeof(CtGenConfigDesc), cudaMemcpyHostToDevice) != cudaSuccess) goto fail;
+
+    if (cudaMalloc((void**)&ctx->d_coords_xz, crd_bytes) != cudaSuccess) goto fail;
+    if (cudaMalloc((void**)&ctx->d_voxels, vox_bytes) != cudaSuccess) goto fail;
+    if (cudaMalloc((void**)&ctx->d_voxels_u8, vox_u8_bytes) != cudaSuccess) goto fail;
+    if (cudaMalloc((void**)&ctx->d_biomes, bio_bytes) != cudaSuccess) goto fail;
+    if (cudaMalloc((void**)&ctx->d_max_ne, mne_bytes) != cudaSuccess) goto fail;
+    if (cudaMalloc((void**)&ctx->d_batch_max_ne, sizeof(int32_t)) != cudaSuccess) goto fail;
+
+    if (cudaMallocHost((void**)&ctx->h_coords_pinned, crd_bytes) != cudaSuccess) goto fail;
+    if (cudaMallocHost((void**)&ctx->h_voxels_pinned, vox_bytes) != cudaSuccess) goto fail;
+    if (cudaMallocHost((void**)&ctx->h_voxels_u8_pinned, vox_u8_bytes) != cudaSuccess) goto fail;
+    if (cudaMallocHost((void**)&ctx->h_biomes_pinned, bio_bytes) != cudaSuccess) goto fail;
+    if (cudaMallocHost((void**)&ctx->h_max_ne_pinned, mne_bytes) != cudaSuccess) goto fail;
+    if (cudaMallocHost((void**)&ctx->h_batch_max_ne_pinned, sizeof(int32_t)) != cudaSuccess) goto fail;
+
+    return (uint64_t)(uintptr_t)ctx;
+
+fail:
+    ct_cuda_config_destroy((uint64_t)(uintptr_t)ctx);
+    return 0ULL;
+}
+
+extern "C" void ct_cuda_config_destroy(uint64_t handle) {
+    if (handle == 0ULL) return;
+    CtCudaContext* ctx = (CtCudaContext*)(uintptr_t)handle;
+    if (ctx->stream) cudaStreamDestroy(ctx->stream);
+    if (ctx->d_cfg) cudaFree(ctx->d_cfg);
+    if (ctx->d_coords_xz) cudaFree(ctx->d_coords_xz);
+    if (ctx->d_voxels) cudaFree(ctx->d_voxels);
+    if (ctx->d_voxels_u8) cudaFree(ctx->d_voxels_u8);
+    if (ctx->d_biomes) cudaFree(ctx->d_biomes);
+    if (ctx->d_max_ne) cudaFree(ctx->d_max_ne);
+    if (ctx->d_batch_max_ne) cudaFree(ctx->d_batch_max_ne);
+    if (ctx->h_coords_pinned) cudaFreeHost(ctx->h_coords_pinned);
+    if (ctx->h_voxels_pinned) cudaFreeHost(ctx->h_voxels_pinned);
+    if (ctx->h_voxels_u8_pinned) cudaFreeHost(ctx->h_voxels_u8_pinned);
+    if (ctx->h_biomes_pinned) cudaFreeHost(ctx->h_biomes_pinned);
+    if (ctx->h_max_ne_pinned) cudaFreeHost(ctx->h_max_ne_pinned);
+    if (ctx->h_batch_max_ne_pinned) cudaFreeHost(ctx->h_batch_max_ne_pinned);
+    free(ctx);
+}
+
+extern "C" int32_t ct_cuda_abi_version(void) {
+    return CT_CUDA_ABI_VERSION;
+}
+
+extern "C" int32_t ct_cuda_generate_batch_compact(
+    uint64_t handle,
+    int32_t mode,
+    uint64_t seed,
+    const int32_t* coords_xz,
+    uint32_t count,
+    uint8_t* out_voxels_u8,
+    uint16_t* out_biomes,
+    int32_t* out_max_ne,
+    int32_t* out_packed_layers
+) {
+    if (handle == 0ULL || !coords_xz || count == 0u) return -1;
+    CtCudaContext* ctx = (CtCudaContext*)(uintptr_t)handle;
+    if (count > ctx->max_batch || ctx->h_cfg_copy.compact_palette_len == 0u) return -2;
+
+    size_t crd_bytes = (size_t)count * 2ULL * sizeof(int32_t);
+    size_t bio_bytes = (size_t)count * (size_t)ctx->layers * 16ULL * sizeof(uint16_t);
+    size_t mne_bytes = (size_t)count * sizeof(int32_t);
+
+    memcpy(ctx->h_coords_pinned, coords_xz, crd_bytes);
+    if (cudaMemcpyAsync(ctx->d_coords_xz, ctx->h_coords_pinned, crd_bytes, cudaMemcpyHostToDevice, ctx->stream) != cudaSuccess)
+        return -3;
+
+    if (mode == CT_CUDA_MODE_FAST_F32 || mode == CT_CUDA_MODE_FAST_F32_GPU_ONLY) {
+        ct_launch_fast_f32(ctx->d_cfg, seed, ctx->d_coords_xz, count, ctx->d_voxels, ctx->d_biomes, ctx->d_max_ne, ctx->stream);
+    } else {
+        ct_launch_exact_f64(ctx->d_cfg, seed, ctx->d_coords_xz, count, ctx->d_voxels, ctx->d_biomes, ctx->d_max_ne, ctx->stream);
+    }
+    if (cudaGetLastError() != cudaSuccess) return -10;
+
+    // Reduce batch-wide max non-empty Y and pack [0..packed_layers) as 1-byte palette indices!
+    k_reduce_batch_max_ne<<<1, 256, 0, ctx->stream>>>(ctx->d_max_ne, count, ctx->d_batch_max_ne);
+    if (cudaGetLastError() != cudaSuccess) return -11;
+    k_pack_voxels_u8<<<count, 256, 0, ctx->stream>>>(ctx->d_cfg, ctx->d_voxels, ctx->d_batch_max_ne, count, ctx->height, ctx->d_voxels_u8);
+    if (cudaGetLastError() != cudaSuccess) return -12;
+
+    // Fetch tiny metadata first (4 B batch_max_ne + per-chunk max_ne + biomes).
+    if (cudaMemcpyAsync(ctx->h_batch_max_ne_pinned, ctx->d_batch_max_ne, sizeof(int32_t), cudaMemcpyDeviceToHost, ctx->stream) != cudaSuccess)
+        return -4;
+    if (cudaMemcpyAsync(ctx->h_max_ne_pinned, ctx->d_max_ne, mne_bytes, cudaMemcpyDeviceToHost, ctx->stream) != cudaSuccess)
+        return -5;
+    if (cudaMemcpyAsync(ctx->h_biomes_pinned, ctx->d_biomes, bio_bytes, cudaMemcpyDeviceToHost, ctx->stream) != cudaSuccess)
+        return -6;
+    if (cudaStreamSynchronize(ctx->stream) != cudaSuccess) return -7;
+
+    int32_t bmax = *ctx->h_batch_max_ne_pinned;
+    int32_t packed_layers = (bmax >= 0) ? (bmax + 1) : 0;
+    if (packed_layers > ctx->height) packed_layers = ctx->height;
+    if (out_packed_layers) *out_packed_layers = packed_layers;
+
+    if (packed_layers > 0) {
+        size_t packed_bytes = (size_t)count * (size_t)packed_layers * 256ULL;
+        if (cudaMemcpyAsync(ctx->h_voxels_u8_pinned, ctx->d_voxels_u8, packed_bytes, cudaMemcpyDeviceToHost, ctx->stream) != cudaSuccess)
+            return -8;
+        if (cudaStreamSynchronize(ctx->stream) != cudaSuccess) return -9;
+        if (out_voxels_u8) memcpy(out_voxels_u8, ctx->h_voxels_u8_pinned, packed_bytes);
+    }
+    if (out_biomes) memcpy(out_biomes, ctx->h_biomes_pinned, bio_bytes);
+    if (out_max_ne) memcpy(out_max_ne, ctx->h_max_ne_pinned, mne_bytes);
+    return 0;
+}
+
+extern "C" int32_t ct_cuda_unpack_pinned_chunk(
+    uint64_t handle,
+    uint32_t chunk_idx,
+    uint32_t packed_layers,
+    uint32_t prev_dirty_layers,
+    uint32_t* dst_voxels,
+    size_t dst_voxels_len,
+    uint16_t* dst_biomes,
+    size_t dst_biomes_len,
+    int32_t* out_max_ne
+) {
+    if (handle == 0ULL || !dst_voxels || !dst_biomes) return -1;
+    CtCudaContext* ctx = (CtCudaContext*)(uintptr_t)handle;
+    if (chunk_idx >= ctx->max_batch) return -2;
+
+    uint32_t h = (uint32_t)ctx->height;
+    size_t need_vox = (size_t)h * 256ULL;
+    size_t need_bio = (size_t)ctx->layers * 16ULL;
+    if (dst_voxels_len < need_vox || dst_biomes_len < need_bio) return -3;
+
+    if (packed_layers > h) packed_layers = h;
+    if (prev_dirty_layers > h) prev_dirty_layers = h;
+
+    const uint32_t* pal = ctx->h_cfg_copy.compact_palette;
+    const uint8_t* src_u8 = ctx->h_voxels_u8_pinned + (size_t)chunk_idx * (size_t)(packed_layers * 256u);
+    size_t n_packed = (size_t)packed_layers * 256ULL;
+    for (size_t i = 0; i < n_packed; ++i) {
+        dst_voxels[i] = pal[src_u8[i]];
+    }
+    if (prev_dirty_layers > packed_layers) {
+        size_t fill_start = n_packed;
+        size_t fill_count = (size_t)(prev_dirty_layers - packed_layers) * 256ULL;
+        uint32_t air = ctx->h_cfg_copy.air_state;
+        if (air == 0u) {
+            memset(dst_voxels + fill_start, 0, fill_count * sizeof(uint32_t));
+        } else {
+            uint32_t* p = dst_voxels + fill_start;
+            for (size_t k = 0; k < fill_count; ++k) {
+                p[k] = air;
+            }
+        }
+    }
+
+    memcpy(dst_biomes, ctx->h_biomes_pinned + (size_t)chunk_idx * need_bio, need_bio * sizeof(uint16_t));
+    if (out_max_ne) *out_max_ne = ctx->h_max_ne_pinned[chunk_idx];
+    return 0;
+}
+
+extern "C" int32_t ct_cuda_generate_batch(
+    uint64_t handle,
+    int32_t mode,
+    uint64_t seed,
+    const int32_t* coords_xz,
+    uint32_t count,
+    uint32_t* out_voxels,
+    size_t out_voxels_len,
+    uint16_t* out_biomes,
+    size_t out_biomes_len,
+    int32_t* out_max_ne,
+    size_t out_max_ne_len
+) {
+    if (handle == 0ULL || !coords_xz || count == 0u) return -1;
+    CtCudaContext* ctx = (CtCudaContext*)(uintptr_t)handle;
+    if (count > ctx->max_batch) return -2;
+
+    size_t need_vox = (size_t)count * (size_t)ctx->height * 256ULL;
+    size_t need_bio = (size_t)count * (size_t)ctx->layers * 16ULL;
+    size_t need_mne = (size_t)count;
+    bool gpu_only = (mode == CT_CUDA_MODE_EXACT_F64_GPU_ONLY || mode == CT_CUDA_MODE_FAST_F32_GPU_ONLY);
+    if (!gpu_only) {
+        if (out_voxels && out_voxels_len < need_vox) return -8;
+        if (out_biomes && out_biomes_len < need_bio) return -8;
+        if (out_max_ne && out_max_ne_len < need_mne) return -8;
+    }
+
+    size_t crd_bytes = (size_t)count * 2ULL * sizeof(int32_t);
+    size_t vox_bytes = need_vox * sizeof(uint32_t);
+    size_t bio_bytes = need_bio * sizeof(uint16_t);
+    size_t mne_bytes = need_mne * sizeof(int32_t);
+
+    memcpy(ctx->h_coords_pinned, coords_xz, crd_bytes);
+    if (cudaMemcpyAsync(ctx->d_coords_xz, ctx->h_coords_pinned, crd_bytes, cudaMemcpyHostToDevice, ctx->stream) != cudaSuccess)
+        return -3;
+
+    if (mode == CT_CUDA_MODE_FAST_F32 || mode == CT_CUDA_MODE_FAST_F32_GPU_ONLY) {
+        ct_launch_fast_f32(ctx->d_cfg, seed, ctx->d_coords_xz, count, ctx->d_voxels, ctx->d_biomes, ctx->d_max_ne, ctx->stream);
+    } else {
+        ct_launch_exact_f64(ctx->d_cfg, seed, ctx->d_coords_xz, count, ctx->d_voxels, ctx->d_biomes, ctx->d_max_ne, ctx->stream);
+    }
+    if (cudaGetLastError() != cudaSuccess) return -10;
+
+    if (!gpu_only) {
+        if (out_voxels) {
+            if (cudaMemcpyAsync(ctx->h_voxels_pinned, ctx->d_voxels, vox_bytes, cudaMemcpyDeviceToHost, ctx->stream) != cudaSuccess)
+                return -4;
+        }
+        if (out_biomes) {
+            if (cudaMemcpyAsync(ctx->h_biomes_pinned, ctx->d_biomes, bio_bytes, cudaMemcpyDeviceToHost, ctx->stream) != cudaSuccess)
+                return -5;
+        }
+        if (out_max_ne) {
+            if (cudaMemcpyAsync(ctx->h_max_ne_pinned, ctx->d_max_ne, mne_bytes, cudaMemcpyDeviceToHost, ctx->stream) != cudaSuccess)
+                return -6;
+        }
+    }
+
+    cudaError_t sync_err = cudaStreamSynchronize(ctx->stream);
+    if (sync_err != cudaSuccess) return -7;
+
+    if (!gpu_only) {
+        if (out_voxels) memcpy(out_voxels, ctx->h_voxels_pinned, vox_bytes);
+        if (out_biomes) memcpy(out_biomes, ctx->h_biomes_pinned, bio_bytes);
+        if (out_max_ne) memcpy(out_max_ne, ctx->h_max_ne_pinned, mne_bytes);
+    }
+    return 0;
+}
