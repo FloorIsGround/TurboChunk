@@ -424,3 +424,33 @@ test "multiplayer_planner_fairness_dedup_eviction_and_urgent_lanes" {
     }
     assert has_p1 && has_p2 && has_p3
 }
+
+test "thread_budget_dynamic_half_fraction_fixed_and_adaptive_mspt" {
+    // `.Half` targets half the host thread count (clamped >= 1).
+    assert resolve_thread_budget(.Half, 24u64) == 12u64
+    assert resolve_thread_budget(.Half, 8u64) == 4u64
+    assert resolve_thread_budget(.Half, 1u64) == 1u64
+    assert resolve_thread_budget(.Half, 0u64) == 1u64
+
+    // `.Full` uses full pool width.
+    assert resolve_thread_budget(.Full, 24u64) == 24u64
+
+    // `.Fraction` handles arbitrary fractions and zero denominator safely.
+    assert resolve_thread_budget(.Fraction { num: 3u32, den: 4u32 }, 24u64) == 18u64
+    assert resolve_thread_budget(.Fraction { num: 1u32, den: 0u32 }, 24u64) == 1u64
+
+    // `.Fixed` clamps into `[1, max_width]`.
+    assert resolve_thread_budget(.Fixed(0u32), 24u64) == 1u64
+    assert resolve_thread_budget(.Fixed(6u32), 24u64) == 6u64
+    assert resolve_thread_budget(.Fixed(99u32), 24u64) == 24u64
+
+    // `.AdaptiveMspt` scales down smoothly as server tick time rises.
+    assert resolve_thread_budget(.AdaptiveMspt { last_mspt_us: 15_000u32, soft_limit_us: 30_000u32, hard_limit_us: 45_000u32 }, 24u64) == 12u64
+    assert resolve_thread_budget(.AdaptiveMspt { last_mspt_us: 35_000u32, soft_limit_us: 30_000u32, hard_limit_us: 45_000u32 }, 24u64) == 6u64
+    assert resolve_thread_budget(.AdaptiveMspt { last_mspt_us: 48_000u32, soft_limit_us: 30_000u32, hard_limit_us: 45_000u32 }, 24u64) == 1u64
+
+    // Slice count `ceil(n / chunk_len)` under `.Half` never exceeds `width / 2`!
+    let cl: u64 = compute_chunk_len_for_budget(128u64, .Half, 24u64)
+    let tasks: u64 = (128u64 + cl - 1u64) / cl
+    assert tasks <= 12u64 && tasks >= 10u64
+}

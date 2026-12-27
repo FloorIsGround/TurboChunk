@@ -194,6 +194,11 @@ pub fn main() {
         println("  Planner time=${plan_us} us | Urgent CPU lane=${urgent_coords.len()} chunks | Bulk batches=${bulk_sizes.len()} (<=128 chunks each)")
 
         let ctx: chunk_turbo_gpu.HybridContext = chunk_turbo_gpu.HybridContext.new(move cfg_ctx, 256u32)
+        // `HybridContext.new` defaults to `.Half` (max(1, width / 2)) for live-server CPU headroom!
+        assert ctx.thread_budget() == .Half
+        let half_workers: u64 = ctx.effective_workers()
+        let full_workers: u64 = std.tasks.Tasks.width()
+        println("  ThreadBudget default      : .Half (${half_workers}/${full_workers} threads; 50% reserved for server tick/I/O)")
 
         // 2. Verify 32/32 bit-exact BLAKE3 parity on double-buffered ragged CUDA FP64 + CPU Multi!
         let v_n: u64 = if bulk_coords.len() < 32u64 { bulk_coords.len() } else { 32u64 }
@@ -267,7 +272,8 @@ pub fn main() {
         // 4. Timed runs: compare FIFO CPU vs Fair DRR CPU vs Single-Stream CUDA F64 vs Double-Buffered Ragged CUDA F64/F32!
         let sink: u64 = 0u64
 
-        // (A) Naive FIFO CPU 24T (measures builder starvation!)
+        // (A) Naive FIFO CPU (.Full threads — measures builder starvation!)
+        ctx.set_thread_budget(.Full)
         let t_fifo0: u64 = std.perf.now_ns()
         let r_fifo: chunk_turbo_gpu.PipelinedRunResult = ctx.generate_batches_pipelined(
             seed, fifo_coords.view_of(), fifo_sizes.view_of(), .CpuMulti, false,
@@ -291,9 +297,46 @@ pub fn main() {
         }
         sort_u64(mut fifo_builder_lat)
         let fifo_us: f64 = (t_fifo1 - t_fifo0).to_f64() / (total_unique.to_f64() * 1000.0f64)
-        println("  Naive FIFO CPU 24T        : ${fifo_us} us/chunk (${1000000.0f64 / fifo_us} chunks/s) | Builder p50=${pct_ms(fifo_builder_lat.view_of(), 50u64, 100u64)} ms, p99=${pct_ms(fifo_builder_lat.view_of(), 99u64, 100u64)} ms")
+        println("  Naive FIFO CPU (.Full ${full_workers}T) : ${fifo_us} us/chunk (${1000000.0f64 / fifo_us} chunks/s) | Builder p50=${pct_ms(fifo_builder_lat.view_of(), 50u64, 100u64)} ms, p99=${pct_ms(fifo_builder_lat.view_of(), 99u64, 100u64)} ms")
 
-        // (B) Fair DRR + Urgent-Lane CPU 24T
+        // (B1) Fair DRR + Urgent-Lane CPU (.Half — default live-server budget!)
+        ctx.set_thread_budget(.Half)
+        let t_half0: u64 = std.perf.now_ns()
+        let u_half_res: chunk_turbo_gpu.BatchRunResult = ctx.generate_batch_full(seed, urgent_coords.view_of(), .CpuMulti, false)
+        let t_urg_done_half: u64 = std.perf.now_ns()
+        let b_half_res: chunk_turbo_gpu.PipelinedRunResult = ctx.generate_batches_pipelined(
+            seed, bulk_coords.view_of(), bulk_sizes.view_of(), .CpuMulti, false,
+        )
+        let t_half1: u64 = std.perf.now_ns()
+        sink = sink ^ xor_digests_sink(u_half_res.results.view_of()) ^ xor_digests_sink(b_half_res.results.view_of())
+        let half_builder_lat: Vec<u64> = Vec.new<u64>()
+        let uih: u64 = 0u64
+        while uih < plan.urgent_cpu.len() {
+            if plan.urgent_cpu[uih].owner_player_id >= 12u32 {
+                half_builder_lat.push(t_urg_done_half - t_half0)
+            }
+            uih += 1u64
+        }
+        let bh_off: u64 = 0u64
+        let bh: u64 = 0u64
+        while bh < bulk_sizes.len() {
+            let dt: u64 = b_half_res.batch_completion_ns[bh] - t_half0
+            let k: u64 = 0u64
+            while k < bulk_sizes[bh].to_u64() {
+                if bulk_owners[bh_off + k] >= 12u32 {
+                    half_builder_lat.push(dt)
+                }
+                k += 1u64
+            }
+            bh_off += bulk_sizes[bh].to_u64()
+            bh += 1u64
+        }
+        sort_u64(mut half_builder_lat)
+        let half_us: f64 = (t_half1 - t_half0).to_f64() / (total_unique.to_f64() * 1000.0f64)
+        println("  Fair DRR CPU   (.Half ${half_workers}T) : ${half_us} us/chunk (${1000000.0f64 / half_us} chunks/s) | Builder urgent=${(t_urg_done_half - t_half0).to_f64() / 1_000_000.0f64} ms, p50=${pct_ms(half_builder_lat.view_of(), 50u64, 100u64)} ms, p99=${pct_ms(half_builder_lat.view_of(), 99u64, 100u64)} ms")
+
+        // (B2) Fair DRR + Urgent-Lane CPU (.Full — peak pre-gen)
+        ctx.set_thread_budget(.Full)
         let t_fair0: u64 = std.perf.now_ns()
         let u_cpu_res: chunk_turbo_gpu.BatchRunResult = ctx.generate_batch_full(seed, urgent_coords.view_of(), .CpuMulti, false)
         let t_urg_done_cpu: u64 = std.perf.now_ns()
@@ -326,7 +369,7 @@ pub fn main() {
         }
         sort_u64(mut fair_builder_lat)
         let fair_us: f64 = (t_fair1 - t_fair0).to_f64() / (total_unique.to_f64() * 1000.0f64)
-        println("  Fair DRR + Urgent CPU 24T : ${fair_us} us/chunk (${1000000.0f64 / fair_us} chunks/s) | Builder urgent=${(t_urg_done_cpu - t_fair0).to_f64() / 1_000_000.0f64} ms, p50=${pct_ms(fair_builder_lat.view_of(), 50u64, 100u64)} ms, p99=${pct_ms(fair_builder_lat.view_of(), 99u64, 100u64)} ms")
+        println("  Fair DRR CPU   (.Full ${full_workers}T) : ${fair_us} us/chunk (${1000000.0f64 / fair_us} chunks/s) | Builder urgent=${(t_urg_done_cpu - t_fair0).to_f64() / 1_000_000.0f64} ms, p50=${pct_ms(fair_builder_lat.view_of(), 50u64, 100u64)} ms, p99=${pct_ms(fair_builder_lat.view_of(), 99u64, 100u64)} ms")
 
         if ctx.has_cuda() {
             // (C) Single-Stream Uniform-Trim CUDA F64 (baseline before double-buffering + ragged packing)
@@ -356,7 +399,8 @@ pub fn main() {
             let sync_us: f64 = (t_s1 - t_s0).to_f64() / (total_unique.to_f64() * 1000.0f64)
             println("  Single-Stream CUDA F64    : ${sync_us} us/chunk (${1000000.0f64 / sync_us} chunks/s) | Uniform D2H=${uniform_bytes.to_f64() / 1_048_576.0f64} MiB")
 
-            // (D) Double-Buffered Async Ragged CUDA Exact F64 (urgent on CPU + bulk overlapped on 2 streams!)
+            // (D) Double-Buffered Async Ragged CUDA Exact F64 (.Half CPU finish — 50% CPU free!)
+            ctx.set_thread_budget(.Half)
             let t_p64_0: u64 = std.perf.now_ns()
             let u_p64: chunk_turbo_gpu.BatchRunResult = ctx.generate_batch_full(seed, urgent_coords.view_of(), .CpuMulti, false)
             let t_urg_done_64: u64 = std.perf.now_ns()
@@ -391,10 +435,10 @@ pub fn main() {
             let rag_pct: f64 = if uniform_bytes > 0u64 {
                 (1.0f64 - p64.total_ragged_bytes.to_f64() / uniform_bytes.to_f64()) * 100.0f64
             } else { 0.0f64 }
-            println("  2-Stream Ragged CUDA F64  : ${p64_us} us/chunk (${1000000.0f64 / p64_us} chunks/s) | Builder urgent=${(t_urg_done_64 - t_p64_0).to_f64() / 1_000_000.0f64} ms, p50=${pct_ms(g64_builder_lat.view_of(), 50u64, 100u64)} ms, p99=${pct_ms(g64_builder_lat.view_of(), 99u64, 100u64)} ms")
+            println("  2-Stream CUDA F64 (.Half) : ${p64_us} us/chunk (${1000000.0f64 / p64_us} chunks/s) | Builder urgent=${(t_urg_done_64 - t_p64_0).to_f64() / 1_000_000.0f64} ms, p50=${pct_ms(g64_builder_lat.view_of(), 50u64, 100u64)} ms, p99=${pct_ms(g64_builder_lat.view_of(), 99u64, 100u64)} ms")
             println("    Ragged D2H=${p64.total_ragged_bytes.to_f64() / 1_048_576.0f64} MiB (-${rag_pct}% vs uniform-trim, ${raw_u32_bytes / p64.total_ragged_bytes.to_f64()}x smaller than raw u32)")
 
-            // (E) Double-Buffered Async Ragged CUDA Fast F32
+            // (E) Double-Buffered Async Ragged CUDA Fast F32 (.Half CPU finish — 50% CPU free!)
             let t_p32_0: u64 = std.perf.now_ns()
             let u_p32: chunk_turbo_gpu.BatchRunResult = ctx.generate_batch_full(seed, urgent_coords.view_of(), .CpuMulti, false)
             let t_urg_done_32: u64 = std.perf.now_ns()
@@ -405,7 +449,7 @@ pub fn main() {
             assert p32.error_code == 0i32 && p32.actual_backend == .CudaFastF32
             sink = sink ^ xor_digests_sink(u_p32.results.view_of()) ^ xor_digests_sink(p32.results.view_of())
             let p32_us: f64 = (t_p32_1 - t_p32_0).to_f64() / (total_unique.to_f64() * 1000.0f64)
-            println("  2-Stream Ragged CUDA F32  : ${p32_us} us/chunk (${1000000.0f64 / p32_us} chunks/s) | Builder urgent=${(t_urg_done_32 - t_p32_0).to_f64() / 1_000_000.0f64} ms | Ragged D2H=${p32.total_ragged_bytes.to_f64() / 1_048_576.0f64} MiB")
+            println("  2-Stream CUDA F32 (.Half) : ${p32_us} us/chunk (${1000000.0f64 / p32_us} chunks/s) | Builder urgent=${(t_urg_done_32 - t_p32_0).to_f64() / 1_000_000.0f64} ms | Ragged D2H=${p32.total_ragged_bytes.to_f64() / 1_048_576.0f64} MiB")
         }
 
         let _ = sink.black_box()

@@ -9,6 +9,85 @@ namespace chunk_turbo_lib
 //   3. `generate_batch_par`: multi-core parallel chunk generation via `std.tasks`
 //      with per-worker reusable `ChunkWork` + `ChunkScratch` (zero steady-state allocs).
 
+/// Dynamic CPU thread concurrency budget for parallel chunk generation.
+///
+/// Enforced strictly at dispatch time via `std.tasks.par_for_chunks_mut` slice partitioning
+/// without tearing down or recreating the host thread pool, so servers can adjust thread
+/// pressure between batches (e.g., `.Half` during normal play, `.AdaptiveMspt` under load,
+/// `.Full` during offline world pre-generation).
+@derive(Copy, Eq)
+pub enum ThreadBudget {
+    /// Dynamically targets `max(1, Tasks.width() / 2)` — leaves 50% of threads free for the server tick.
+    Half
+    /// Uses all `Tasks.width()` worker threads (peak throughput / offline pre-generation).
+    Full
+    /// Targets `clamp((Tasks.width() * num) / den, 1, Tasks.width())`.
+    Fraction { pub num: u32, pub den: u32 }
+    /// Caps concurrency to `clamp(max_workers, 1, Tasks.width())`.
+    Fixed(u32)
+    /// Tick-pressure-aware dynamic budget:
+    /// - `last_mspt_us >= hard_limit_us` -> `1` worker (protects server tick under heavy load)
+    /// - `last_mspt_us >= soft_limit_us` -> `max(1, width / 4)`
+    /// - otherwise                       -> `max(1, width / 2)`
+    AdaptiveMspt {
+        pub last_mspt_us: u32
+        pub soft_limit_us: u32
+        pub hard_limit_us: u32
+    }
+}
+
+/// Resolves `budget` against the runtime pool width `max_width` into an exact worker cap in `[1, max(1, max_width)]`.
+pub fn resolve_thread_budget(budget: ThreadBudget, max_width: u64) -> u64 {
+    let cap: u64 = if max_width == 0u64 { 1u64 } else { max_width }
+    let raw: u64 = match budget {
+        .Half => cap / 2u64,
+        .Full => cap,
+        .Fraction { num, den } => {
+            if den == 0u32 {
+                1u64
+            } else {
+                (cap * num.to_u64()) / den.to_u64()
+            }
+        },
+        .Fixed(k) => k.to_u64(),
+        .AdaptiveMspt { last_mspt_us, soft_limit_us, hard_limit_us } => {
+            if last_mspt_us >= hard_limit_us {
+                1u64
+            } else if last_mspt_us >= soft_limit_us {
+                cap / 4u64
+            } else {
+                cap / 2u64
+            }
+        },
+    }
+    if raw < 1u64 {
+        1u64
+    } else if raw > cap {
+        cap
+    } else {
+        raw
+    }
+}
+
+/// Computes `chunk_len` for `std.tasks.par_for_chunks_mut` over `n` items under `budget`.
+/// When capped (any policy other than `.Full`), guarantees `ceil(n / chunk_len) <= target_workers`
+/// so at most `target_workers` threads can execute concurrently.
+pub fn compute_chunk_len_for_budget(n: u64, budget: ThreadBudget, max_width: u64) -> u64 {
+    if n == 0u64 {
+        return 1u64
+    }
+    let target: u64 = resolve_thread_budget(budget, max_width)
+    if target <= 1u64 {
+        return n
+    }
+    if budget is .Full {
+        let raw: u64 = (n + target * 2u64 - 1u64) / (target * 2u64)
+        return if raw < 1u64 { 1u64 } else { raw }
+    }
+    let raw: u64 = (n + target - 1u64) / target
+    if raw < 1u64 { 1u64 } else { raw }
+}
+
 /// Chunk coordinate pair `(cx, cz)`.
 @derive(Copy, Eq)
 pub struct ChunkCoord {
@@ -366,15 +445,17 @@ pub fn generate_region_cpu_strip(
 }
 
 /// Generates an arbitrary batch of chunk coordinates in parallel across `std.tasks.Tasks`
-/// worker threads using per-worker reusable `ChunkWork` and `ChunkScratch` buffers.
+/// worker threads subject to `budget` (e.g. `.Half` for half-thread server operation or
+/// `.Full` for peak offline pre-generation), using per-worker reusable `ChunkWork` + `ChunkScratch`.
 ///
 /// Returns one `ChunkResultDigest` per input coordinate in exact input order.
-pub fn generate_batch_par(
+pub fn generate_batch_par_budgeted(
     cfg: worldgen.GenConfig,
     compiled: CompiledGenConfig,
     seed: u64,
     coords: [ChunkCoord],
     compute_digest: bool,
+    budget: ThreadBudget,
 ) -> Vec<ChunkResultDigest> needs { std.tasks.Tasks } {
     let n: u64 = coords.len()
     let empty_digest: [u8; 32] = [0u8; 32]
@@ -388,12 +469,7 @@ pub fn generate_batch_par(
         return results
     }
     let width: u64 = std.tasks.Tasks.width()
-    let chunk_len: u64 = if width > 1u64 {
-        let raw: u64 = (n + width * 2u64 - 1u64) / (width * 2u64)
-        if raw < 1u64 { 1u64 } else { raw }
-    } else {
-        n
-    }
+    let chunk_len: u64 = compute_chunk_len_for_budget(n, budget, width)
 
     std.tasks.par_for_chunks_mut<ChunkResultDigest>(
         mut results.view_of_mut(),
@@ -431,10 +507,23 @@ pub fn generate_batch_par(
     results
 }
 
-/// Generates a contiguous `nx * nz` chunk region in parallel across `std.tasks.Tasks`
-/// workers, partitioning the region into horizontal strip tiles so every worker combines
-/// multi-core parallelism with shared-border cave noise caching!
-pub fn generate_region_par(
+/// Generates an arbitrary batch of chunk coordinates in parallel using all available
+/// `std.tasks.Tasks` threads (`.Full`). For half-thread / capped server operation, call
+/// `generate_batch_par_budgeted(..., .Half)`.
+pub fn generate_batch_par(
+    cfg: worldgen.GenConfig,
+    compiled: CompiledGenConfig,
+    seed: u64,
+    coords: [ChunkCoord],
+    compute_digest: bool,
+) -> Vec<ChunkResultDigest> needs { std.tasks.Tasks } {
+    generate_batch_par_budgeted(cfg, compiled, seed, coords, compute_digest, .Full)
+}
+
+/// Generates a contiguous `nx * nz` chunk region in parallel across at most `budget`
+/// worker threads, partitioning the region into horizontal Z-row bands so every worker
+/// combines bounded multi-core parallelism with 2D shared-border cave noise caching.
+pub fn generate_region_par_budgeted(
     cfg: worldgen.GenConfig,
     compiled: CompiledGenConfig,
     seed: u64,
@@ -443,6 +532,7 @@ pub fn generate_region_par(
     nx: u32,
     nz: u32,
     compute_digest: bool,
+    budget: ThreadBudget,
 ) -> Vec<ChunkResultDigest> needs { std.tasks.Tasks } {
     let total: u64 = nx.to_u64() * nz.to_u64()
     let empty_digest: [u8; 32] = [0u8; 32]
@@ -455,22 +545,50 @@ pub fn generate_region_par(
     if total == 0u64 {
         return results
     }
-    let row_len: u64 = nx.to_u64()
-    // Partition by whole Z-rows (`chunk_len = nx`) so each worker runs a full shared-X strip!
+    let nx_u64: u64 = nx.to_u64()
+    let nz_u64: u64 = nz.to_u64()
+    let width: u64 = std.tasks.Tasks.width()
+    let target: u64 = resolve_thread_budget(budget, width)
+    let band_rows: u64 = if budget is .Full {
+        1u64
+    } else if target <= 1u64 {
+        nz_u64
+    } else {
+        let r: u64 = (nz_u64 + target - 1u64) / target
+        if r < 1u64 { 1u64 } else { r }
+    }
+    let band_len: u64 = band_rows * nx_u64
+
     std.tasks.par_for_chunks_mut<ChunkResultDigest>(
         mut results.view_of_mut(),
-        row_len,
-        |row_idx: u64, mut out_row: [ChunkResultDigest]| {
-            let cz: i32 = cz0 + row_idx.to_i32()
+        band_len,
+        |band_idx: u64, mut out_band: [ChunkResultDigest]| {
+            let row_start: u64 = band_idx * band_rows
+            let rows_here: u32 = (out_band.len() / nx_u64).to_u32()
+            let cz: i32 = cz0 + row_start.to_i32()
             let strip: Vec<ChunkResultDigest> = generate_region_cpu_strip(
-                cfg, compiled, seed, cx0, cz, nx, 1u32, compute_digest,
+                cfg, compiled, seed, cx0, cz, nx, rows_here, compute_digest,
             )
             let i: u64 = 0u64
-            while i < out_row.len() && i < strip.len() {
-                out_row[i] = strip[i]
+            while i < out_band.len() && i < strip.len() {
+                out_band[i] = strip[i]
                 i += 1u64
             }
         },
     )
     results
+}
+
+/// Generates a contiguous `nx * nz` chunk region in parallel using all available threads (`.Full`).
+pub fn generate_region_par(
+    cfg: worldgen.GenConfig,
+    compiled: CompiledGenConfig,
+    seed: u64,
+    cx0: i32,
+    cz0: i32,
+    nx: u32,
+    nz: u32,
+    compute_digest: bool,
+) -> Vec<ChunkResultDigest> needs { std.tasks.Tasks } {
+    generate_region_par_budgeted(cfg, compiled, seed, cx0, cz0, nx, nz, compute_digest, .Full)
 }

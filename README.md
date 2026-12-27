@@ -34,11 +34,12 @@ Simulates **16 concurrent players** scattered across distant regions of an `H=38
 
 | Strategy (`2,243` unique `H=384` chunks across 16 scattered players) | Throughput | Builder Urgent / p50 / p99 Latency | PCIe D2H Voxels |
 |---|---:|---:|---:|
-| **Naive FIFO CPU 24T** *(no fairness)* | `13.80 µs/chunk` (`72,463/s`) | — / `29.98 ms` / `30.95 ms` | N/A |
-| **Fair DRR + Urgent CPU 24T** | `14.11 µs/chunk` (`70,855/s`) | **`2.33 ms`** / **`5.53 ms`** / **`10.84 ms`** | N/A |
-| **Single-Stream Uniform-Trim CUDA F64** | `23.46 µs/chunk` (`42,629/s`) | — | `75.45 MiB` |
-| **2-Stream Ragged CUDA Exact F64** *(bit-exact)* | **`13.80 µs/chunk`** (`72,470/s`) | **`2.16 ms`** / **`6.82 ms`** / **`12.46 ms`** | **`67.07 MiB`** (`-11.1%` vs uniform, `11.7×` vs raw `u32`) |
-| **2-Stream Ragged CUDA Fast F32** *(experimental)* | **`5.55 µs/chunk`** (`180,079/s`) | **`2.01 ms`** urgent | **`67.07 MiB`** |
+| **Naive FIFO CPU (`.Full` 24T)** *(no fairness)* | `12.98 µs/chunk` (`77,063/s`) | — / `28.10 ms` / `29.11 ms` | N/A |
+| **Fair DRR + Urgent CPU (`.Half` 12T — server default)** | `21.31 µs/chunk` (`46,917/s`) | **`3.13 ms`** / **`8.62 ms`** / **`16.76 ms`** | N/A |
+| **Fair DRR + Urgent CPU (`.Full` 24T — pre-gen)** | `13.06 µs/chunk` (`76,596/s`) | **`2.32 ms`** / **`5.49 ms`** / **`10.27 ms`** | N/A |
+| **Single-Stream Uniform-Trim CUDA F64** | `22.16 µs/chunk` (`45,131/s`) | — | `75.45 MiB` |
+| **2-Stream Ragged CUDA Exact F64 (`.Half` 12T)** *(bit-exact)* | **`14.36 µs/chunk`** (`69,623/s`) | **`2.93 ms`** / **`7.68 ms`** / **`13.04 ms`** | **`67.07 MiB`** (`-11.1%` vs uniform, `11.7×` vs raw `u32`) |
+| **2-Stream Ragged CUDA Fast F32 (`.Half` 12T)** *(experimental)* | **`6.14 µs/chunk`** (`162,959/s`) | **`2.92 ms`** urgent | **`67.07 MiB`** |
 
 ### Parity & Accuracy
 
@@ -46,7 +47,7 @@ Simulates **16 concurrent players** scattered across distant regions of an `H=38
   - `Turbo CPU 24T` (`generate_batch_par`) and `CUDA Exact F64 (E2E)`: **32/32 chunks per preset** verified in `bench/hybrid_bench` across all three presets (`Overworld H=128`, `Overworld H=384`, `Floating Isles H=128`).
   - `2-Stream Ragged CUDA Exact F64` (`generate_batches_pipelined`): **32/32 scattered multi-player chunks** + non-zero `air_state = 42` (`8/8`) verified bit-exact `BLAKE3` in `bench/multiplayer_bench`.
   - `Turbo CPU 1T` (`generate_chunk_fast`), `Turbo Strip 1T` (`generate_region_cpu_strip`), and `Turbo RegPar` (`generate_region_par`): **16/16 chunks per preset** verified in `bench/cpu_bench` across all three presets.
-  - **17 unit/integration tests** (`14` in `chunk_turbo_lib` + `3` in `chunk_turbo_mod`, all passing in `./tools/verify-all.sh`) plus CUDA regression checks in `bench/hybrid_bench` and `bench/multiplayer_bench` covering multi-player DRR fairness/dedup/eviction, non-zero `air_state`, floating-point `Interpolate` cancellation, saturated & manually populated non-finite splines, high/low/high strip borders, ores replacing air at `BelowTop(0)`, `StoneDepth { below: true }` (FP64 & FP32), extreme `i32` spiral coordinates, 2D Perlin `NaN` `yo`, lossless `>64`-state section palettes, full `MTS1`/`MCS1` record & section decoding, and strict CUDA error reporting.
+  - **18 unit/integration tests** (`15` in `chunk_turbo_lib` + `3` in `chunk_turbo_mod`, all passing in `./tools/verify-all.sh`) plus CUDA regression checks in `bench/hybrid_bench` and `bench/multiplayer_bench` covering dynamic `ThreadBudget` policies (`.Half`/`.Full`/`.Fraction`/`.Fixed`/`.AdaptiveMspt`), multi-player DRR fairness/dedup/eviction, non-zero `air_state`, floating-point `Interpolate` cancellation, saturated & manually populated non-finite splines, high/low/high strip borders, ores replacing air at `BelowTop(0)`, `StoneDepth { below: true }` (FP64 & FP32), extreme `i32` spiral coordinates, 2D Perlin `NaN` `yo`, lossless `>64`-state section palettes, full `MTS1`/`MCS1` record & section decoding, and strict CUDA error reporting.
 - **CUDA Fast F32 (E2E)** *(experimental)*: **`99.9994%–99.9999%`** exact **pre-decoration terrain** (`stage_noise + stage_surface + stage_carve`) voxel agreement against stock CPU across 32 verified chunks per preset (`Overworld H=128`: `99.9994%`, `Overworld H=384`: `99.9997%`, `Floating Isles H=128`: `99.9999%`).
 - **Hardware & descriptor limits**:
   - On consumer Ada Lovelace GPUs (`RTX 4070 Ti`, 1:64 FP64:FP32 throughput ratio), `CUDA Exact F64` matches or slightly outperforms a 24-thread Ryzen 9 9900X on `1,024`-chunk batches while offloading terrain compute from CPU cores, whereas `CUDA Fast F32` utilizes full-rate FP32 throughput.
@@ -64,12 +65,13 @@ Simulates **16 concurrent players** scattered across distant regions of an `H=38
   - **Exact FP64 (`--fmad=false`)**: 256-thread block-per-chunk coalesced Noise + Biomes + Surface + Carve with race-free two-phase carving in VRAM.
   - **Fast FP32 (`--use_fast_math`)**: Full-rate FP32 kernel including upward `StoneDepth { below: true }` support and race-free two-phase carving.
   - **Per-Chunk Ragged `u8` Packing + Double-Buffered Async Streams (CUDA ABI v3)**: Prefix-sums each chunk's individual active height `[0 .. max_ne[i]]` on GPU so mixed-elevation players sharing a batch transfer zero wasted sky bytes, while alternating across 2 non-blocking CUDA streams overlaps GPU terrain compute for Batch `k+1` with parallel CPU unpack/decorate/heightmaps for Batch `k`.
+- **Dynamic `ThreadBudget` Concurrency Capping (`batch_scheduler.blood`, `HybridContext`)**: Enforces `.Half` (`max(1, width / 2)`, default on `HybridContext`), `.Full`, `.Fraction(num, den)`, `.Fixed(n)`, or `.AdaptiveMspt` (scales down to `width / 4` or `1` under high tick MSPT) dynamically per batch with zero thread-pool teardown, keeping 50% of host CPU threads free for live server ticks and I/O.
 - **Multi-Player Fair Compute Batch Planner (`multi_player.blood`)**: Complements Vessel's `c2me` without duplicating `ChunkStatus` or halo locking — handles stale-ticket eviction, O(N) cross-player deduplication, velocity-predictive priority, Deficit Round-Robin fairness across players, and urgent-CPU vs. bulk-GPU lane splitting.
 
 ## Usage
 
 ```bash
-# 1. Run full Marrow verification (DAG, --sandbox, pack, 17 unit/SimHost/MTS1/MCS1/IPC tests,
+# 1. Run full Marrow verification (DAG, --sandbox, pack, 18 unit/SimHost/MTS1/MCS1/IPC tests,
 #    release .clot fuse, inspect, and 40-run black-box fuzz)
 ./tools/verify-all.sh
 
