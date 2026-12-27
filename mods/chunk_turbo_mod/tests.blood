@@ -52,6 +52,18 @@ priv fn register_test_blocks(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>
 }
 
 test "parse_managed_dims_and_preset_selection" {
+    let (a0, c0): (bool, Vec<i32>) = parse_managed_config("auto")
+    assert a0 && c0.len() == 0u64
+
+    let (a1, c1): (bool, Vec<i32>) = parse_managed_config("AUTO, 2641, -1")
+    assert a1 && c1.len() == 2u64 && c1[0u64] == 2641i32 && c1[1u64] == -1i32
+
+    let (a2, c2): (bool, Vec<i32>) = parse_managed_config("2641")
+    assert !a2 && c2.len() == 1u64 && c2[0u64] == 2641i32
+
+    let (a3, c3): (bool, Vec<i32>) = parse_managed_config("   , ")
+    assert a3 && c3.len() == 0u64
+
     let d1: Vec<i32> = parse_managed_dims("2641, 0, -1, 1, 0, bad")
     assert d1.len() == 4u64
     assert d1[0u64] == 2641i32
@@ -140,6 +152,8 @@ test "simhost_hook_chunk_noise_intercepts_cancels_and_streams_blocks_biomes_and_
         assert uninit_resp.len() == 8u64
         assert wire.get_u16_le(uninit_resp.view_of(), 6u64) == IPC_STATUS_UNINIT
 
+        // Configure explicit custom dim 2641 (disabling auto) to verify explicit opt-in mode.
+        marrow.Save.cfg_set(CFG_MANAGED_DIMS, "2641")
         on_init()
         on_server_tick()
 
@@ -297,6 +311,185 @@ test "simhost_hook_chunk_noise_multi_dimension_nether_and_fail_closed_fallback" 
         assert wire.get_u64_le(resp2.view_of(), 8u64) == 1u64   // chunks_intercepted == 1
         assert wire.get_u64_le(resp2.view_of(), 16u64) == 1u64  // chunks_fallback == 1
         assert wire.get_u64_le(resp2.view_of(), 24u64) == 8u64  // biome_sections_streamed == 8
+
+        on_shutdown()
+    }
+    marrow.sim_close(move s)
+}
+
+@overflow(wrap)
+priv fn test_fnv1a_block_step(h: u64, st: u32) -> u64 {
+    (h ^ st.to_u64()) * 0x100000001B3u64
+}
+
+test "simhost_auto_all_dims_compiles_live_mc264_end_and_fails_closed_on_aquifers_and_beardifier" {
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    register_test_biomes(s)
+    register_test_blocks(s)
+
+    // Exact Minecraft 26.4.1 `end.json`, `BiomeSource`, and `material_rule/end.json`.
+    let end_ns_json: str = "{\"default_fluid\":\"minecraft:air\",\"disable_mob_generation\":true,\"legacy_random_source\":true,\"material_rule\":\"minecraft:end\",\"noise\":{\"height\":128,\"min_y\":0},\"noise_router\":{\"final_density\":{\"type\":\"minecraft:add\",\"left\":{\"type\":\"minecraft:squeeze\",\"input\":{\"type\":\"minecraft:upscale\",\"input\":{\"type\":\"minecraft:mul\",\"left\":{\"type\":\"minecraft:blend_density\",\"input\":{\"type\":\"minecraft:lerp\",\"alpha\":{\"type\":\"minecraft:gradient\",\"axis\":\"y\",\"from_coordinate\":4,\"from_value\":0.0,\"to_coordinate\":32,\"to_value\":1.0},\"first\":-0.234375,\"second\":{\"type\":\"minecraft:lerp\",\"alpha\":{\"type\":\"minecraft:gradient\",\"axis\":\"y\",\"from_coordinate\":56,\"from_value\":1.0,\"to_coordinate\":312,\"to_value\":0.0},\"first\":-23.4375,\"second\":\"minecraft:end/sloped_cheese\"}}},\"right\":0.64},\"x\":{\"cell_size\":8,\"mode\":\"interpolate_linear\"},\"y\":{\"cell_size\":4,\"mode\":\"interpolate_linear\"},\"z\":{\"cell_size\":8,\"mode\":\"interpolate_linear\"}}},\"right\":{\"type\":\"minecraft:beardifier\"}}},\"sea_level\":0}"
+    let end_bs_json: str = "{\"type\":\"minecraft:the_end\"}"
+    let end_mr_json: str = "{\"type\":\"minecraft:block\",\"result_state\":\"minecraft:end_stone\"}"
+
+    // Dim 1: The End (seed 42, DimensionType height 256, NoiseSettings height 128).
+    marrow.sim_set_dimension_worldgen_info(s, 1i32, marrow.DimensionWorldgenInfo {
+        seed: 42u64,
+        min_y: 0i32,
+        height: 256i32,
+        sea_level: 0i32,
+        default_fluid_state: 0u32,
+        flags: marrow.DIM_WG_FLAG_NOISE_BASED | marrow.DIM_WG_FLAG_LEGACY_RANDOM | marrow.DIM_WG_FLAG_DISABLE_MOB_GEN,
+        settings_id_hash: std.hash.xxh64("minecraft:end", 0u64),
+    })
+    assert marrow.sim_set_dimension_worldgen_json(s, 1i32, marrow.DIM_WG_JSON_NOISE_SETTINGS, end_ns_json)
+    assert marrow.sim_set_dimension_worldgen_json(s, 1i32, marrow.DIM_WG_JSON_BIOME_SOURCE, end_bs_json)
+    assert marrow.sim_set_dimension_worldgen_json(s, 1i32, marrow.DIM_WG_JSON_MATERIAL_RULE, end_mr_json)
+
+    // Dim 0: Overworld (has aquifers -> MUST fail closed to Passthrough).
+    marrow.sim_set_dimension_worldgen_info(s, 0i32, marrow.DimensionWorldgenInfo {
+        seed: 42u64,
+        min_y: -64i32,
+        height: 384i32,
+        sea_level: 63i32,
+        default_fluid_state: 104u32,
+        flags: marrow.DIM_WG_FLAG_NOISE_BASED | marrow.DIM_WG_FLAG_AQUIFERS,
+        settings_id_hash: std.hash.xxh64("minecraft:overworld", 0u64),
+    })
+    assert marrow.sim_set_dimension_worldgen_json(s, 0i32, marrow.DIM_WG_JSON_NOISE_SETTINGS, "{\"aquifers\":{},\"noise\":{\"height\":384,\"min_y\":-64}}")
+
+    // Dim -1: Nether (multi_noise carved biomes -> MUST fail closed to Passthrough).
+    marrow.sim_set_dimension_worldgen_info(s, -1i32, marrow.DimensionWorldgenInfo {
+        seed: 42u64,
+        min_y: 0i32,
+        height: 128i32,
+        sea_level: 31i32,
+        default_fluid_state: 202u32,
+        flags: marrow.DIM_WG_FLAG_NOISE_BASED,
+        settings_id_hash: std.hash.xxh64("minecraft:nether", 0u64),
+    })
+    assert marrow.sim_set_dimension_worldgen_json(s, -1i32, marrow.DIM_WG_JSON_NOISE_SETTINGS, end_ns_json)
+    assert marrow.sim_set_dimension_worldgen_json(s, -1i32, marrow.DIM_WG_JSON_BIOME_SOURCE, "{\"type\":\"minecraft:multi_noise\",\"preset\":\"minecraft:nether\"}")
+    assert marrow.sim_set_dimension_worldgen_json(s, -1i32, marrow.DIM_WG_JSON_MATERIAL_RULE, end_mr_json)
+
+    // Place a structure ref on End chunk (2, 2) to test beardifier fail-closed fallback.
+    marrow.sim_set_chunk_structure_refs(s, 1i32, 2i32, 2i32, [std.hash.xxh64("minecraft:end_city", 0u64)])
+
+    provide { marrow.SimHost(s) } {
+        // Default config (`"auto"`, no cfg_set call!).
+        on_init()
+
+        // 1. Overworld (aquifers) -> fail-closed Passthrough, not cancelled.
+        let ev_ow: marrow.EventContext = marrow.event_context_empty()
+        ev_ow.dim = 0i32
+        ev_ow.cx = 0i32
+        ev_ow.cz = 0i32
+        ev_ow.flags = marrow.CHUNK_STAGE_NOISE.to_u32()
+        marrow.sim_set_event_cancelled(s, false)
+        marrow.sim_set_event_context(s, ev_ow)
+        on_chunk_noise()
+        assert !marrow.sim_event_cancelled(s)
+
+        // 2. Nether (carved biome source) -> fail-closed Passthrough, not cancelled.
+        let ev_ne: marrow.EventContext = marrow.event_context_empty()
+        ev_ne.dim = -1i32
+        ev_ne.cx = 0i32
+        ev_ne.cz = 0i32
+        ev_ne.flags = marrow.CHUNK_STAGE_NOISE.to_u32()
+        marrow.sim_set_event_cancelled(s, false)
+        marrow.sim_set_event_context(s, ev_ne)
+        on_chunk_noise()
+        assert !marrow.sim_event_cancelled(s)
+
+        // 3. End main island (0, 0) -> intercepted, cancelled, 100% bit-exact vs Minecraft 26.4.1!
+        let ev_e0: marrow.EventContext = marrow.event_context_empty()
+        ev_e0.dim = 1i32
+        ev_e0.cx = 0i32
+        ev_e0.cz = 0i32
+        ev_e0.flags = marrow.CHUNK_STAGE_NOISE.to_u32()
+        marrow.sim_set_event_cancelled(s, false)
+        marrow.sim_set_event_context(s, ev_e0)
+        on_chunk_noise()
+        assert marrow.sim_event_cancelled(s)
+
+        // Verify exact 12,417 end_stone (301) blocks and exact FNV-1a hash matching real MC 26.4.1!
+        let solid0: u64 = 0u64
+        let h0: u64 = 0xCBF29CE484222325u64
+        let y: i32 = 0i32
+        while y < 128i32 {
+            let z: i32 = 0i32
+            while z < 16i32 {
+                let x: i32 = 0i32
+                while x < 16i32 {
+                    let st: u32 = marrow.WorldRead.get_block(1i32, x, y, z)
+                    let norm: u32 = if st == 301u32 { 1u32 } else { assert st == 0u32; 0u32 }
+                    if norm != 0u32 { solid0 += 1u64 }
+                    h0 = test_fnv1a_block_step(h0, norm)
+                    x += 1i32
+                }
+                z += 1i32
+            }
+            y += 1i32
+        }
+        assert solid0 == 12417u64
+        assert h0 == 0xB8FC41669DD1B30Au64
+
+        // 4. End outer island (100, -88) -> intercepted, cancelled, bit-exact 8,811 end_stone!
+        let ev_e1: marrow.EventContext = marrow.event_context_empty()
+        ev_e1.dim = 1i32
+        ev_e1.cx = 100i32
+        ev_e1.cz = -88i32
+        ev_e1.flags = marrow.CHUNK_STAGE_NOISE.to_u32()
+        marrow.sim_set_event_cancelled(s, false)
+        marrow.sim_set_event_context(s, ev_e1)
+        on_chunk_noise()
+        assert marrow.sim_event_cancelled(s)
+
+        let solid1: u64 = 0u64
+        let h1: u64 = 0xCBF29CE484222325u64
+        y = 0i32
+        while y < 128i32 {
+            let z: i32 = 0i32
+            while z < 16i32 {
+                let x: i32 = 0i32
+                while x < 16i32 {
+                    let st: u32 = marrow.WorldRead.get_block(1i32, 1600i32 + x, y, -1408i32 + z)
+                    let norm: u32 = if st == 301u32 { 1u32 } else { assert st == 0u32; 0u32 }
+                    if norm != 0u32 { solid1 += 1u64 }
+                    h1 = test_fnv1a_block_step(h1, norm)
+                    x += 1i32
+                }
+                z += 1i32
+            }
+            y += 1i32
+        }
+        assert solid1 == 8811u64
+        assert h1 == 0x0D4CA914E184E250u64
+
+        // 5. End chunk (2, 2) with overlapping structure ref -> fail-closed fallback (NOT cancelled!).
+        let ev_str: marrow.EventContext = marrow.event_context_empty()
+        ev_str.dim = 1i32
+        ev_str.cx = 2i32
+        ev_str.cz = 2i32
+        ev_str.flags = marrow.CHUNK_STAGE_NOISE.to_u32()
+        marrow.sim_set_event_cancelled(s, false)
+        marrow.sim_set_event_context(s, ev_str)
+        on_chunk_noise()
+        assert !marrow.sim_event_cancelled(s)
+
+        // Verify IPC_OP_WORLDGEN_STATS telemetry (2 intercepted, 1 beardifier fallback, 0 biome writes, 1 active plan).
+        let svc_h: u64 = std.hash.xxh64(SERVICE_ID, 0u64)
+        let req_wg: [u8; 6] = [0u8; 6]
+        wire.put_u32_le(mut req_wg, 0u64, IPC_MAGIC)
+        wire.put_u16_le(mut req_wg, 4u64, IPC_VERSION)
+        let resp_wg: Vec<u8> = on_service_call(0u32, 0u64, svc_h, IPC_OP_WORLDGEN_STATS, req_wg)
+        assert wire.get_u16_le(resp_wg.view_of(), 6u64) == IPC_STATUS_OK
+        assert wire.get_u64_le(resp_wg.view_of(), 8u64) == 2u64   // chunks_intercepted
+        assert wire.get_u64_le(resp_wg.view_of(), 16u64) == 1u64  // chunks_fallback (structure ref)
+        assert wire.get_u64_le(resp_wg.view_of(), 24u64) == 0u64  // vanilla biomes preserved!
+        assert wire.get_u64_le(resp_wg.view_of(), 32u64) == 1u64  // active plans (End only)
+        assert wire.get_u64_le(resp_wg.view_of(), 40u64) == 42u64 // live End seed
+        assert wire.get_i64_le(resp_wg.view_of(), 48u64) == end_ns_json.len().to_i64()
 
         on_shutdown()
     }

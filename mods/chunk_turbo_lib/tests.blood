@@ -519,3 +519,160 @@ test "four_dimensions_bit_exact_cpu_parity_and_topology_sanity" {
     assert cw.get(0i32, -64i32, 0i32) == worldgen.STATE_BEDROCK
     assert cw.get(0i32, 319i32, 0i32) == worldgen.STATE_BEDROCK
 }
+
+@overflow(wrap)
+priv fn fnv64_chunk_solid(work: worldgen.ChunkWork, solid_state: u32) -> (u64, u64) {
+    let solid: u64 = 0u64
+    let h: u64 = 0xCBF2_9CE4_8422_2325u64
+    let ly: u64 = 0u64
+    while ly < work.height.to_u64() {
+        let lz: u64 = 0u64
+        while lz < 16u64 {
+            let lx: u64 = 0u64
+            while lx < 16u64 {
+                let st: u32 = work.voxels[(ly << 8u64) | (lz << 4u64) | lx]
+                let bit: u64 = if st == solid_state { 1u64 } else { 0u64 }
+                solid += bit
+                h = (h ^ bit) * 0x0000_0100_0000_01B3u64
+                lx += 1u64
+            }
+            lz += 1u64
+        }
+        ly += 1u64
+    }
+    (solid, h)
+}
+
+test "mc264_exact_rng_noise_and_full_end_chunk_parity_vs_minecraft_26_4_1" {
+    // 1. Exact LegacyRandomSource(42) golden vectors from minecraft-26.4.1-client.jar.
+    let lr: LegacyRng = LegacyRng.new(42u64)
+    assert lr.next_int() == -1170105035i32
+    assert lr.next_int() == 234785527i32
+    assert lr.next_int_bound(100i32) == 48i32
+    assert lr.next_long() == 884324181205335268u64
+    let ld0: f64 = lr.next_double()
+    assert std.f64.abs(ld0 - 0.94207354302821280f64) < 1e-15f64
+    let lf0: f32 = lr.next_float()
+    assert std.f32.abs(lf0 - 0.707710564f32) < 1e-7f32
+
+    // 2. Exact XoroshiroRandomSource(42) + MD5 fromHashOf("minecraft:terrain") golden vectors.
+    let xr: XoroshiroRng = XoroshiroRng.new(42u64)
+    assert xr.next_long() == (-4695948378737616609i64).to_u64()
+    assert xr.next_int() == 1357444267i32
+    assert xr.next_int_bound(100i32) == 85i32
+    let xd0: f64 = xr.next_double()
+    assert std.f64.abs(xd0 - 0.26502722955358850f64) < 1e-15f64
+    let xf0: f32 = xr.next_float()
+    assert std.f32.abs(xf0 - 0.456430197f32) < 1e-7f32
+
+    let xpf: XoroshiroPositionalRng = XoroshiroPositionalRng.from_world_seed(42u64)
+    let xt: XoroshiroRng = xpf.from_hash_of("minecraft:terrain")
+    assert xt.next_long() == 5350271449351521578u64
+
+    // 3. Exact EndIslandFunction golden IEEE-754 float values from minecraft-26.4.1-client.jar.
+    let es: McSimplexNoise = mc264_end_island_simplex(42u64)
+    assert mc264_end_outer_islands(es, 0i32, 0i32).to_bits() == 0xBF58_0000u32
+    assert mc264_end_outer_islands(es, 80i32, 0i32).to_bits() == 0xBF58_0000u32
+    assert mc264_end_outer_islands(es, 1024i32, 512i32).to_bits() == 0xBF1C_0000u32
+    assert mc264_end_outer_islands(es, -1200i32, 900i32).to_bits() == 0xBF31_CBA6u32
+    assert mc264_end_outer_islands(es, 1600i32, -1400i32).to_bits() == 0x3DBE_B360u32
+
+    // 4. Exact BlendedNoise (end/base_3d_noise) golden IEEE-754 float values.
+    let b_rng: McRng = .Legacy(LegacyRng.new(42u64))
+    let bn: McBlendedNoise = McBlendedNoise.new(mut b_rng, 0.25f64, 0.25f64, 80.0f64, 160.0f64, 4.0f64)
+    assert bn.sample(0i32, 32i32, 0i32).to_bits() == 0xBD3E_C834u32
+    assert bn.sample(8i32, 48i32, 16i32).to_bits() == 0xBD24_CB94u32
+    assert bn.sample(1024i32, 60i32, 512i32).to_bits() == 0x3E9B_BD9Au32
+    assert bn.sample(-1200i32, 56i32, 900i32).to_bits() == 0xBC86_BF48u32
+    assert bn.sample(1600i32, 44i32, -1400i32).to_bits() == 0x3D66_AF38u32
+
+    // 5. Full Minecraft 26.4.1 `end.json` + `material_rule/end.json` JSON compilation &
+    //    100% bit-for-bit chunk parity across 163,840 voxels (5 chunks)!
+    let end_ns_json: str = "{\"default_fluid\":\"minecraft:air\",\"legacy_random_source\":true,\"material_rule\":\"minecraft:end\",\"noise\":{\"height\":128,\"min_y\":0},\"noise_router\":{\"final_density\":{\"type\":\"minecraft:add\",\"left\":{\"type\":\"minecraft:squeeze\",\"input\":{\"type\":\"minecraft:upscale\",\"input\":{\"type\":\"minecraft:mul\",\"left\":{\"type\":\"minecraft:blend_density\",\"input\":{\"type\":\"minecraft:lerp\",\"alpha\":{\"type\":\"minecraft:gradient\",\"axis\":\"y\",\"from_coordinate\":4,\"from_value\":0.0,\"to_coordinate\":32,\"to_value\":1.0},\"first\":-0.234375,\"second\":{\"type\":\"minecraft:lerp\",\"alpha\":{\"type\":\"minecraft:gradient\",\"axis\":\"y\",\"from_coordinate\":56,\"from_value\":1.0,\"to_coordinate\":312,\"to_value\":0.0},\"first\":-23.4375,\"second\":\"minecraft:end/sloped_cheese\"}}},\"right\":0.64},\"x\":{\"cell_size\":8,\"mode\":\"interpolate_linear\"},\"y\":{\"cell_size\":4,\"mode\":\"interpolate_linear\"},\"z\":{\"cell_size\":8,\"mode\":\"interpolate_linear\"}}},\"right\":{\"type\":\"minecraft:beardifier\"}}},\"sea_level\":0}"
+    let end_mr_json: str = "{\"type\":\"minecraft:block\",\"result_state\":\"minecraft:end_stone\"}"
+    let .Ok(compiled) = compile_mc264_dimension(42u64, end_ns_json, end_mr_json) else {
+        assert false
+    }
+    assert compiled.fast_upscale
+    assert compiled.uses_beardifier
+    assert compiled.block_names.len() == 1u64
+    assert compiled.block_names[0u64] == "minecraft:end_stone"
+    compiled.block_ids[0u64] = 301u32
+
+    let work: worldgen.ChunkWork = worldgen.ChunkWork.new(0i16, 128u16)
+    let checks: [(i32, i32, u64, u64); 5] = [
+        (0i32, 0i32, 12417u64, 0xB8FC_4166_9DD1_B30Au64),
+        (3i32, -2i32, 11787u64, 0xF8C8_9E0B_4102_63AEu64),
+        (64i32, 32i32, 0u64, 0x8F69_55BF_94EC_2325u64),
+        (-75i32, 56i32, 0u64, 0x8F69_55BF_94EC_2325u64),
+        (100i32, -88i32, 8811u64, 0x0D4C_A914_E184_E250u64),
+    ]
+    let ci: u64 = 0u64
+    while ci < 5u64 {
+        let (cx, cz, want_solid, want_fnv): (i32, i32, u64, u64) = checks[ci]
+        work.reset(cx, cz, 42u64)
+        mc264_generate_chunk(compiled, cx, cz, mut work)
+        let (got_solid, got_fnv): (u64, u64) = fnv64_chunk_solid(work, 301u32)
+        assert got_solid == want_solid
+        assert got_fnv == want_fnv
+        ci += 1u64
+    }
+
+    // 5b. 1-ULP exact-zero boundary regression check from 40.96M-block live MC 26.4.1 A/B test:
+    //     chunk (96, -86), block (1547, 13, -1367) must be air (raw == 0.0f32, requiring exact
+    //     LerpFunction alpha==1.0 short-circuit + GradientFunction coordinateFactor + fillCellY).
+    let coarse: Vec<f32> = Vec.new<f32>()
+    work.reset(96i32, -86i32, 42u64)
+    mc264_generate_chunk_with_buf(compiled, 96i32, -86i32, mut work, mut coarse)
+    let edge_vidx: u64 = (13u64 << 8u64) | (9u64 << 4u64) | 11u64
+    assert work.voxels[edge_vidx] == 0u32
+
+    // 5c. Bit-exactness of chunk-batched `mc264_end_outer_islands_grid`, column-batched
+    //     `McBlendedNoise.sample_column`, and zero-heap-allocation steady-state chunk gen.
+    let grid_out: [f32; 9] = [0.0f32; 9]
+    let grid_coords: [(i32, i32); 4] = [(0i32, 0i32), (-16i32, -16i32), (1536i32, -1376i32), (-1200i32, 900i32)]
+    let gi: u64 = 0u64
+    while gi < 4u64 {
+        let (bx0, bz0): (i32, i32) = grid_coords[gi]
+        mc264_end_outer_islands_grid(compiled.end_islands, bx0, bz0, 8i32, 8i32, 3u64, 3u64, mut grid_out)
+        let ix: u64 = 0u64
+        while ix < 3u64 {
+            let iz: u64 = 0u64
+            while iz < 3u64 {
+                let want: f32 = mc264_end_outer_islands(compiled.end_islands, bx0 + ix.to_i32() * 8i32, bz0 + iz.to_i32() * 8i32)
+                assert grid_out[ix * 3u64 + iz].to_bits() == want.to_bits()
+                iz += 1u64
+            }
+            ix += 1u64
+        }
+        gi += 1u64
+    }
+    let col_out: [f32; 33] = [0.0f32; 33]
+    bn.sample_column(1536i32, -1376i32, 0i32, 4i32, 0u64, 33u64, mut col_out)
+    let gy_i: u64 = 0u64
+    while gy_i < 33u64 {
+        let want_bn: f32 = bn.sample(1536i32, gy_i.to_i32() * 4i32, -1376i32)
+        assert col_out[gy_i].to_bits() == want_bn.to_bits()
+        gy_i += 1u64
+    }
+    work.reset(100i32, -88i32, 42u64)
+    budget_checked_mc264_gen(compiled, 100i32, -88i32, mut work, mut coarse)
+    let (bsolid, bfnv): (u64, u64) = fnv64_chunk_solid(work, 301u32)
+    assert bsolid == 8811u64
+    assert bfnv == 0x0D4C_A914_E184_E250u64
+
+    // 6. Fail-closed verification: NoiseGeneratorSettings with `aquifers` must return `.Unsupported`.
+    let ow_aq_json: str = "{\"aquifers\":{\"barrier\":0.0},\"noise\":{\"height\":384,\"min_y\":-64},\"noise_router\":{\"final_density\":0.0},\"material_rule\":\"minecraft:end\",\"sea_level\":63}"
+    assert compile_mc264_dimension(42u64, ow_aq_json, end_mr_json) is .Unsupported(_)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn budget_checked_mc264_gen(
+    dim: Mc264CompiledDim,
+    cx: i32,
+    cz: i32,
+    mut work: worldgen.ChunkWork,
+    mut coarse: Vec<f32>,
+) {
+    mc264_generate_chunk_with_buf(dim, cx, cz, mut work, mut coarse)
+}

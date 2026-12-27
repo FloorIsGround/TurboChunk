@@ -1,0 +1,1662 @@
+namespace chunk_turbo_lib
+
+// Direct Minecraft 26.4.1 `NoiseGeneratorSettings` + `DensityFunction` + `MaterialRule`
+// JSON compiler and cell-upscaled chunk terrain generator.
+//
+// Consumes the live JSON exported by Marrow v0.3.17's `Data.dimension_worldgen_json`
+// (`DIM_WG_JSON_NOISE_SETTINGS`, `DIM_WG_JSON_MATERIAL_RULE`) and compiles it into a flat
+// zero-allocation FP32/FP64 evaluation graph matching `minecraft-26.4.1-client.jar`.
+//
+// Strict fail-closed policy:
+//   - Returns `.Unsupported(reason)` on any unrecognized DF node, unresolved external
+//     reference, unsupported MaterialRule condition, or present `aquifers` block so the
+//     caller leaves vanilla `ChunkGenerator.buildTerrain` untouched.
+//   - Flags `uses_beardifier = true` whenever `minecraft:beardifier` is present so the
+//     mod hook can skip chunks with overlapping `WorldRead.chunk_structure_refs` (falling
+//     back to vanilla for structure-shaped chunks while accelerating open terrain bit-for-bit).
+
+// --- DensityFunction node opcodes ---
+pub const MC264_DF_CONST: u8 = 0u8
+pub const MC264_DF_ADD: u8 = 1u8
+pub const MC264_DF_SUB: u8 = 2u8
+pub const MC264_DF_MUL: u8 = 3u8
+pub const MC264_DF_DIV: u8 = 4u8
+pub const MC264_DF_MIN: u8 = 5u8
+pub const MC264_DF_MAX: u8 = 6u8
+pub const MC264_DF_ABS: u8 = 7u8
+pub const MC264_DF_SQUARE: u8 = 8u8
+pub const MC264_DF_CUBE: u8 = 9u8
+pub const MC264_DF_SQRT: u8 = 10u8
+pub const MC264_DF_HALF_NEG: u8 = 11u8
+pub const MC264_DF_QUARTER_NEG: u8 = 12u8
+pub const MC264_DF_NEGATE: u8 = 13u8
+pub const MC264_DF_SQUEEZE: u8 = 14u8
+pub const MC264_DF_CLAMP: u8 = 15u8
+pub const MC264_DF_LERP: u8 = 16u8
+pub const MC264_DF_GRADIENT: u8 = 17u8
+pub const MC264_DF_SLICE: u8 = 18u8
+pub const MC264_DF_DIST_TO_POINT: u8 = 19u8
+pub const MC264_DF_END_ISLANDS: u8 = 20u8
+pub const MC264_DF_BLENDED_NOISE: u8 = 21u8
+pub const MC264_DF_UPSCALE: u8 = 22u8
+pub const MC264_DF_BEARDIFIER: u8 = 23u8
+
+pub const MC264_AXIS_X: u8 = 0u8
+pub const MC264_AXIS_Y: u8 = 1u8
+pub const MC264_AXIS_Z: u8 = 2u8
+
+pub const MC264_METRIC_EUCLIDEAN: u8 = 0u8
+pub const MC264_METRIC_MANHATTAN: u8 = 1u8
+pub const MC264_METRIC_CHEBYSHEV: u8 = 2u8
+
+pub const MC264_UPSCALE_LINEAR: u8 = 0u8
+pub const MC264_UPSCALE_NEAREST: u8 = 1u8
+
+// --- MaterialRule node opcodes ---
+pub const MC264_MR_BLOCK: u8 = 0u8
+pub const MC264_MR_SEQUENCE: u8 = 1u8
+pub const MC264_MR_CONDITION: u8 = 2u8
+
+// --- MaterialCondition node opcodes ---
+pub const MC264_MC_Y_ABOVE: u8 = 0u8
+pub const MC264_MC_VERT_GRAD: u8 = 1u8
+pub const MC264_MC_STONE_DEPTH: u8 = 2u8
+pub const MC264_MC_NOT: u8 = 3u8
+pub const MC264_MC_WATER: u8 = 4u8
+
+/// Flat compiled `DensityFunction` AST node.
+@derive(Copy, Eq)
+pub struct Mc264DfNode {
+    pub op: u8
+    pub sub: u8      // axis / metric / upscale flags
+    pub a: u32       // child 0 / noise index
+    pub b: u32       // child 1 / slice coord (cast) / cell_x
+    pub c: u32       // child 2 / cell_y
+    pub d: u32       // cell_z
+    pub f0: f32      // const / clamp_min / from_val / point_x
+    pub f1: f32      // clamp_max / to_val / point_y
+    pub f2: f32      // point_z
+    pub i0: i32      // from_coord / slice_coord
+    pub i1: i32      // to_coord
+}
+
+/// Flat compiled `MaterialRule` node.
+@derive(Copy, Eq)
+pub struct Mc264MatRuleNode {
+    pub op: u8
+    pub a: u32       // block_idx (into block_names/block_ids), seq_start, or cond_idx
+    pub b: u32       // seq_len or then_rule_idx
+}
+
+/// Flat compiled `MaterialCondition` node.
+@derive(Copy, Eq)
+pub struct Mc264MatCondNode {
+    pub op: u8
+    pub flag: u8     // add_stone_depth / secondary_depth / ceiling
+    pub i0: i32      // y_anchor / true_at_and_below / offset
+    pub i1: i32      // false_at_and_above / surface_depth_mul
+    pub u0: u32      // child cond_idx or rng_name_idx
+}
+
+/// Complete compiled Minecraft 26.4.1 dimension terrain plan.
+pub struct Mc264CompiledDim {
+    pub seed: u64
+    pub min_y: i32
+    pub height: i32
+    pub sea_level: i32
+    pub legacy_random: bool
+    pub uses_beardifier: bool
+    pub default_fluid_name: str
+    pub default_fluid_state: u32
+    pub air_state: u32
+    /// Top-level `final_density` root node index.
+    pub root_df: u32
+    /// Fast path: if `final_density` has a single top-level `upscale` (optionally wrapped in
+    /// `squeeze` and/or `add(..., beardifier)`), store its inner node & cell sizes directly.
+    pub fast_upscale: bool
+    pub fast_upscale_inner: u32
+    pub fast_upscale_squeeze: bool
+    pub fast_cell_x: u32
+    pub fast_cell_y: u32
+    pub fast_cell_z: u32
+    pub fast_mode_x: u8
+    pub fast_mode_y: u8
+    pub fast_mode_z: u8
+    /// Arena of `DensityFunction` nodes.
+    pub df_nodes: Vec<Mc264DfNode>
+    /// Compiled `BlendedNoise` instances referenced by `MC264_DF_BLENDED_NOISE`.
+    pub blended_noises: Vec<McBlendedNoise>
+    /// Optional `EndIslandFunction` simplex noise (lazy-built if `MC264_DF_END_ISLANDS` used).
+    pub has_end_islands: bool
+    pub end_islands: McSimplexNoise
+    /// Compiled `MaterialRule` arena.
+    pub mat_root: u32
+    pub mat_rules: Vec<Mc264MatRuleNode>
+    pub mat_seq_items: Vec<u32>
+    pub mat_conds: Vec<Mc264MatCondNode>
+    pub mat_rng_names: Vec<str>
+    /// Unique block-state names required by `MaterialRule` (e.g. `"minecraft:end_stone"`).
+    pub block_names: Vec<str>
+    /// Runtime resolved `Block.getId` values aligned 1:1 with `block_names`.
+    pub block_ids: Vec<u32>
+    /// Positional RNG for `vertical_gradient` conditions.
+    pub legacy_pos_rng: LegacyPositionalRng
+    pub xoro_pos_rng: XoroshiroPositionalRng
+}
+
+pub enum Mc264CompileResult {
+    Ok(Mc264CompiledDim)
+    Unsupported(str)
+}
+
+priv struct DfBuilder {
+    pub seed: u64
+    pub min_y: i32
+    pub height: i32
+    pub legacy_random: bool
+    pub uses_beardifier: bool
+    pub has_end_islands: bool
+    pub end_islands: McSimplexNoise
+    pub nodes: Vec<Mc264DfNode>
+    pub blended: Vec<McBlendedNoise>
+    pub err: str
+    pub ok: bool
+}
+
+priv fn df_empty_node(op: u8) -> Mc264DfNode {
+    Mc264DfNode {
+        op: op, sub: 0u8, a: 0u32, b: 0u32, c: 0u32, d: 0u32,
+        f0: 0.0f32, f1: 0.0f32, f2: 0.0f32, i0: 0i32, i1: 0i32,
+    }
+}
+
+priv fn df_push(mut b: DfBuilder, nd: Mc264DfNode) -> u32 {
+    let idx: u32 = b.nodes.len().to_u32()
+    b.nodes.push(nd)
+    idx
+}
+
+priv fn df_fail(mut b: DfBuilder, msg: str) -> u32 {
+    if b.ok {
+        b.ok = false
+        b.err = msg.clone()
+    }
+    0u32
+}
+
+priv fn df_make_blended_rng(b: DfBuilder) -> McRng {
+    if b.legacy_random {
+        .Legacy(LegacyRng.new(b.seed))
+    } else {
+        let pos: XoroshiroPositionalRng = XoroshiroPositionalRng.from_world_seed(b.seed)
+        .Xoroshiro(pos.from_hash_of("minecraft:terrain"))
+    }
+}
+
+priv fn df_resolve_vertical_anchor(doc: JsonDoc, idx: u32, min_y: i32, height: i32) -> Option<i32> {
+    if doc.kind(idx) == JSON_NUM {
+        return doc.as_i32(idx)
+    }
+    if doc.kind(idx) == JSON_OBJ {
+        if doc.obj_get(idx, "absolute") is .Some(v) {
+            return doc.as_i32(v)
+        }
+        if doc.obj_get(idx, "above_bottom") is .Some(v) {
+            let .Some(n) = doc.as_i32(v) else { return .None }
+            return .Some(min_y + n)
+        }
+        if doc.obj_get(idx, "below_top") is .Some(v) {
+            let .Some(n) = doc.as_i32(v) else { return .None }
+            return .Some(min_y + height - 1i32 - n)
+        }
+    }
+    .None
+}
+
+/// Compiles known built-in 26.4.1 `minecraft:*` density function references.
+priv fn df_compile_builtin_ref(mut b: DfBuilder, ref_id: str) -> u32 {
+    if ref_id == "minecraft:end/base_3d_noise" {
+        let rng: McRng = df_make_blended_rng(b)
+        let bn: McBlendedNoise = McBlendedNoise.new(mut rng, 0.25f64, 0.25f64, 80.0f64, 160.0f64, 4.0f64)
+        let bidx: u32 = b.blended.len().to_u32()
+        b.blended.push(move bn)
+        let nd: Mc264DfNode = df_empty_node(MC264_DF_BLENDED_NOISE)
+        nd.a = bidx
+        return df_push(mut b, nd)
+    }
+    if ref_id == "minecraft:nether/base_3d_noise" {
+        let rng: McRng = df_make_blended_rng(b)
+        let bn: McBlendedNoise = McBlendedNoise.new(mut rng, 0.25f64, 0.375f64, 80.0f64, 60.0f64, 8.0f64)
+        let bidx: u32 = b.blended.len().to_u32()
+        b.blended.push(move bn)
+        let nd: Mc264DfNode = df_empty_node(MC264_DF_BLENDED_NOISE)
+        nd.a = bidx
+        return df_push(mut b, nd)
+    }
+    if ref_id == "minecraft:end/islands" {
+        // Exact 26.4.1 `data/minecraft/worldgen/density_function/end/islands.json`:
+        // max(slice(y=0, mul(sub(clamp(sub(100, dist_euclidean(0,0,0)), -100, 80), 8), 0.0078125)), end_outer_islands)
+        let c100: Mc264DfNode = df_empty_node(MC264_DF_CONST)
+        c100.f0 = 100.0f32
+        let n_c100: u32 = df_push(mut b, c100)
+
+        let nd_dist: Mc264DfNode = df_empty_node(MC264_DF_DIST_TO_POINT)
+        nd_dist.sub = MC264_METRIC_EUCLIDEAN
+        let n_dist: u32 = df_push(mut b, nd_dist)
+
+        let nd_s1: Mc264DfNode = df_empty_node(MC264_DF_SUB)
+        nd_s1.a = n_c100
+        nd_s1.b = n_dist
+        let n_s1: u32 = df_push(mut b, nd_s1)
+
+        let nd_cl: Mc264DfNode = df_empty_node(MC264_DF_CLAMP)
+        nd_cl.a = n_s1
+        nd_cl.f0 = -100.0f32
+        nd_cl.f1 = 80.0f32
+        let n_cl: u32 = df_push(mut b, nd_cl)
+
+        let c8: Mc264DfNode = df_empty_node(MC264_DF_CONST)
+        c8.f0 = 8.0f32
+        let n_c8: u32 = df_push(mut b, c8)
+
+        let nd_s2: Mc264DfNode = df_empty_node(MC264_DF_SUB)
+        nd_s2.a = n_cl
+        nd_s2.b = n_c8
+        let n_s2: u32 = df_push(mut b, nd_s2)
+
+        let c_inv128: Mc264DfNode = df_empty_node(MC264_DF_CONST)
+        c_inv128.f0 = 0.0078125f32
+        let n_inv128: u32 = df_push(mut b, c_inv128)
+
+        let nd_mul: Mc264DfNode = df_empty_node(MC264_DF_MUL)
+        nd_mul.a = n_s2
+        nd_mul.b = n_inv128
+        let n_mul: u32 = df_push(mut b, nd_mul)
+
+        let nd_slice: Mc264DfNode = df_empty_node(MC264_DF_SLICE)
+        nd_slice.sub = MC264_AXIS_Y
+        nd_slice.a = n_mul
+        nd_slice.i0 = 0i32
+        let n_slice: u32 = df_push(mut b, nd_slice)
+
+        if !b.has_end_islands {
+            b.end_islands = mc264_end_island_simplex(b.seed)
+            b.has_end_islands = true
+        }
+        let n_outer: u32 = df_push(mut b, df_empty_node(MC264_DF_END_ISLANDS))
+
+        let nd_max: Mc264DfNode = df_empty_node(MC264_DF_MAX)
+        nd_max.a = n_slice
+        nd_max.b = n_outer
+        return df_push(mut b, nd_max)
+    }
+    if ref_id == "minecraft:end/sloped_cheese" {
+        let lhs: u32 = df_compile_builtin_ref(mut b, "minecraft:end/islands")
+        let rhs: u32 = df_compile_builtin_ref(mut b, "minecraft:end/base_3d_noise")
+        let nd: Mc264DfNode = df_empty_node(MC264_DF_ADD)
+        nd.a = lhs
+        nd.b = rhs
+        return df_push(mut b, nd)
+    }
+    df_fail(mut b, "unsupported density_function reference: ${ref_id}")
+}
+
+priv fn df_parse_upscale_axis(doc: JsonDoc, obj_idx: u32, key: str) -> Option<(u32, u8)> {
+    let .Some(ax_idx) = doc.obj_get(obj_idx, key) else { return .Some((1u32, MC264_UPSCALE_NEAREST)) }
+    let .Some(cs_idx) = doc.obj_get(ax_idx, "cell_size") else { return .None }
+    let .Some(cs_i) = doc.as_i32(cs_idx) else { return .None }
+    if cs_i <= 0i32 || cs_i > 64i32 { return .None }
+    let mode_u8: u8 = if doc.obj_get(ax_idx, "mode") is .Some(m_idx) {
+        let .Some(ms) = doc.as_str(m_idx) else { return .None }
+        if ms == "interpolate_linear" {
+            MC264_UPSCALE_LINEAR
+        } else if ms == "nearest_neighbor" {
+            MC264_UPSCALE_NEAREST
+        } else {
+            return .None
+        }
+    } else {
+        MC264_UPSCALE_LINEAR
+    }
+    .Some((cs_i.to_u32(), mode_u8))
+}
+
+priv fn opt_or_u32(a: Option<u32>, b: Option<u32>) -> Option<u32> {
+    if a is .Some(v) { return .Some(v) }
+    b
+}
+
+priv fn df_compile_json(doc: JsonDoc, idx: u32, mut b: DfBuilder) -> u32 {
+    if !b.ok { return 0u32 }
+    let k: u8 = doc.kind(idx)
+    if k == JSON_NUM {
+        let nd: Mc264DfNode = df_empty_node(MC264_DF_CONST)
+        nd.f0 = (doc.as_f64(idx) ?? 0.0f64).to_f32()
+        return df_push(mut b, nd)
+    }
+    if k == JSON_STR {
+        let ref_s: str = doc.as_str(idx) ?? ""
+        return df_compile_builtin_ref(mut b, ref_s)
+    }
+    if k != JSON_OBJ {
+        return df_fail(mut b, "density_function node must be number, string, or object")
+    }
+    let .Some(t_idx) = doc.obj_get(idx, "type") else {
+        return df_fail(mut b, "density_function object missing 'type'")
+    }
+    let .Some(ty) = doc.as_str(t_idx) else {
+        return df_fail(mut b, "density_function 'type' is not a string")
+    }
+
+    if ty == "minecraft:constant" {
+        let .Some(v_idx) = doc.obj_get(idx, "argument") else { return df_fail(mut b, "constant missing argument") }
+        let nd: Mc264DfNode = df_empty_node(MC264_DF_CONST)
+        nd.f0 = (doc.as_f64(v_idx) ?? 0.0f64).to_f32()
+        return df_push(mut b, nd)
+    }
+
+    if ty == "minecraft:beardifier" {
+        b.uses_beardifier = true
+        return df_push(mut b, df_empty_node(MC264_DF_BEARDIFIER))
+    }
+
+    if ty == "minecraft:end_outer_islands" || ty == "minecraft:end_islands" {
+        if !b.has_end_islands {
+            b.end_islands = mc264_end_island_simplex(b.seed)
+            b.has_end_islands = true
+        }
+        return df_push(mut b, df_empty_node(MC264_DF_END_ISLANDS))
+    }
+
+    if ty == "minecraft:blend_density" || ty == "minecraft:cache"
+        || ty == "minecraft:cache_once" || ty == "minecraft:cache_2d"
+        || ty == "minecraft:flat_cache"
+    {
+        let inp_opt: Option<u32> = opt_or_u32(doc.obj_get(idx, "input"), doc.obj_get(idx, "argument"))
+        let .Some(inp) = inp_opt else { return df_fail(mut b, "wrapper DF missing input") }
+        return df_compile_json(doc, inp, mut b)
+    }
+
+    // Binary ops (`left`/`right` in 26.4.1, or `argument1`/`argument2`)
+    if ty == "minecraft:add" || ty == "minecraft:sub" || ty == "minecraft:mul"
+        || ty == "minecraft:div" || ty == "minecraft:min" || ty == "minecraft:max"
+    {
+        let .Some(l_idx) = opt_or_u32(doc.obj_get(idx, "left"), doc.obj_get(idx, "argument1")) else {
+            return df_fail(mut b, "binary DF missing left")
+        }
+        let .Some(r_idx) = opt_or_u32(doc.obj_get(idx, "right"), doc.obj_get(idx, "argument2")) else {
+            return df_fail(mut b, "binary DF missing right")
+        }
+        let la: u32 = df_compile_json(doc, l_idx, mut b)
+        let rb: u32 = df_compile_json(doc, r_idx, mut b)
+        let op: u8 = if ty == "minecraft:add" { MC264_DF_ADD }
+            else if ty == "minecraft:sub" { MC264_DF_SUB }
+            else if ty == "minecraft:mul" { MC264_DF_MUL }
+            else if ty == "minecraft:div" { MC264_DF_DIV }
+            else if ty == "minecraft:min" { MC264_DF_MIN }
+            else { MC264_DF_MAX }
+        let nd: Mc264DfNode = df_empty_node(op)
+        nd.a = la
+        nd.b = rb
+        return df_push(mut b, nd)
+    }
+
+    // Unary ops
+    if ty == "minecraft:abs" || ty == "minecraft:square" || ty == "minecraft:cube"
+        || ty == "minecraft:sqrt" || ty == "minecraft:half_negative"
+        || ty == "minecraft:quarter_negative" || ty == "minecraft:negate"
+        || ty == "minecraft:squeeze"
+    {
+        let .Some(inp) = opt_or_u32(doc.obj_get(idx, "input"), doc.obj_get(idx, "argument")) else {
+            return df_fail(mut b, "unary DF missing input")
+        }
+        let a: u32 = df_compile_json(doc, inp, mut b)
+        let op: u8 = if ty == "minecraft:abs" { MC264_DF_ABS }
+            else if ty == "minecraft:square" { MC264_DF_SQUARE }
+            else if ty == "minecraft:cube" { MC264_DF_CUBE }
+            else if ty == "minecraft:sqrt" { MC264_DF_SQRT }
+            else if ty == "minecraft:half_negative" { MC264_DF_HALF_NEG }
+            else if ty == "minecraft:quarter_negative" { MC264_DF_QUARTER_NEG }
+            else if ty == "minecraft:negate" { MC264_DF_NEGATE }
+            else { MC264_DF_SQUEEZE }
+        let nd: Mc264DfNode = df_empty_node(op)
+        nd.a = a
+        return df_push(mut b, nd)
+    }
+
+    if ty == "minecraft:clamp" {
+        let .Some(inp) = doc.obj_get(idx, "input") else { return df_fail(mut b, "clamp missing input") }
+        let .Some(mn) = doc.obj_get(idx, "min") else { return df_fail(mut b, "clamp missing min") }
+        let .Some(mx) = doc.obj_get(idx, "max") else { return df_fail(mut b, "clamp missing max") }
+        let a: u32 = df_compile_json(doc, inp, mut b)
+        let nd: Mc264DfNode = df_empty_node(MC264_DF_CLAMP)
+        nd.a = a
+        nd.f0 = (doc.as_f64(mn) ?? 0.0f64).to_f32()
+        nd.f1 = (doc.as_f64(mx) ?? 0.0f64).to_f32()
+        return df_push(mut b, nd)
+    }
+
+    if ty == "minecraft:lerp" {
+        let .Some(al) = doc.obj_get(idx, "alpha") else { return df_fail(mut b, "lerp missing alpha") }
+        let .Some(fi) = doc.obj_get(idx, "first") else { return df_fail(mut b, "lerp missing first") }
+        let .Some(se) = doc.obj_get(idx, "second") else { return df_fail(mut b, "lerp missing second") }
+        let ca: u32 = df_compile_json(doc, al, mut b)
+        let cb: u32 = df_compile_json(doc, fi, mut b)
+        let cc: u32 = df_compile_json(doc, se, mut b)
+        let nd: Mc264DfNode = df_empty_node(MC264_DF_LERP)
+        nd.a = ca
+        nd.b = cb
+        nd.c = cc
+        return df_push(mut b, nd)
+    }
+
+    if ty == "minecraft:gradient" {
+        let ax_s: str = if doc.obj_get(idx, "axis") is .Some(ax_i) { doc.as_str(ax_i) ?? "y" } else { "y" }
+        let ax: u8 = if ax_s == "x" { MC264_AXIS_X } else if ax_s == "z" { MC264_AXIS_Z } else { MC264_AXIS_Y }
+        let .Some(fc_idx) = doc.obj_get(idx, "from_coordinate") else { return df_fail(mut b, "gradient missing from_coordinate") }
+        let .Some(tc_idx) = doc.obj_get(idx, "to_coordinate") else { return df_fail(mut b, "gradient missing to_coordinate") }
+        let .Some(fc) = df_resolve_vertical_anchor(doc, fc_idx, b.min_y, b.height) else { return df_fail(mut b, "gradient bad from_coordinate") }
+        let .Some(tc) = df_resolve_vertical_anchor(doc, tc_idx, b.min_y, b.height) else { return df_fail(mut b, "gradient bad to_coordinate") }
+        let .Some(fv_idx) = doc.obj_get(idx, "from_value") else { return df_fail(mut b, "gradient missing from_value") }
+        let .Some(tv_idx) = doc.obj_get(idx, "to_value") else { return df_fail(mut b, "gradient missing to_value") }
+        // Optional tiling mode (default is clamp; fail closed on non-clamp tiling).
+        if doc.obj_get(idx, "tiling") is .Some(ti) {
+            let ts: str = doc.as_str(ti) ?? ""
+            if ts != "clamp" && ts != "" {
+                return df_fail(mut b, "gradient unsupported tiling: ${ts}")
+            }
+        }
+        let nd: Mc264DfNode = df_empty_node(MC264_DF_GRADIENT)
+        nd.sub = ax
+        let to_c: i32 = if tc == fc { fc + 1i32 } else { tc }
+        let fv: f32 = (doc.as_f64(fv_idx) ?? 0.0f64).to_f32()
+        let tv: f32 = (doc.as_f64(tv_idx) ?? 0.0f64).to_f32()
+        nd.i0 = fc
+        nd.i1 = to_c
+        nd.f0 = fv
+        nd.f1 = tv
+        nd.f2 = (tv - fv) / (to_c - fc).to_f32()
+        return df_push(mut b, nd)
+    }
+
+    if ty == "minecraft:slice" {
+        let ax_s: str = if doc.obj_get(idx, "axis") is .Some(ax_i) { doc.as_str(ax_i) ?? "y" } else { "y" }
+        let ax: u8 = if ax_s == "x" { MC264_AXIS_X } else if ax_s == "z" { MC264_AXIS_Z } else { MC264_AXIS_Y }
+        let .Some(c_idx) = doc.obj_get(idx, "coordinate") else { return df_fail(mut b, "slice missing coordinate") }
+        let .Some(coord) = doc.as_i32(c_idx) else { return df_fail(mut b, "slice bad coordinate") }
+        let .Some(inp) = doc.obj_get(idx, "input") else { return df_fail(mut b, "slice missing input") }
+        let a: u32 = df_compile_json(doc, inp, mut b)
+        let nd: Mc264DfNode = df_empty_node(MC264_DF_SLICE)
+        nd.sub = ax
+        nd.a = a
+        nd.i0 = coord
+        return df_push(mut b, nd)
+    }
+
+    if ty == "minecraft:distance_to_point" {
+        let ms: str = if doc.obj_get(idx, "metric") is .Some(m_i) { doc.as_str(m_i) ?? "euclidean" } else { "euclidean" }
+        let met: u8 = if ms == "euclidean" { MC264_METRIC_EUCLIDEAN }
+            else if ms == "manhattan" { MC264_METRIC_MANHATTAN }
+            else if ms == "chebyshev" { MC264_METRIC_CHEBYSHEV }
+            else { return df_fail(mut b, "distance_to_point unsupported metric: ${ms}") }
+        let .Some(pt_idx) = doc.obj_get(idx, "point") else { return df_fail(mut b, "distance_to_point missing point") }
+        if doc.arr_len(pt_idx) != 3u32 { return df_fail(mut b, "distance_to_point point must have 3 elements") }
+        let px: f32 = (doc.as_f64(doc.arr_get(pt_idx, 0u32) ?? 0u32) ?? 0.0f64).to_f32()
+        let py: f32 = (doc.as_f64(doc.arr_get(pt_idx, 1u32) ?? 0u32) ?? 0.0f64).to_f32()
+        let pz: f32 = (doc.as_f64(doc.arr_get(pt_idx, 2u32) ?? 0u32) ?? 0.0f64).to_f32()
+        let nd: Mc264DfNode = df_empty_node(MC264_DF_DIST_TO_POINT)
+        nd.sub = met
+        nd.f0 = px
+        nd.f1 = py
+        nd.f2 = pz
+        return df_push(mut b, nd)
+    }
+
+    if ty == "minecraft:old_blended_noise" {
+        let xz_s: f64 = doc.as_f64(doc.obj_get(idx, "xz_scale") ?? 0u32) ?? 0.25f64
+        let y_s: f64 = doc.as_f64(doc.obj_get(idx, "y_scale") ?? 0u32) ?? 0.25f64
+        let xz_f: f64 = doc.as_f64(doc.obj_get(idx, "xz_factor") ?? 0u32) ?? 80.0f64
+        let y_f: f64 = doc.as_f64(doc.obj_get(idx, "y_factor") ?? 0u32) ?? 160.0f64
+        let sm: f64 = doc.as_f64(doc.obj_get(idx, "smear_scale_multiplier") ?? 0u32) ?? 4.0f64
+        let rng: McRng = df_make_blended_rng(b)
+        let bn: McBlendedNoise = McBlendedNoise.new(mut rng, xz_s, y_s, xz_f, y_f, sm)
+        let bidx: u32 = b.blended.len().to_u32()
+        b.blended.push(move bn)
+        let nd: Mc264DfNode = df_empty_node(MC264_DF_BLENDED_NOISE)
+        nd.a = bidx
+        return df_push(mut b, nd)
+    }
+
+    if ty == "minecraft:upscale" {
+        let .Some(inp) = doc.obj_get(idx, "input") else { return df_fail(mut b, "upscale missing input") }
+        let .Some((cx, mx)) = df_parse_upscale_axis(doc, idx, "x") else { return df_fail(mut b, "upscale bad x") }
+        let .Some((cy, my)) = df_parse_upscale_axis(doc, idx, "y") else { return df_fail(mut b, "upscale bad y") }
+        let .Some((cz, mz)) = df_parse_upscale_axis(doc, idx, "z") else { return df_fail(mut b, "upscale bad z") }
+        let a: u32 = df_compile_json(doc, inp, mut b)
+        let nd: Mc264DfNode = df_empty_node(MC264_DF_UPSCALE)
+        nd.a = a
+        nd.b = cx
+        nd.c = cy
+        nd.d = cz
+        nd.sub = mx | (my << 2u8) | (mz << 4u8)
+        return df_push(mut b, nd)
+    }
+
+    df_fail(mut b, "unsupported density_function type: ${ty}")
+}
+
+// ============================================================================
+// MaterialRule JSON compiler
+// ============================================================================
+
+priv struct MatBuilder {
+    pub min_y: i32
+    pub height: i32
+    pub rules: Vec<Mc264MatRuleNode>
+    pub seq_items: Vec<u32>
+    pub conds: Vec<Mc264MatCondNode>
+    pub rng_names: Vec<str>
+    pub block_names: Vec<str>
+    pub err: str
+    pub ok: bool
+}
+
+priv fn mat_fail(mut m: MatBuilder, msg: str) -> u32 {
+    if m.ok {
+        m.ok = false
+        m.err = msg.clone()
+    }
+    0u32
+}
+
+priv fn mat_intern_block(mut m: MatBuilder, name: str) -> u32 {
+    let i: u64 = 0u64
+    while i < m.block_names.len() {
+        if m.block_names[i] == name { return i.to_u32() }
+        i += 1u64
+    }
+    let idx: u32 = m.block_names.len().to_u32()
+    m.block_names.push(name.clone())
+    idx
+}
+
+priv fn mat_intern_rng(mut m: MatBuilder, name: str) -> u32 {
+    let i: u64 = 0u64
+    while i < m.rng_names.len() {
+        if m.rng_names[i] == name { return i.to_u32() }
+        i += 1u64
+    }
+    let idx: u32 = m.rng_names.len().to_u32()
+    m.rng_names.push(name.clone())
+    idx
+}
+
+priv fn mat_compile_cond(doc: JsonDoc, idx: u32, mut m: MatBuilder) -> u32 {
+    if !m.ok { return 0u32 }
+    if doc.kind(idx) != JSON_OBJ { return mat_fail(mut m, "material condition must be object") }
+    let .Some(t_idx) = doc.obj_get(idx, "type") else { return mat_fail(mut m, "material condition missing type") }
+    let .Some(ty) = doc.as_str(t_idx) else { return mat_fail(mut m, "material condition type not string") }
+
+    if ty == "minecraft:y_above" {
+        let .Some(an_idx) = doc.obj_get(idx, "anchor") else { return mat_fail(mut m, "y_above missing anchor") }
+        let .Some(y_val) = df_resolve_vertical_anchor(doc, an_idx, m.min_y, m.height) else {
+            return mat_fail(mut m, "y_above bad anchor")
+        }
+        let sdm: i32 = if doc.obj_get(idx, "surface_depth_multiplier") is .Some(v) { doc.as_i32(v) ?? 0i32 } else { 0i32 }
+        let add_sd: u8 = if doc.obj_get(idx, "add_stone_depth") is .Some(v) && (doc.as_bool(v) ?? false) { 1u8 } else { 0u8 }
+        if sdm != 0i32 || add_sd != 0u8 {
+            return mat_fail(mut m, "y_above with surface_depth_multiplier not yet supported")
+        }
+        let cidx: u32 = m.conds.len().to_u32()
+        m.conds.push(Mc264MatCondNode { op: MC264_MC_Y_ABOVE, flag: add_sd, i0: y_val, i1: sdm, u0: 0u32 })
+        return cidx
+    }
+
+    if ty == "minecraft:vertical_gradient" {
+        let .Some(rn_idx) = doc.obj_get(idx, "random_name") else { return mat_fail(mut m, "vertical_gradient missing random_name") }
+        let .Some(rn) = doc.as_str(rn_idx) else { return mat_fail(mut m, "vertical_gradient bad random_name") }
+        let .Some(t_a) = doc.obj_get(idx, "true_at_and_below") else { return mat_fail(mut m, "vertical_gradient missing true_at_and_below") }
+        let .Some(f_a) = doc.obj_get(idx, "false_at_and_above") else { return mat_fail(mut m, "vertical_gradient missing false_at_and_above") }
+        let .Some(ty_v) = df_resolve_vertical_anchor(doc, t_a, m.min_y, m.height) else { return mat_fail(mut m, "vertical_gradient bad true anchor") }
+        let .Some(fy_v) = df_resolve_vertical_anchor(doc, f_a, m.min_y, m.height) else { return mat_fail(mut m, "vertical_gradient bad false anchor") }
+        let ridx: u32 = mat_intern_rng(mut m, rn)
+        let cidx: u32 = m.conds.len().to_u32()
+        m.conds.push(Mc264MatCondNode { op: MC264_MC_VERT_GRAD, flag: 0u8, i0: ty_v, i1: fy_v, u0: ridx })
+        return cidx
+    }
+
+    if ty == "minecraft:not" {
+        let .Some(inv) = doc.obj_get(idx, "invert") else { return mat_fail(mut m, "not condition missing invert") }
+        let child: u32 = mat_compile_cond(doc, inv, mut m)
+        let cidx: u32 = m.conds.len().to_u32()
+        m.conds.push(Mc264MatCondNode { op: MC264_MC_NOT, flag: 0u8, i0: 0i32, i1: 0i32, u0: child })
+        return cidx
+    }
+
+    mat_fail(mut m, "unsupported material condition: ${ty}")
+}
+
+priv fn mat_extract_block_name(doc: JsonDoc, idx: u32) -> Option<str> {
+    if doc.kind(idx) == JSON_STR {
+        return doc.as_str(idx)
+    }
+    if doc.kind(idx) == JSON_OBJ {
+        if doc.obj_get(idx, "Properties") is .Some(p_idx) {
+            if doc.kind(p_idx) == JSON_OBJ && doc.nodes[p_idx.to_u64()].len > 0u32 {
+                return .None
+            }
+        }
+        if doc.obj_get(idx, "Name") is .Some(n_idx) {
+            return doc.as_str(n_idx)
+        }
+    }
+    .None
+}
+
+priv fn mat_compile_rule(doc: JsonDoc, idx: u32, mut m: MatBuilder) -> u32 {
+    if !m.ok { return 0u32 }
+    if doc.kind(idx) == JSON_STR {
+        let ref_s: str = doc.as_str(idx) ?? ""
+        if ref_s == "minecraft:end" {
+            let bidx: u32 = mat_intern_block(mut m, "minecraft:end_stone")
+            let ridx: u32 = m.rules.len().to_u32()
+            m.rules.push(Mc264MatRuleNode { op: MC264_MR_BLOCK, a: bidx, b: 0u32 })
+            return ridx
+        }
+        if ref_s == "minecraft:bedrock_floor" {
+            let r_rng: u32 = mat_intern_rng(mut m, "minecraft:bedrock_floor")
+            let cidx: u32 = m.conds.len().to_u32()
+            m.conds.push(Mc264MatCondNode {
+                op: MC264_MC_VERT_GRAD,
+                flag: 0u8,
+                i0: m.min_y,
+                i1: m.min_y + 5i32,
+                u0: r_rng,
+            })
+            let bidx: u32 = mat_intern_block(mut m, "minecraft:bedrock")
+            let brule: u32 = m.rules.len().to_u32()
+            m.rules.push(Mc264MatRuleNode { op: MC264_MR_BLOCK, a: bidx, b: 0u32 })
+            let ridx: u32 = m.rules.len().to_u32()
+            m.rules.push(Mc264MatRuleNode { op: MC264_MR_CONDITION, a: cidx, b: brule })
+            return ridx
+        }
+        return mat_fail(mut m, "unsupported material_rule reference: ${ref_s}")
+    }
+    if doc.kind(idx) != JSON_OBJ { return mat_fail(mut m, "material_rule must be string or object") }
+    let .Some(t_idx) = doc.obj_get(idx, "type") else { return mat_fail(mut m, "material_rule missing type") }
+    let .Some(ty) = doc.as_str(t_idx) else { return mat_fail(mut m, "material_rule type not string") }
+
+    if ty == "minecraft:block" {
+        let .Some(rs_idx) = doc.obj_get(idx, "result_state") else { return mat_fail(mut m, "block rule missing result_state") }
+        let .Some(bname) = mat_extract_block_name(doc, rs_idx) else { return mat_fail(mut m, "block rule bad result_state") }
+        let bidx: u32 = mat_intern_block(mut m, bname)
+        let ridx: u32 = m.rules.len().to_u32()
+        m.rules.push(Mc264MatRuleNode { op: MC264_MR_BLOCK, a: bidx, b: 0u32 })
+        return ridx
+    }
+
+    if ty == "minecraft:sequence" {
+        let .Some(arr_idx) = doc.obj_get(idx, "sequence") else { return mat_fail(mut m, "sequence rule missing sequence") }
+        let count: u32 = doc.arr_len(arr_idx)
+        let children: Vec<u32> = Vec.with_capacity<u32>(count.to_u64())
+        let i: u32 = 0u32
+        while i < count && m.ok {
+            let .Some(e_idx) = doc.arr_get(arr_idx, i) else { return mat_fail(mut m, "sequence elem OOB") }
+            children.push(mat_compile_rule(doc, e_idx, mut m))
+            i += 1u32
+        }
+        let start: u32 = m.seq_items.len().to_u32()
+        let j: u64 = 0u64
+        while j < children.len() {
+            m.seq_items.push(children[j])
+            j += 1u64
+        }
+        let ridx: u32 = m.rules.len().to_u32()
+        m.rules.push(Mc264MatRuleNode { op: MC264_MR_SEQUENCE, a: start, b: count })
+        return ridx
+    }
+
+    if ty == "minecraft:condition" {
+        let .Some(if_idx) = doc.obj_get(idx, "if_true") else { return mat_fail(mut m, "condition rule missing if_true") }
+        let .Some(th_idx) = doc.obj_get(idx, "then_run") else { return mat_fail(mut m, "condition rule missing then_run") }
+        let cidx: u32 = mat_compile_cond(doc, if_idx, mut m)
+        let then_r: u32 = mat_compile_rule(doc, th_idx, mut m)
+        let ridx: u32 = m.rules.len().to_u32()
+        m.rules.push(Mc264MatRuleNode { op: MC264_MR_CONDITION, a: cidx, b: then_r })
+        return ridx
+    }
+
+    mat_fail(mut m, "unsupported material_rule type: ${ty}")
+}
+
+/// Checks if a `DensityFunction` tree is a canonical top-level `upscale` (optionally wrapped in
+/// `squeeze` and/or `add(..., beardifier)`). Returns `(ok, inner_node, has_squeeze, cx, cy, cz, mx, my, mz)`.
+priv fn detect_fast_upscale(nodes: [Mc264DfNode], root: u32) -> (bool, u32, bool, u32, u32, u32, u8, u8, u8) {
+    let cur: u32 = root
+    // Unwrap `add(lhs, beardifier)` or `add(beardifier, rhs)`
+    if nodes[cur.to_u64()].op == MC264_DF_ADD {
+        let la: u32 = nodes[cur.to_u64()].a
+        let rb: u32 = nodes[cur.to_u64()].b
+        if nodes[rb.to_u64()].op == MC264_DF_BEARDIFIER {
+            cur = la
+        } else if nodes[la.to_u64()].op == MC264_DF_BEARDIFIER {
+            cur = rb
+        }
+    }
+    let has_sq: bool = false
+    if nodes[cur.to_u64()].op == MC264_DF_SQUEEZE {
+        has_sq = true
+        cur = nodes[cur.to_u64()].a
+    }
+    if nodes[cur.to_u64()].op == MC264_DF_UPSCALE {
+        let u: Mc264DfNode = nodes[cur.to_u64()]
+        let mx: u8 = u.sub & 3u8
+        let my: u8 = (u.sub >> 2u8) & 3u8
+        let mz: u8 = (u.sub >> 4u8) & 3u8
+        if u.b > 0u32 && u.c > 0u32 && u.d > 0u32 && (16u32 % u.b) == 0u32 && (16u32 % u.d) == 0u32 {
+            return (true, u.a, has_sq, u.b, u.c, u.d, mx, my, mz)
+        }
+    }
+    (false, root, false, 1u32, 1u32, 1u32, 0u8, 0u8, 0u8)
+}
+
+/// Compiles live `NoiseGeneratorSettings` + `MaterialRule` JSON bytes (as returned by Marrow v0.3.17
+/// `Data.dimension_worldgen_json`) into a `Mc264CompiledDim`.
+///
+/// Fails closed (`.Unsupported(reason)`) on any unsupported node, present `aquifers`, or syntax error.
+/// After receiving `.Ok(dim)`, the caller must resolve `dim.block_names` into `dim.block_ids`
+/// (and `dim.default_fluid_state` / `dim.air_state`) using `WorldRead.block_state_id`.
+pub fn compile_mc264_dimension(
+    seed: u64,
+    noise_settings_json: [u8],
+    material_rule_json: [u8],
+) -> Mc264CompileResult {
+    let .Some(ns_doc) = JsonDoc.parse(noise_settings_json) else {
+        return .Unsupported("invalid NoiseGeneratorSettings JSON")
+    }
+    let root_o: u32 = ns_doc.root
+    if ns_doc.kind(root_o) != JSON_OBJ {
+        return .Unsupported("NoiseGeneratorSettings root is not an object")
+    }
+
+    // Fail closed when aquifers are enabled (not yet implemented bit-for-bit).
+    if ns_doc.obj_get(root_o, "aquifers") is .Some(aq_idx) {
+        if ns_doc.kind(aq_idx) != JSON_NULL {
+            return .Unsupported("dimension uses NoiseBasedAquifer (fail-closed to vanilla)")
+        }
+    }
+
+    let .Some(noise_obj) = ns_doc.obj_get(root_o, "noise") else {
+        return .Unsupported("NoiseGeneratorSettings missing 'noise'")
+    }
+    let .Some(min_y) = ns_doc.as_i32(ns_doc.obj_get(noise_obj, "min_y") ?? 0u32) else {
+        return .Unsupported("NoiseGeneratorSettings missing noise.min_y")
+    }
+    let .Some(height) = ns_doc.as_i32(ns_doc.obj_get(noise_obj, "height") ?? 0u32) else {
+        return .Unsupported("NoiseGeneratorSettings missing noise.height")
+    }
+    if height < 16i32 || height > 512i32 || (height % 16i32) != 0i32 || (min_y % 16i32) != 0i32 {
+        return .Unsupported("unsupported vertical noise bounds")
+    }
+
+    let sea_level: i32 = if ns_doc.obj_get(root_o, "sea_level") is .Some(sl_i) {
+        ns_doc.as_i32(sl_i) ?? 0i32
+    } else {
+        0i32
+    }
+    let legacy_random: bool = if ns_doc.obj_get(root_o, "legacy_random_source") is .Some(lr_i) {
+        ns_doc.as_bool(lr_i) ?? false
+    } else {
+        false
+    }
+    let default_fluid_name: str = if ns_doc.obj_get(root_o, "default_fluid") is .Some(df_i) {
+        mat_extract_block_name(ns_doc, df_i) ?? "minecraft:air"
+    } else {
+        "minecraft:air"
+    }
+
+    let .Some(router_obj) = ns_doc.obj_get(root_o, "noise_router") else {
+        return .Unsupported("NoiseGeneratorSettings missing 'noise_router'")
+    }
+    let .Some(fd_idx) = ns_doc.obj_get(router_obj, "final_density") else {
+        return .Unsupported("noise_router missing 'final_density'")
+    }
+
+    let dummy_simplex: McSimplexNoise = McSimplexNoise {
+        perms: [0u8; 256], offset_x: 0.0f64, offset_y: 0.0f64, offset_z: 0.0f64,
+    }
+    let dfb: DfBuilder = DfBuilder {
+        seed: seed,
+        min_y: min_y,
+        height: height,
+        legacy_random: legacy_random,
+        uses_beardifier: false,
+        has_end_islands: false,
+        end_islands: move dummy_simplex,
+        nodes: Vec.with_capacity<Mc264DfNode>(32u64),
+        blended: Vec.new<McBlendedNoise>(),
+        err: "",
+        ok: true,
+    }
+    let root_df: u32 = df_compile_json(ns_doc, fd_idx, mut dfb)
+    if !dfb.ok {
+        return .Unsupported(dfb.err.clone())
+    }
+
+    // Compile MaterialRule JSON (prefer dedicated DIM_WG_JSON_MATERIAL_RULE, else fall back to settings.material_rule).
+    let mb: MatBuilder = MatBuilder {
+        min_y: min_y,
+        height: height,
+        rules: Vec.with_capacity<Mc264MatRuleNode>(16u64),
+        seq_items: Vec.new<u32>(),
+        conds: Vec.new<Mc264MatCondNode>(),
+        rng_names: Vec.new<str>(),
+        block_names: Vec.new<str>(),
+        err: "",
+        ok: true,
+    }
+    let mat_root: u32 = if material_rule_json.len() > 0u64 {
+        let .Some(mr_doc) = JsonDoc.parse(material_rule_json) else {
+            return .Unsupported("invalid MaterialRule JSON")
+        }
+        mat_compile_rule(mr_doc, mr_doc.root, mut mb)
+    } else if ns_doc.obj_get(root_o, "material_rule") is .Some(mr_ref) {
+        mat_compile_rule(ns_doc, mr_ref, mut mb)
+    } else {
+        return .Unsupported("missing material_rule")
+    }
+    if !mb.ok {
+        return .Unsupported(mb.err.clone())
+    }
+
+    let block_ids: Vec<u32> = Vec.filled<u32>(mb.block_names.len(), 0u32)
+    let (fast_up, fast_in, fast_sq, fcx, fcy, fcz, fmx, fmy, fmz): (bool, u32, bool, u32, u32, u32, u8, u8, u8) =
+        detect_fast_upscale(dfb.nodes.view_of(), root_df)
+    let fast_ok: bool = fast_up && (height.to_u32() % fcy) == 0u32 && (min_y % fcy.to_i32()) == 0i32
+
+    .Ok(Mc264CompiledDim {
+        seed: seed,
+        min_y: min_y,
+        height: height,
+        sea_level: sea_level,
+        legacy_random: legacy_random,
+        uses_beardifier: dfb.uses_beardifier,
+        default_fluid_name: move default_fluid_name,
+        default_fluid_state: 0u32,
+        air_state: 0u32,
+        root_df: root_df,
+        fast_upscale: fast_ok,
+        fast_upscale_inner: fast_in,
+        fast_upscale_squeeze: fast_sq,
+        fast_cell_x: fcx,
+        fast_cell_y: fcy,
+        fast_cell_z: fcz,
+        fast_mode_x: fmx,
+        fast_mode_y: fmy,
+        fast_mode_z: fmz,
+        df_nodes: move dfb.nodes,
+        blended_noises: move dfb.blended,
+        has_end_islands: dfb.has_end_islands,
+        end_islands: move dfb.end_islands,
+        mat_root: mat_root,
+        mat_rules: move mb.rules,
+        mat_seq_items: move mb.seq_items,
+        mat_conds: move mb.conds,
+        mat_rng_names: move mb.rng_names,
+        block_names: move mb.block_names,
+        block_ids: move block_ids,
+        legacy_pos_rng: LegacyPositionalRng.from_world_seed(seed),
+        xoro_pos_rng: XoroshiroPositionalRng.from_world_seed(seed),
+    })
+}
+
+// ============================================================================
+// Exact FP32 DensityFunction & MaterialRule Evaluation + Cell Upscaling
+// ============================================================================
+
+@inline(always)
+priv fn mc264_squeeze_f32(x: f32) -> f32 {
+    let c: f32 = if x < -1.0f32 { -1.0f32 } else if x > 1.0f32 { 1.0f32 } else { x }
+    c / 2.0f32 - (c * c * c) / 24.0f32
+}
+
+@inline(always)
+priv fn mc264_floor_div(a: i32, b: i32) -> i32 {
+    let q: i32 = a / b
+    let r: i32 = a % b
+    if r != 0i32 && ((a ^ b) < 0i32) { q - 1i32 } else { q }
+}
+
+/// Returns `true` when `biome_id` is a vanilla 26.4.1 biome guaranteed to have zero carvers.
+pub fn mc264_biome_is_carver_free(biome_id: str) -> bool {
+    biome_id == "minecraft:the_end"
+        || biome_id == "minecraft:end_highlands"
+        || biome_id == "minecraft:end_midlands"
+        || biome_id == "minecraft:end_barrens"
+        || biome_id == "minecraft:small_end_islands"
+        || biome_id == "minecraft:the_void"
+}
+
+/// Checks a live `Data.dimension_worldgen_json(..., DIM_WG_JSON_BIOME_SOURCE)` payload
+/// and returns `true` ONLY when every biome it can produce is guaranteed carver-free.
+/// Fail-closed (`false`) on unknown biome sources, carved biomes, or malformed JSON.
+pub fn mc264_biome_source_is_carver_free(biome_source_json: [u8]) -> bool {
+    let .Some(doc) = JsonDoc.parse(biome_source_json) else { return false }
+    let root: u32 = doc.root
+    if doc.kind(root) != JSON_OBJ { return false }
+    let .Some(t_idx) = doc.obj_get(root, "type") else { return false }
+    let .Some(ty) = doc.as_str(t_idx) else { return false }
+    if ty == "minecraft:the_end" {
+        return true
+    }
+    if ty == "minecraft:fixed" {
+        let .Some(b_idx) = doc.obj_get(root, "biome") else { return false }
+        let .Some(bid) = doc.as_str(b_idx) else { return false }
+        return mc264_biome_is_carver_free(bid)
+    }
+    if ty == "minecraft:checkerboard" {
+        let .Some(arr_idx) = doc.obj_get(root, "biomes") else { return false }
+        if doc.kind(arr_idx) != JSON_ARR { return false }
+        let n: u32 = doc.arr_len(arr_idx)
+        if n == 0u32 { return false }
+        let i: u32 = 0u32
+        while i < n {
+            let .Some(el) = doc.arr_get(arr_idx, i) else { return false }
+            let .Some(bid) = doc.as_str(el) else { return false }
+            if !mc264_biome_is_carver_free(bid) { return false }
+            i += 1u32
+        }
+        return true
+    }
+    false
+}
+
+/// Evaluates compiled DF node `idx` at integer block coordinates `(bx, by, bz)`.
+pub fn mc264_eval_df(dim: Mc264CompiledDim, idx: u32, bx: i32, by: i32, bz: i32) -> f32 {
+    mc264_eval_df_col(dim, idx, bx, by, bz, false, 0.0f32, false, 0.0f32)
+}
+
+/// Conservative `[lo, hi]` interval bound for compiled DF node `idx` at `(bx, by, bz)` without
+/// evaluating `BlendedNoise` (bounded strictly within `[-2.0, +2.0]`). Used to prove void cells
+/// and prune unused `BlendedNoise` samples with 100% mathematical bit-exactness.
+priv fn mc264_eval_df_bounds(
+    dim: Mc264CompiledDim,
+    idx: u32,
+    bx: i32,
+    by: i32,
+    bz: i32,
+    has_ei: bool,
+    ei_val: f32,
+) -> (f32, f32) {
+    let nd: Mc264DfNode = dim.df_nodes[idx.to_u64()]
+    let op: u8 = nd.op
+    if op == MC264_DF_CONST { return (nd.f0, nd.f0) }
+    if op == MC264_DF_BEARDIFIER { return (0.0f32, 0.0f32) }
+    if op == MC264_DF_END_ISLANDS {
+        let v: f32 = if has_ei { ei_val } else { mc264_end_outer_islands(dim.end_islands, bx, bz) }
+        return (v, v)
+    }
+    if op == MC264_DF_BLENDED_NOISE {
+        let b: f32 = dim.blended_noises[nd.a.to_u64()].max_abs
+        return (-b, b)
+    }
+    if op == MC264_DF_GRADIENT {
+        let coord: i32 = if nd.sub == MC264_AXIS_X { bx } else if nd.sub == MC264_AXIS_Z { bz } else { by }
+        let lo_c: i32 = if nd.i0 < nd.i1 { nd.i0 } else { nd.i1 }
+        let hi_c: i32 = if nd.i0 > nd.i1 { nd.i0 } else { nd.i1 }
+        let clamped: i32 = if coord < lo_c { lo_c } else if coord > hi_c { hi_c } else { coord }
+        let v: f32 = nd.f0 + (clamped - nd.i0).to_f32() * nd.f2
+        return (v, v)
+    }
+    if op == MC264_DF_DIST_TO_POINT {
+        let v: f32 = mc264_eval_df_col(dim, idx, bx, by, bz, has_ei, ei_val, false, 0.0f32)
+        return (v, v)
+    }
+    if op == MC264_DF_SLICE {
+        if nd.sub == MC264_AXIS_X { return mc264_eval_df_bounds(dim, nd.a, nd.i0, by, bz, false, 0.0f32) }
+        if nd.sub == MC264_AXIS_Z { return mc264_eval_df_bounds(dim, nd.a, bx, by, nd.i0, false, 0.0f32) }
+        return mc264_eval_df_bounds(dim, nd.a, bx, nd.i0, bz, has_ei, ei_val)
+    }
+    if op == MC264_DF_ADD {
+        let (la, ha): (f32, f32) = mc264_eval_df_bounds(dim, nd.a, bx, by, bz, has_ei, ei_val)
+        let (lb, hb): (f32, f32) = mc264_eval_df_bounds(dim, nd.b, bx, by, bz, has_ei, ei_val)
+        return (la + lb, ha + hb)
+    }
+    if op == MC264_DF_SUB {
+        let (la, ha): (f32, f32) = mc264_eval_df_bounds(dim, nd.a, bx, by, bz, has_ei, ei_val)
+        let (lb, hb): (f32, f32) = mc264_eval_df_bounds(dim, nd.b, bx, by, bz, has_ei, ei_val)
+        return (la - hb, ha - lb)
+    }
+    if op == MC264_DF_MUL {
+        let (la, ha): (f32, f32) = mc264_eval_df_bounds(dim, nd.a, bx, by, bz, has_ei, ei_val)
+        let (lb, hb): (f32, f32) = mc264_eval_df_bounds(dim, nd.b, bx, by, bz, has_ei, ei_val)
+        let p0: f32 = la * lb
+        let p1: f32 = la * hb
+        let p2: f32 = ha * lb
+        let p3: f32 = ha * hb
+        let mn0: f32 = if p0 < p1 { p0 } else { p1 }
+        let mn1: f32 = if p2 < p3 { p2 } else { p3 }
+        let mx0: f32 = if p0 > p1 { p0 } else { p1 }
+        let mx1: f32 = if p2 > p3 { p2 } else { p3 }
+        return (if mn0 < mn1 { mn0 } else { mn1 }, if mx0 > mx1 { mx0 } else { mx1 })
+    }
+    if op == MC264_DF_MIN {
+        let (la, ha): (f32, f32) = mc264_eval_df_bounds(dim, nd.a, bx, by, bz, has_ei, ei_val)
+        let (lb, hb): (f32, f32) = mc264_eval_df_bounds(dim, nd.b, bx, by, bz, has_ei, ei_val)
+        return (if la < lb { la } else { lb }, if ha < hb { ha } else { hb })
+    }
+    if op == MC264_DF_MAX {
+        let (la, ha): (f32, f32) = mc264_eval_df_bounds(dim, nd.a, bx, by, bz, has_ei, ei_val)
+        let (lb, hb): (f32, f32) = mc264_eval_df_bounds(dim, nd.b, bx, by, bz, has_ei, ei_val)
+        return (if la > lb { la } else { lb }, if ha > hb { ha } else { hb })
+    }
+    if op == MC264_DF_CLAMP {
+        let (la, ha): (f32, f32) = mc264_eval_df_bounds(dim, nd.a, bx, by, bz, has_ei, ei_val)
+        let clo: f32 = if la < nd.f0 { nd.f0 } else if la > nd.f1 { nd.f1 } else { la }
+        let chi: f32 = if ha < nd.f0 { nd.f0 } else if ha > nd.f1 { nd.f1 } else { ha }
+        return (clo, chi)
+    }
+    if op == MC264_DF_LERP {
+        let (al_lo, al_hi): (f32, f32) = mc264_eval_df_bounds(dim, nd.a, bx, by, bz, has_ei, ei_val)
+        if al_lo == al_hi {
+            if al_lo == 0.0f32 { return mc264_eval_df_bounds(dim, nd.b, bx, by, bz, has_ei, ei_val) }
+            if al_lo == 1.0f32 { return mc264_eval_df_bounds(dim, nd.c, bx, by, bz, has_ei, ei_val) }
+            let (lf, hf): (f32, f32) = mc264_eval_df_bounds(dim, nd.b, bx, by, bz, has_ei, ei_val)
+            let (ls, hs): (f32, f32) = mc264_eval_df_bounds(dim, nd.c, bx, by, bz, has_ei, ei_val)
+            if al_lo >= 0.0f32 && al_lo <= 1.0f32 {
+                return (lf + al_lo * (ls - lf), hf + al_lo * (hs - hf))
+            }
+        }
+        return (-1e20f32, 1e20f32)
+    }
+    if op == MC264_DF_SQUEEZE {
+        let (la, ha): (f32, f32) = mc264_eval_df_bounds(dim, nd.a, bx, by, bz, has_ei, ei_val)
+        return (mc264_squeeze_f32(la), mc264_squeeze_f32(ha))
+    }
+    if op == MC264_DF_NEGATE {
+        let (la, ha): (f32, f32) = mc264_eval_df_bounds(dim, nd.a, bx, by, bz, has_ei, ei_val)
+        return (-ha, -la)
+    }
+    if op == MC264_DF_HALF_NEG {
+        let (la, ha): (f32, f32) = mc264_eval_df_bounds(dim, nd.a, bx, by, bz, has_ei, ei_val)
+        return (if la > 0.0f32 { la } else { la * 0.5f32 }, if ha > 0.0f32 { ha } else { ha * 0.5f32 })
+    }
+    if op == MC264_DF_QUARTER_NEG {
+        let (la, ha): (f32, f32) = mc264_eval_df_bounds(dim, nd.a, bx, by, bz, has_ei, ei_val)
+        return (if la > 0.0f32 { la } else { la * 0.25f32 }, if ha > 0.0f32 { ha } else { ha * 0.25f32 })
+    }
+    (-1e20f32, 1e20f32)
+}
+
+priv fn mc264_eval_df_col(
+    dim: Mc264CompiledDim,
+    idx: u32,
+    bx: i32,
+    by: i32,
+    bz: i32,
+    has_ei: bool,
+    ei_val: f32,
+    has_bn: bool,
+    bn_val: f32,
+) -> f32 {
+    let nd: Mc264DfNode = dim.df_nodes[idx.to_u64()]
+    let op: u8 = nd.op
+    if op == MC264_DF_CONST { return nd.f0 }
+    if op == MC264_DF_BEARDIFIER { return 0.0f32 }
+    if op == MC264_DF_END_ISLANDS {
+        if has_ei { return ei_val }
+        return mc264_end_outer_islands(dim.end_islands, bx, bz)
+    }
+    if op == MC264_DF_BLENDED_NOISE {
+        if has_bn && nd.a == 0u32 { return bn_val }
+        return dim.blended_noises[nd.a.to_u64()].sample(bx, by, bz)
+    }
+    if op == MC264_DF_ADD {
+        return mc264_eval_df_col(dim, nd.a, bx, by, bz, has_ei, ei_val, has_bn, bn_val)
+            + mc264_eval_df_col(dim, nd.b, bx, by, bz, has_ei, ei_val, has_bn, bn_val)
+    }
+    if op == MC264_DF_SUB {
+        return mc264_eval_df_col(dim, nd.a, bx, by, bz, has_ei, ei_val, has_bn, bn_val)
+            - mc264_eval_df_col(dim, nd.b, bx, by, bz, has_ei, ei_val, has_bn, bn_val)
+    }
+    if op == MC264_DF_MUL {
+        return mc264_eval_df_col(dim, nd.a, bx, by, bz, has_ei, ei_val, has_bn, bn_val)
+            * mc264_eval_df_col(dim, nd.b, bx, by, bz, has_ei, ei_val, has_bn, bn_val)
+    }
+    if op == MC264_DF_DIV {
+        let dv: f32 = mc264_eval_df_col(dim, nd.b, bx, by, bz, has_ei, ei_val, has_bn, bn_val)
+        if dv == 0.0f32 { return 0.0f32 }
+        return mc264_eval_df_col(dim, nd.a, bx, by, bz, has_ei, ei_val, has_bn, bn_val) / dv
+    }
+    if op == MC264_DF_MIN {
+        let va: f32 = mc264_eval_df_col(dim, nd.a, bx, by, bz, has_ei, ei_val, has_bn, bn_val)
+        let vb: f32 = mc264_eval_df_col(dim, nd.b, bx, by, bz, has_ei, ei_val, has_bn, bn_val)
+        return if va < vb { va } else { vb }
+    }
+    if op == MC264_DF_MAX {
+        let va: f32 = mc264_eval_df_col(dim, nd.a, bx, by, bz, has_ei, ei_val, has_bn, bn_val)
+        let vb: f32 = mc264_eval_df_col(dim, nd.b, bx, by, bz, has_ei, ei_val, has_bn, bn_val)
+        return if va > vb { va } else { vb }
+    }
+    if op == MC264_DF_ABS { return std.f32.abs(mc264_eval_df_col(dim, nd.a, bx, by, bz, has_ei, ei_val, has_bn, bn_val)) }
+    if op == MC264_DF_SQUARE {
+        let v: f32 = mc264_eval_df_col(dim, nd.a, bx, by, bz, has_ei, ei_val, has_bn, bn_val)
+        return v * v
+    }
+    if op == MC264_DF_CUBE {
+        let v: f32 = mc264_eval_df_col(dim, nd.a, bx, by, bz, has_ei, ei_val, has_bn, bn_val)
+        return v * v * v
+    }
+    if op == MC264_DF_SQRT {
+        let v: f32 = mc264_eval_df_col(dim, nd.a, bx, by, bz, has_ei, ei_val, has_bn, bn_val)
+        return if v <= 0.0f32 { 0.0f32 } else { std.f64.sqrt(v.to_f64()).to_f32() }
+    }
+    if op == MC264_DF_HALF_NEG {
+        let v: f32 = mc264_eval_df_col(dim, nd.a, bx, by, bz, has_ei, ei_val, has_bn, bn_val)
+        return if v > 0.0f32 { v } else { v * 0.5f32 }
+    }
+    if op == MC264_DF_QUARTER_NEG {
+        let v: f32 = mc264_eval_df_col(dim, nd.a, bx, by, bz, has_ei, ei_val, has_bn, bn_val)
+        return if v > 0.0f32 { v } else { v * 0.25f32 }
+    }
+    if op == MC264_DF_NEGATE { return -mc264_eval_df_col(dim, nd.a, bx, by, bz, has_ei, ei_val, has_bn, bn_val) }
+    if op == MC264_DF_SQUEEZE { return mc264_squeeze_f32(mc264_eval_df_col(dim, nd.a, bx, by, bz, has_ei, ei_val, has_bn, bn_val)) }
+    if op == MC264_DF_CLAMP {
+        let v: f32 = mc264_eval_df_col(dim, nd.a, bx, by, bz, has_ei, ei_val, has_bn, bn_val)
+        return if v < nd.f0 { nd.f0 } else if v > nd.f1 { nd.f1 } else { v }
+    }
+    if op == MC264_DF_LERP {
+        let al: f32 = mc264_eval_df_col(dim, nd.a, bx, by, bz, has_ei, ei_val, has_bn, bn_val)
+        if al == 0.0f32 { return mc264_eval_df_col(dim, nd.b, bx, by, bz, has_ei, ei_val, has_bn, bn_val) }
+        if al == 1.0f32 { return mc264_eval_df_col(dim, nd.c, bx, by, bz, has_ei, ei_val, has_bn, bn_val) }
+        let fi: f32 = mc264_eval_df_col(dim, nd.b, bx, by, bz, has_ei, ei_val, has_bn, bn_val)
+        let se: f32 = mc264_eval_df_col(dim, nd.c, bx, by, bz, has_ei, ei_val, has_bn, bn_val)
+        return fi + al * (se - fi)
+    }
+    if op == MC264_DF_GRADIENT {
+        let coord: i32 = if nd.sub == MC264_AXIS_X { bx } else if nd.sub == MC264_AXIS_Z { bz } else { by }
+        let lo_c: i32 = if nd.i0 < nd.i1 { nd.i0 } else { nd.i1 }
+        let hi_c: i32 = if nd.i0 > nd.i1 { nd.i0 } else { nd.i1 }
+        let clamped: i32 = if coord < lo_c { lo_c } else if coord > hi_c { hi_c } else { coord }
+        return nd.f0 + (clamped - nd.i0).to_f32() * nd.f2
+    }
+    if op == MC264_DF_SLICE {
+        if nd.sub == MC264_AXIS_X { return mc264_eval_df_col(dim, nd.a, nd.i0, by, bz, false, 0.0f32, false, 0.0f32) }
+        if nd.sub == MC264_AXIS_Z { return mc264_eval_df_col(dim, nd.a, bx, by, nd.i0, false, 0.0f32, false, 0.0f32) }
+        return mc264_eval_df_col(dim, nd.a, bx, nd.i0, bz, has_ei, ei_val, false, 0.0f32)
+    }
+    if op == MC264_DF_DIST_TO_POINT {
+        let dx: f32 = bx.to_f32() - nd.f0
+        let dy: f32 = by.to_f32() - nd.f1
+        let dz: f32 = bz.to_f32() - nd.f2
+        if nd.sub == MC264_METRIC_MANHATTAN {
+            return std.f32.abs(dx) + std.f32.abs(dy) + std.f32.abs(dz)
+        }
+        if nd.sub == MC264_METRIC_CHEBYSHEV {
+            let ax: f32 = std.f32.abs(dx)
+            let ay: f32 = std.f32.abs(dy)
+            let az: f32 = std.f32.abs(dz)
+            let m: f32 = if ax > ay { ax } else { ay }
+            return if m > az { m } else { az }
+        }
+        return std.f64.sqrt((dx * dx + dy * dy + dz * dz).to_f64()).to_f32()
+    }
+    if op == MC264_DF_UPSCALE {
+        let cx: i32 = nd.b.to_i32()
+        let cy: i32 = nd.c.to_i32()
+        let cz: i32 = nd.d.to_i32()
+        let x0: i32 = mc264_floor_div(bx, cx) * cx
+        let y0: i32 = mc264_floor_div(by, cy) * cy
+        let z0: i32 = mc264_floor_div(bz, cz) * cz
+        let tx: f32 = if (nd.sub & 3u8) == MC264_UPSCALE_NEAREST { 0.0f32 } else { (bx - x0).to_f32() / cx.to_f32() }
+        let ty: f32 = if ((nd.sub >> 2u8) & 3u8) == MC264_UPSCALE_NEAREST { 0.0f32 } else { (by - y0).to_f32() / cy.to_f32() }
+        let tz: f32 = if ((nd.sub >> 4u8) & 3u8) == MC264_UPSCALE_NEAREST { 0.0f32 } else { (bz - z0).to_f32() / cz.to_f32() }
+        let v000: f32 = mc264_eval_df_col(dim, nd.a, x0, y0, z0, false, 0.0f32, false, 0.0f32)
+        let v100: f32 = mc264_eval_df_col(dim, nd.a, x0 + cx, y0, z0, false, 0.0f32, false, 0.0f32)
+        let v001: f32 = mc264_eval_df_col(dim, nd.a, x0, y0, z0 + cz, false, 0.0f32, false, 0.0f32)
+        let v101: f32 = mc264_eval_df_col(dim, nd.a, x0 + cx, y0, z0 + cz, false, 0.0f32, false, 0.0f32)
+        let v010: f32 = mc264_eval_df_col(dim, nd.a, x0, y0 + cy, z0, false, 0.0f32, false, 0.0f32)
+        let v110: f32 = mc264_eval_df_col(dim, nd.a, x0 + cx, y0 + cy, z0, false, 0.0f32, false, 0.0f32)
+        let v011: f32 = mc264_eval_df_col(dim, nd.a, x0, y0 + cy, z0 + cz, false, 0.0f32, false, 0.0f32)
+        let v111: f32 = mc264_eval_df_col(dim, nd.a, x0 + cx, y0 + cy, z0 + cz, false, 0.0f32, false, 0.0f32)
+        let lx00: f32 = (1.0f32 - tx) * v000 + tx * v100
+        let lx01: f32 = (1.0f32 - tx) * v001 + tx * v101
+        let lx10: f32 = (1.0f32 - tx) * v010 + tx * v110
+        let lx11: f32 = (1.0f32 - tx) * v011 + tx * v111
+        let lz0: f32 = (1.0f32 - tz) * lx00 + tz * lx01
+        let lz1: f32 = (1.0f32 - tz) * lx10 + tz * lx11
+        return (1.0f32 - ty) * lz0 + ty * lz1
+    }
+    0.0f32
+}
+
+priv fn mc264_eval_mat_cond(dim: Mc264CompiledDim, cidx: u32, bx: i32, by: i32, bz: i32) -> bool {
+    let c: Mc264MatCondNode = dim.mat_conds[cidx.to_u64()]
+    if c.op == MC264_MC_Y_ABOVE {
+        return by >= c.i0
+    }
+    if c.op == MC264_MC_VERT_GRAD {
+        if by <= c.i0 { return true }
+        if by >= c.i1 { return false }
+        let span: f64 = (c.i1 - c.i0).to_f64()
+        let prob: f64 = (c.i1 - by).to_f64() / span
+        let r_val: f32 = if dim.legacy_random {
+            let sub: LegacyRng = dim.legacy_pos_rng.from_hash_of(dim.mat_rng_names[c.u0.to_u64()])
+            let p: LegacyPositionalRng = LegacyPositionalRng { seed: sub.next_long() }
+            let pr: LegacyRng = p.at(bx, by, bz)
+            pr.next_float()
+        } else {
+            let sub: XoroshiroRng = dim.xoro_pos_rng.from_hash_of(dim.mat_rng_names[c.u0.to_u64()])
+            let p: XoroshiroPositionalRng = XoroshiroPositionalRng { lo: sub.next_long(), hi: sub.next_long() }
+            let pr: XoroshiroRng = p.at(bx, by, bz)
+            pr.next_float()
+        }
+        return r_val.to_f64() < prob
+    }
+    if c.op == MC264_MC_NOT {
+        return !mc264_eval_mat_cond(dim, c.u0, bx, by, bz)
+    }
+    false
+}
+
+priv fn mc264_eval_mat_rule(dim: Mc264CompiledDim, ridx: u32, bx: i32, by: i32, bz: i32) -> Option<u32> {
+    let r: Mc264MatRuleNode = dim.mat_rules[ridx.to_u64()]
+    if r.op == MC264_MR_BLOCK {
+        return .Some(dim.block_ids[r.a.to_u64()])
+    }
+    if r.op == MC264_MR_SEQUENCE {
+        let i: u32 = 0u32
+        while i < r.b {
+            let child: u32 = dim.mat_seq_items[(r.a + i).to_u64()]
+            if mc264_eval_mat_rule(dim, child, bx, by, bz) is .Some(st) {
+                return .Some(st)
+            }
+            i += 1u32
+        }
+        return .None
+    }
+    if r.op == MC264_MR_CONDITION {
+        if mc264_eval_mat_cond(dim, r.a, bx, by, bz) {
+            return mc264_eval_mat_rule(dim, r.b, bx, by, bz)
+        }
+        return .None
+    }
+    .None
+}
+
+/// Generates one full `16 x height x 16` chunk into `work.voxels` using exact Minecraft 26.4.1
+/// `PolymorphicUpscaler` trilinear cell interpolation (`X` -> `Z` -> `Y`) + `MaterialRule`.
+pub fn mc264_generate_chunk(
+    dim: Mc264CompiledDim,
+    cx: i32,
+    cz: i32,
+    mut work: worldgen.ChunkWork,
+) {
+    let coarse: Vec<f32> = Vec.new<f32>()
+    mc264_generate_chunk_with_buf(dim, cx, cz, mut work, mut coarse)
+}
+
+/// Zero-steady-state-allocation variant of `mc264_generate_chunk` reusing `coarse` across chunks.
+pub fn mc264_generate_chunk_with_buf(
+    dim: Mc264CompiledDim,
+    cx: i32,
+    cz: i32,
+    mut work: worldgen.ChunkWork,
+    mut coarse: Vec<f32>,
+) {
+    let bx0: i32 = cx * 16i32
+    let bz0: i32 = cz * 16i32
+    let min_y: i32 = dim.min_y
+    let height: i32 = dim.height
+    let air: u32 = dim.air_state
+    let fluid: u32 = dim.default_fluid_state
+    let sea: i32 = dim.sea_level
+
+    if air != 0u32 {
+        let vi: u64 = 0u64
+        let vlen: u64 = work.voxels.len()
+        while vi < vlen {
+            work.voxels[vi] = air
+            vi += 1u64
+        }
+    }
+
+    // Fast path for single-block MaterialRule (e.g. `minecraft:end` -> `minecraft:end_stone`).
+    let single_block: bool = dim.mat_rules[dim.mat_root.to_u64()].op == MC264_MR_BLOCK
+    let single_block_id: u32 = if single_block {
+        dim.block_ids[dim.mat_rules[dim.mat_root.to_u64()].a.to_u64()]
+    } else {
+        air
+    }
+
+    if dim.fast_upscale {
+        let csx: i32 = dim.fast_cell_x.to_i32()
+        let csy: i32 = dim.fast_cell_y.to_i32()
+        let csz: i32 = dim.fast_cell_z.to_i32()
+        let nx: u64 = (16i32 / csx + 1i32).to_u64()
+        let ny: u64 = (height / csy + 1i32).to_u64()
+        let nz: u64 = (16i32 / csz + 1i32).to_u64()
+        let need: u64 = nx * ny * nz
+        while coarse.len() < need {
+            coarse.push(0.0f32)
+        }
+
+        // 1. Sample coarse cell corners ONCE, using:
+        //    - per-column 2D `EndIslandFunction` caching,
+        //    - conservative interval pruning (`mc264_eval_df_bounds`) to skip provably void Y levels,
+        //    - column-batched `McBlendedNoise.sample_column` (hoisting X/Z octave math across Y).
+        let use_col_bn: bool = dim.blended_noises.len() == 1u64 && ny <= 132u64
+        if use_col_bn {
+            // Ensure `coarse` has room for `hi_grid` (second half of `coarse`, zero steady-state allocs).
+            while coarse.len() < need * 2u64 {
+                coarse.push(0.0f32)
+            }
+            let ei_grid: [f32; 25] = [0.0f32; 25]
+            let col_lo: [u64; 25] = [ny; 25]
+            let col_hi: [u64; 25] = [0u64; 25]
+            let can_cache_ei: bool = nx * nz <= 25u64
+
+            // Pass 1a: compute 2D `EndIslandFunction` ONCE per chunk (shared Simplex window)
+            // + exact interval upper bounds (NO Perlin noise!).
+            if dim.has_end_islands && can_cache_ei {
+                mc264_end_outer_islands_grid(dim.end_islands, bx0, bz0, csx, csz, nx, nz, mut ei_grid)
+            }
+            let gx: u64 = 0u64
+            while gx < nx {
+                let wx: i32 = bx0 + gx.to_i32() * csx
+                let gz: u64 = 0u64
+                while gz < nz {
+                    let wz: i32 = bz0 + gz.to_i32() * csz
+                    let col_i: u64 = gx * nz + gz
+                    let ei_val: f32 = if dim.has_end_islands {
+                        if can_cache_ei { ei_grid[col_i] } else { mc264_end_outer_islands(dim.end_islands, wx, wz) }
+                    } else {
+                        0.0f32
+                    }
+                    let base: u64 = col_i * ny
+                    let gy: u64 = 0u64
+                    while gy < ny {
+                        let wy: i32 = min_y + gy.to_i32() * csy
+                        let (_lo, hi): (f32, f32) = mc264_eval_df_bounds(
+                            dim, dim.fast_upscale_inner, wx, wy, wz, dim.has_end_islands, ei_val,
+                        )
+                        coarse[need + base + gy] = hi
+                        gy += 1u64
+                    }
+                    gz += 1u64
+                }
+                gx += 1u64
+            }
+
+            // Pass 1b: determine exact needed `[gy_lo, gy_hi)` per column across all potentially non-empty cells.
+            let cells_x0: u64 = nx - 1u64
+            let cells_y0: u64 = ny - 1u64
+            let cells_z0: u64 = nz - 1u64
+            if can_cache_ei {
+                let ix_c: u64 = 0u64
+                while ix_c < cells_x0 {
+                    let iz_c: u64 = 0u64
+                    while iz_c < cells_z0 {
+                        let c00: u64 = ix_c * nz + iz_c
+                        let c10: u64 = (ix_c + 1u64) * nz + iz_c
+                        let c01: u64 = ix_c * nz + (iz_c + 1u64)
+                        let c11: u64 = (ix_c + 1u64) * nz + (iz_c + 1u64)
+                        let b00: u64 = need + c00 * ny
+                        let b10: u64 = need + c10 * ny
+                        let b01: u64 = need + c01 * ny
+                        let b11: u64 = need + c11 * ny
+                        let iy_c: u64 = 0u64
+                        while iy_c < cells_y0 {
+                            let ly0_c: i32 = min_y + iy_c.to_i32() * csy
+                            let active: bool = (ly0_c < sea && fluid != air)
+                                || coarse[b00 + iy_c] > 0.0f32 || coarse[b00 + iy_c + 1u64] > 0.0f32
+                                || coarse[b10 + iy_c] > 0.0f32 || coarse[b10 + iy_c + 1u64] > 0.0f32
+                                || coarse[b01 + iy_c] > 0.0f32 || coarse[b01 + iy_c + 1u64] > 0.0f32
+                                || coarse[b11 + iy_c] > 0.0f32 || coarse[b11 + iy_c + 1u64] > 0.0f32
+                            if active {
+                                let y_end: u64 = iy_c + 2u64
+                                if iy_c < col_lo[c00] { col_lo[c00] = iy_c }
+                                if y_end > col_hi[c00] { col_hi[c00] = y_end }
+                                if iy_c < col_lo[c10] { col_lo[c10] = iy_c }
+                                if y_end > col_hi[c10] { col_hi[c10] = y_end }
+                                if iy_c < col_lo[c01] { col_lo[c01] = iy_c }
+                                if y_end > col_hi[c01] { col_hi[c01] = y_end }
+                                if iy_c < col_lo[c11] { col_lo[c11] = iy_c }
+                                if y_end > col_hi[c11] { col_hi[c11] = y_end }
+                            }
+                            iy_c += 1u64
+                        }
+                        iz_c += 1u64
+                    }
+                    ix_c += 1u64
+                }
+            }
+
+            // Pass 1c: batch-evaluate BlendedNoise ONLY on active Y spans, and compute exact DF corners!
+            let bn_col: [f32; 132] = [0.0f32; 132]
+            gx = 0u64
+            while gx < nx {
+                let wx: i32 = bx0 + gx.to_i32() * csx
+                let gz: u64 = 0u64
+                while gz < nz {
+                    let wz: i32 = bz0 + gz.to_i32() * csz
+                    let col_i: u64 = gx * nz + gz
+                    let base: u64 = col_i * ny
+                    let ei_val: f32 = if can_cache_ei { ei_grid[col_i] } else if dim.has_end_islands { mc264_end_outer_islands(dim.end_islands, wx, wz) } else { 0.0f32 }
+                    let g_lo: u64 = if can_cache_ei { col_lo[col_i] } else { 0u64 }
+                    let g_hi: u64 = if can_cache_ei { col_hi[col_i] } else { ny }
+                    if g_lo < g_hi {
+                        dim.blended_noises[0u64].sample_column(wx, wz, min_y, csy, g_lo, g_hi, mut bn_col)
+                    }
+                    let gy: u64 = 0u64
+                    while gy < ny {
+                        if gy < g_lo || gy >= g_hi {
+                            coarse[base + gy] = -1.0f32
+                        } else {
+                            let wy: i32 = min_y + gy.to_i32() * csy
+                            coarse[base + gy] = mc264_eval_df_col(
+                                dim, dim.fast_upscale_inner, wx, wy, wz,
+                                dim.has_end_islands, ei_val, true, bn_col[gy],
+                            )
+                        }
+                        gy += 1u64
+                    }
+                    gz += 1u64
+                }
+                gx += 1u64
+            }
+        } else {
+            let gx: u64 = 0u64
+            while gx < nx {
+                let wx: i32 = bx0 + gx.to_i32() * csx
+                let gz: u64 = 0u64
+                while gz < nz {
+                    let wz: i32 = bz0 + gz.to_i32() * csz
+                    let ei_val: f32 = if dim.has_end_islands {
+                        mc264_end_outer_islands(dim.end_islands, wx, wz)
+                    } else {
+                        0.0f32
+                    }
+                    let gy: u64 = 0u64
+                    while gy < ny {
+                        let wy: i32 = min_y + gy.to_i32() * csy
+                        let v: f32 = mc264_eval_df_col(dim, dim.fast_upscale_inner, wx, wy, wz, dim.has_end_islands, ei_val, false, 0.0f32)
+                        coarse[(gx * nz + gz) * ny + gy] = v
+                        gy += 1u64
+                    }
+                    gz += 1u64
+                }
+                gx += 1u64
+            }
+        }
+
+        // 2. Exact PolymorphicUpscaler FP32 trilinear interpolation (X -> Z -> Y) per cell.
+        let cells_x: u64 = nx - 1u64
+        let cells_y: u64 = ny - 1u64
+        let cells_z: u64 = nz - 1u64
+        let inv_x: f32 = 1.0f32 / csx.to_f32()
+        let inv_y: f32 = 1.0f32 / csy.to_f32()
+        let inv_z: f32 = 1.0f32 / csz.to_f32()
+
+        let ix_c: u64 = 0u64
+        while ix_c < cells_x {
+            let iz_c: u64 = 0u64
+            while iz_c < cells_z {
+                let iy_c: u64 = 0u64
+                while iy_c < cells_y {
+                    let base00: u64 = (ix_c * nz + iz_c) * ny + iy_c
+                    let base10: u64 = ((ix_c + 1u64) * nz + iz_c) * ny + iy_c
+                    let base01: u64 = (ix_c * nz + (iz_c + 1u64)) * ny + iy_c
+                    let base11: u64 = ((ix_c + 1u64) * nz + (iz_c + 1u64)) * ny + iy_c
+
+                    let v000: f32 = coarse[base00]
+                    let v010: f32 = coarse[base00 + 1u64]
+                    let v100: f32 = coarse[base10]
+                    let v110: f32 = coarse[base10 + 1u64]
+                    let v001: f32 = coarse[base01]
+                    let v011: f32 = coarse[base01 + 1u64]
+                    let v101: f32 = coarse[base11]
+                    let v111: f32 = coarse[base11 + 1u64]
+
+                    let ly0: i32 = iy_c.to_i32() * csy
+                    let lz0: i32 = iz_c.to_i32() * csz
+                    let lx0: i32 = ix_c.to_i32() * csx
+
+                    // Interval fast-path 1: all 8 cell corners <= 0 and cell >= sea_level -> uniform air!
+                    let all_non_pos: bool = v000 <= 0.0f32 && v100 <= 0.0f32 && v010 <= 0.0f32 && v110 <= 0.0f32
+                        && v001 <= 0.0f32 && v101 <= 0.0f32 && v011 <= 0.0f32 && v111 <= 0.0f32
+                    if all_non_pos && (min_y + ly0 >= sea || fluid == air) {
+                        iy_c += 1u64
+                        continue
+                    }
+
+                    // Interval fast-path 2: all 8 cell corners strictly > 1e-30 and single-block MaterialRule ->
+                    // convex trilinear combination + squeeze is guaranteed > 0 everywhere in cell!
+                    if single_block
+                        && v000 > 1e-30f32 && v100 > 1e-30f32 && v010 > 1e-30f32 && v110 > 1e-30f32
+                        && v001 > 1e-30f32 && v101 > 1e-30f32 && v011 > 1e-30f32 && v111 > 1e-30f32
+                    {
+                        if single_block_id != air {
+                            let dy: i32 = 0i32
+                            while dy < csy {
+                                let y_base: u64 = (ly0 + dy).to_u64() << 8u64
+                                let dz: i32 = 0i32
+                                while dz < csz {
+                                    let yz_base: u64 = y_base | ((lz0 + dz).to_u64() << 4u64) | lx0.to_u64()
+                                    let dx: i32 = 0i32
+                                    while dx < csx {
+                                        work.voxels[yz_base + dx.to_u64()] = single_block_id
+                                        dx += 1i32
+                                    }
+                                    dz += 1i32
+                                }
+                                dy += 1i32
+                            }
+                        }
+                        iy_c += 1u64
+                        continue
+                    }
+
+                    let dx: i32 = 0i32
+                    while dx < csx {
+                        let tx: f32 = if dim.fast_mode_x == MC264_UPSCALE_NEAREST { 0.0f32 } else { dx.to_f32() * inv_x }
+                        let cx0: f32 = 1.0f32 - tx
+                        let x00: f32 = cx0 * v000 + tx * v100
+                        let x10: f32 = cx0 * v010 + tx * v110
+                        let x01: f32 = cx0 * v001 + tx * v101
+                        let x11: f32 = cx0 * v011 + tx * v111
+                        let lx: i32 = lx0 + dx
+                        let wx: i32 = bx0 + lx
+
+                        let dz: i32 = 0i32
+                        let step_z_near: f32 = (x01 - x00) * inv_z
+                        while dz < csz {
+                            let z0: f32 = if dim.fast_mode_z == MC264_UPSCALE_NEAREST {
+                                x00
+                            } else if dim.fast_mode_y == MC264_UPSCALE_NEAREST {
+                                x00 + step_z_near * dz.to_f32()
+                            } else {
+                                let tz: f32 = dz.to_f32() * inv_z
+                                (1.0f32 - tz) * x00 + tz * x01
+                            }
+                            let z1: f32 = if dim.fast_mode_z == MC264_UPSCALE_NEAREST {
+                                x10
+                            } else if dim.fast_mode_y == MC264_UPSCALE_NEAREST {
+                                z0
+                            } else {
+                                let tz: f32 = dz.to_f32() * inv_z
+                                (1.0f32 - tz) * x10 + tz * x11
+                            }
+                            let step_y: f32 = (z1 - z0) * inv_y
+                            let lz: i32 = lz0 + dz
+                            let wz: i32 = bz0 + lz
+
+                            let dy: i32 = 0i32
+                            while dy < csy {
+                                let raw_d: f32 = if dim.fast_mode_y == MC264_UPSCALE_NEAREST {
+                                    z0
+                                } else {
+                                    z0 + step_y * dy.to_f32()
+                                }
+                                let d: f32 = if dim.fast_upscale_squeeze { mc264_squeeze_f32(raw_d) } else { raw_d }
+                                let ly: i32 = ly0 + dy
+                                let wy: i32 = min_y + ly
+                                let st: u32 = if d > 0.0f32 {
+                                    if single_block {
+                                        single_block_id
+                                    } else {
+                                        mc264_eval_mat_rule(dim, dim.mat_root, wx, wy, wz) ?? air
+                                    }
+                                } else if wy < sea {
+                                    fluid
+                                } else {
+                                    air
+                                }
+                                if st != air {
+                                    let vidx: u64 = (ly.to_u64() << 8u64) | (lz.to_u64() << 4u64) | lx.to_u64()
+                                    work.voxels[vidx] = st
+                                }
+                                dy += 1i32
+                            }
+                            dz += 1i32
+                        }
+                        dx += 1i32
+                    }
+                    iy_c += 1u64
+                }
+                iz_c += 1u64
+            }
+            ix_c += 1u64
+        }
+        return
+    }
+
+    // Generic point-by-point fallback (no top-level upscale).
+    let ly: i32 = 0i32
+    while ly < height {
+        let wy: i32 = min_y + ly
+        let lz: i32 = 0i32
+        while lz < 16i32 {
+            let wz: i32 = bz0 + lz
+            let lx: i32 = 0i32
+            while lx < 16i32 {
+                let wx: i32 = bx0 + lx
+                let d: f32 = mc264_eval_df(dim, dim.root_df, wx, wy, wz)
+                let st: u32 = if d > 0.0f32 {
+                    if single_block { single_block_id } else { mc264_eval_mat_rule(dim, dim.mat_root, wx, wy, wz) ?? air }
+                } else if wy < sea {
+                    fluid
+                } else {
+                    air
+                }
+                if st != air {
+                    let vidx: u64 = (ly.to_u64() << 8u64) | (lz.to_u64() << 4u64) | lx.to_u64()
+                    work.voxels[vidx] = st
+                }
+                lx += 1i32
+            }
+            lz += 1i32
+        }
+        ly += 1i32
+    }
+}

@@ -2,21 +2,24 @@ namespace chunk_turbo_mod
 
 // ChunkTurbo Marrow v0.3.17 Mod:
 //   - Intercepts Minecraft 26.4.1's `ChunkStatus.TERRAIN` stage via `HOOK_CHUNK_NOISE`
-//     (`on_chunk_noise`), runs `chunk_turbo_lib`'s compiled SIMD/interval-culled terrain
-//     pipeline (`stage_noise_fast` + `stage_surface_fast` + `stage_carve_fast`), streams
-//     ALL `16x16x16` block sections via `WorldWrite.write_chunk_sections` and ALL `4x4x4`
-//     quart-biome sections via `WorldWrite.write_chunk_biomes`, and calls
-//     `Core.cancel_event()` to skip vanilla's fused `ChunkGenerator.buildTerrain` pass
-//     ONLY after every block and biome section write succeeds (fail-closed).
-//   - Queries live server dimension metadata via `Data.dimension_worldgen_info` and
-//     `Data.dimension_worldgen_json` (`NoiseGeneratorSettings`, `BiomeSource`,
-//     `MaterialRule`), selects matching dimension topologies (Overworld 384, Nether 128,
-//     End 256, Overworld Caves 384, or SDK Demo 128), and resolves live block-state IDs
-//     through `WorldRead.block_state_id` with safe fallback for minimal `SimHost` fixtures.
-//   - Safe opt-in dimension list: defaults to `DEFAULT_MANAGED_DIM = 2641` so dropping
-//     ChunkTurbo into an existing world never unexpectedly alters vanilla dimensions;
-//     server admins can opt dimensions in via `Save.cfg_get("managed_dims", "2641")`
-//     (e.g., `"2641,0,-1,1"`).
+//     (`on_chunk_noise`) across ALL noise-based dimensions automatically by default
+//     (`Save.cfg_get("managed_dims", "auto")`).
+//   - In `"auto"` mode, reads each dimension's live `NoiseGeneratorSettings`, `BiomeSource`,
+//     and `MaterialRule` JSON via `Data.dimension_worldgen_json`, compiles supported
+//     dimensions directly into `chunk_turbo_lib.Mc264CompiledDim`, resolves live runtime
+//     block-state IDs via `WorldRead.block_state_id`, streams all `16x16x16` block sections
+//     via `WorldWrite.write_chunk_sections` (preserving vanilla `ChunkStatus.BIOMES`), and
+//     calls `Core.cancel_event()` to skip vanilla `ChunkGenerator.buildTerrain` ONLY after
+//     every section write succeeds.
+//   - Strict fail-closed policy:
+//     * Dimensions with `NoiseBasedAquifer`, carved biomes, unknown density/material nodes,
+//       or unresolved block states are cached as `.Passthrough` (zero overhead, vanilla runs).
+//     * Dimensions whose `final_density` uses `minecraft:beardifier` query
+//       `WorldRead.chunk_structure_refs(dim, cx, cz)` per chunk and fall back to vanilla on
+//       structure-overlapping chunks so vanilla applies exact structure ground shaping.
+//   - Explicit dimension IDs (e.g. `managed_dims = "2641"` or `"auto,2641"`) also continue
+//     to work for custom/demo dimensions with `stage_noise_fast` + `stage_surface_fast` +
+//     `stage_carve_fast` and full `WorldWrite.write_chunk_biomes` streaming.
 //   - Implements off-thread `on_terrain_preview` (`MTS1` v1 + `MCS1` v1) and versioned
 //     `chunk_turbo.gen.v1` IPC telemetry & digest services.
 
@@ -41,11 +44,22 @@ pub const IPC_STATUS_BAD_REQ: u16 = 1u16
 /// IPC response status: mod not initialized (or state busy).
 pub const IPC_STATUS_UNINIT: u16 = 2u16
 
-/// Config key for comma-separated managed dimension IDs (default: `"2641"`).
+/// Config key for managed dimensions (default: `"auto"` for all supported noise dimensions;
+/// also accepts `"auto,2641"` or explicit comma-separated IDs like `"2641,-1,1"`).
 pub const CFG_MANAGED_DIMS: str = "managed_dims"
 
-/// Target custom demo dimension ID managed by default (`2641`).
+/// Default config value: auto-detect and accelerate all supported live 26.4.1 dimensions.
+pub const DEFAULT_MANAGED_CONFIG: str = "auto"
+
+/// Target custom demo dimension ID used for explicit demo tests (`2641`).
 pub const DEFAULT_MANAGED_DIM: i32 = 2641i32
+
+/// Cached dimension backend mode: fail-closed passthrough to vanilla `buildTerrain`.
+pub const DIM_MODE_PASSTHROUGH: u8 = 0u8
+/// Cached dimension backend mode: live compiled Minecraft 26.4.1 JSON generator.
+pub const DIM_MODE_MC264_LIVE: u8 = 1u8
+/// Cached dimension backend mode: explicit demo/custom `worldgen.GenConfig` preset.
+pub const DIM_MODE_DEMO_PRESET: u8 = 2u8
 
 /// Maximum unique block states per 16x16x16 section (`4096`, matching `WorldWrite`).
 pub const MAX_SECTION_PALETTE: u64 = 4096u64
@@ -104,15 +118,43 @@ pub struct DimPlan {
     pub scratch: chunk_turbo_lib.ChunkScratch
 }
 
+/// Cached per-dimension dispatch entry (`Copy` so `on_chunk_noise` holds no Vec borrow).
+@derive(Copy, Eq)
+pub struct DimEntry {
+    pub dim: i32
+    pub mode: u8
+    pub plan_idx: u64
+    pub seed: u64
+    pub noise_settings_json_bytes: i64
+}
+
+/// Live Minecraft 26.4.1 JSON-compiled per-dimension plan (zero steady-state allocations).
+pub struct LiveMc264Plan {
+    pub dim: i32
+    pub seed: u64
+    pub noise_settings_json_bytes: i64
+    pub biome_source_json_bytes: i64
+    pub material_rule_json_bytes: i64
+    pub compiled: chunk_turbo_lib.Mc264CompiledDim
+    pub work: worldgen.ChunkWork
+    pub coarse: Vec<f32>
+}
+
 /// Resident server-side state anchored via `marrow.state_claim_server`.
 pub struct ChunkTurboState {
     /// Active fallback world seed recorded at `on_init`.
     pub seed: u64
-    /// Primary managed dimension ID (first entry in `managed_dims`, default `2641`).
+    /// Whether automatic live 26.4.1 dimension discovery is active (`"auto"` / `"*"`).
+    pub auto_all_dims: bool
+    /// Primary explicit dimension ID (first numeric entry in `managed_dims`, or `DEFAULT_MANAGED_DIM`).
     pub managed_dim: i32
-    /// Configured list of dimension IDs intercepted by `on_chunk_noise`.
+    /// Configured list of explicit dimension IDs opted into `on_chunk_noise`.
     pub managed_dims: Vec<i32>
-    /// Lazily resolved per-dimension generation plans.
+    /// Lazily resolved per-dimension dispatch table (passthrough, live 26.4.1, or demo preset).
+    pub dim_entries: Vec<DimEntry>
+    /// Live compiled Minecraft 26.4.1 dimension plans indexed by `DimEntry.plan_idx`.
+    pub live_plans: Vec<LiveMc264Plan>
+    /// Explicit demo/custom preset plans indexed by `DimEntry.plan_idx`.
     pub dim_plans: Vec<DimPlan>
     /// Fallback demo config & workspace for `IPC_OP_GEN_DIGEST`.
     pub cfg: worldgen.GenConfig
@@ -155,10 +197,31 @@ priv fn empty_wg_info() -> marrow.DimensionWorldgenInfo {
     }
 }
 
-/// Parses a comma-separated list of signed 32-bit dimension IDs (e.g. `"2641,0,-1,1"`).
-/// Ignores ASCII spaces/tabs and invalid tokens; returns `[DEFAULT_MANAGED_DIM]` when empty.
-pub fn parse_managed_dims(raw: str) -> Vec<i32> {
+priv fn token_is_auto(bytes: [u8], start: u64, end: u64) -> bool {
+    let len: u64 = end - start
+    if len == 1u64 && bytes[start] == 42u8 {
+        return true // "*"
+    }
+    if len == 4u64 {
+        let b0: u8 = bytes[start]
+        let b1: u8 = bytes[start + 1u64]
+        let b2: u8 = bytes[start + 2u64]
+        let b3: u8 = bytes[start + 3u64]
+        let is_a: bool = b0 == 97u8 || b0 == 65u8
+        let is_u: bool = b1 == 117u8 || b1 == 85u8
+        let is_t: bool = b2 == 116u8 || b2 == 84u8
+        let is_o: bool = b3 == 111u8 || b3 == 79u8
+        return is_a && is_u && is_t && is_o
+    }
+    false
+}
+
+/// Parses `managed_dims` config into `(auto_all_dims, explicit_dim_ids)`.
+/// Recognizes `"auto"` / `"*"` (case-insensitive) plus comma/space-separated signed 32-bit
+/// dimension IDs. Defaults to `(true, [])` when empty or containing no valid tokens.
+pub fn parse_managed_config(raw: str) -> (bool, Vec<i32>) {
     let out: Vec<i32> = Vec.new<i32>()
+    let auto_mode: bool = false
     let bytes: [u8] = raw
     let n: u64 = bytes.len()
     let i: u64 = 0u64
@@ -167,18 +230,28 @@ pub fn parse_managed_dims(raw: str) -> Vec<i32> {
             i += 1u64
         }
         if i >= n { break }
+        let tok_start: u64 = i
+        while i < n && bytes[i] != 44u8 && bytes[i] != 32u8 && bytes[i] != 9u8 {
+            i += 1u64
+        }
+        let tok_end: u64 = i
+        if token_is_auto(bytes, tok_start, tok_end) {
+            auto_mode = true
+            continue
+        }
+        let p: u64 = tok_start
         let neg: bool = false
-        if bytes[i] == 45u8 {
+        if p < tok_end && bytes[p] == 45u8 {
             neg = true
-            i += 1u64
-        } else if bytes[i] == 43u8 {
-            i += 1u64
+            p += 1u64
+        } else if p < tok_end && bytes[p] == 43u8 {
+            p += 1u64
         }
         let val: i64 = 0i64
         let digits: u64 = 0u64
         let valid: bool = true
-        while i < n && bytes[i] != 44u8 && bytes[i] != 32u8 && bytes[i] != 9u8 {
-            let b: u8 = bytes[i]
+        while p < tok_end {
+            let b: u8 = bytes[p]
             if b >= 48u8 && b <= 57u8 {
                 if digits < 11u64 {
                     val = val * 10i64 + (b - 48u8).to_i64()
@@ -189,7 +262,7 @@ pub fn parse_managed_dims(raw: str) -> Vec<i32> {
             } else {
                 valid = false
             }
-            i += 1u64
+            p += 1u64
         }
         if valid && digits > 0u64 {
             let signed: i64 = if neg { -val } else { val }
@@ -207,6 +280,16 @@ pub fn parse_managed_dims(raw: str) -> Vec<i32> {
             }
         }
     }
+    if !auto_mode && out.len() == 0u64 {
+        auto_mode = true
+    }
+    (auto_mode, move out)
+}
+
+/// Parses a comma-separated list of signed 32-bit dimension IDs (e.g. `"2641,0,-1,1"`).
+/// Ignores ASCII spaces/tabs and invalid tokens; returns `[DEFAULT_MANAGED_DIM]` when empty.
+pub fn parse_managed_dims(raw: str) -> Vec<i32> {
+    let (_auto, out): (bool, Vec<i32>) = parse_managed_config(raw)
     if out.len() == 0u64 {
         out.push(DEFAULT_MANAGED_DIM)
     }
@@ -491,17 +574,131 @@ priv fn build_dim_plan(dim: i32, fallback_seed: u64) -> DimPlan needs { marrow.D
     }
 }
 
-priv fn find_dim_plan_idx(plans: Vec<DimPlan>, dim: i32) -> Option<u64> {
+priv fn try_build_live_mc264_plan(
+    dim: i32,
+    fallback_seed: u64,
+) -> (Option<LiveMc264Plan>, u64, i64) needs { marrow.Data, marrow.WorldRead } {
+    let .Some(wg_info) = marrow.Data.dimension_worldgen_info(dim) else {
+        return (.None, fallback_seed, -1i64)
+    }
+    if (wg_info.flags & marrow.DIM_WG_FLAG_NOISE_BASED) == 0u32 {
+        return (.None, wg_info.seed, -1i64)
+    }
+    if (wg_info.flags & marrow.DIM_WG_FLAG_AQUIFERS) != 0u32 {
+        return (.None, wg_info.seed, -1i64)
+    }
+
+    let .Some(ns_json) = read_dimension_worldgen_json(
+        dim,
+        marrow.DIM_WG_JSON_NOISE_SETTINGS,
+        MAX_WG_JSON_READ_BYTES,
+    ) else {
+        return (.None, wg_info.seed, -1i64)
+    }
+    let ns_len: i64 = ns_json.len().to_i64()
+
+    // Require carver-free biome source (fail closed on carved dimensions like Overworld/Nether
+    // until exact 26.4.1 carvers are implemented).
+    let bs_opt: Option<Vec<u8>> = read_dimension_worldgen_json(
+        dim,
+        marrow.DIM_WG_JSON_BIOME_SOURCE,
+        MAX_WG_JSON_READ_BYTES,
+    )
+    let bs_len: i64 = if bs_opt is .Some(bs_bytes) {
+        if !chunk_turbo_lib.mc264_biome_source_is_carver_free(bs_bytes.view_of()) {
+            return (.None, wg_info.seed, ns_len)
+        }
+        bs_bytes.len().to_i64()
+    } else {
+        let h_end_a: u64 = std.hash.xxh64("minecraft:end", 0u64)
+        let h_end_b: u64 = std.hash.xxh64("minecraft:the_end", 0u64)
+        if wg_info.settings_id_hash != h_end_a && wg_info.settings_id_hash != h_end_b {
+            return (.None, wg_info.seed, ns_len)
+        }
+        -1i64
+    }
+
+    let mr_opt: Option<Vec<u8>> = read_dimension_worldgen_json(
+        dim,
+        marrow.DIM_WG_JSON_MATERIAL_RULE,
+        MAX_WG_JSON_READ_BYTES,
+    )
+    let mr_len: i64 = -1i64
+    let mr_bytes: Vec<u8> = match mr_opt {
+        .Some(v) => {
+            mr_len = v.len().to_i64()
+            move v
+        },
+        .None => Vec.new<u8>(),
+    }
+
+    let .Ok(compiled) = chunk_turbo_lib.compile_mc264_dimension(
+        wg_info.seed,
+        ns_json.view_of(),
+        mr_bytes.view_of(),
+    ) else {
+        return (.None, wg_info.seed, ns_len)
+    }
+
+    // Verify compiled vertical noise range lies within the live dimension's vertical bounds.
+    if wg_info.height > 0i32 {
+        let c_top: i32 = compiled.min_y + compiled.height
+        let d_top: i32 = wg_info.min_y + wg_info.height
+        if compiled.min_y < wg_info.min_y || c_top > d_top {
+            return (.None, wg_info.seed, ns_len)
+        }
+    }
+
+    // Fail-closed runtime block-state resolution for air, default_fluid, and every MaterialRule block.
+    let .Some(air_id) = marrow.WorldRead.block_state_id("minecraft:air") else {
+        return (.None, wg_info.seed, ns_len)
+    }
+    compiled.air_state = air_id
+
+    if compiled.default_fluid_name == "minecraft:air" {
+        compiled.default_fluid_state = air_id
+    } else if marrow.WorldRead.block_state_id(compiled.default_fluid_name) is .Some(fl_id) {
+        compiled.default_fluid_state = fl_id
+    } else if wg_info.default_fluid_state != 0u32 {
+        compiled.default_fluid_state = wg_info.default_fluid_state
+    } else {
+        return (.None, wg_info.seed, ns_len)
+    }
+
+    let bi: u64 = 0u64
+    while bi < compiled.block_names.len() {
+        let .Some(bid) = marrow.WorldRead.block_state_id(compiled.block_names[bi]) else {
+            return (.None, wg_info.seed, ns_len)
+        }
+        compiled.block_ids[bi] = bid
+        bi += 1u64
+    }
+
+    let work: worldgen.ChunkWork = worldgen.ChunkWork.new(compiled.min_y.to_i16(), compiled.height.to_u16())
+    let plan: LiveMc264Plan = LiveMc264Plan {
+        dim: dim,
+        seed: wg_info.seed,
+        noise_settings_json_bytes: ns_len,
+        biome_source_json_bytes: bs_len,
+        material_rule_json_bytes: mr_len,
+        compiled: move compiled,
+        work: move work,
+        coarse: Vec.new<f32>(),
+    }
+    (.Some(move plan), wg_info.seed, ns_len)
+}
+
+priv fn find_dim_entry_idx(entries: Vec<DimEntry>, dim: i32) -> Option<u64> {
     let i: u64 = 0u64
-    while i < plans.len() {
-        if plans[i].dim == dim { return .Some(i) }
+    while i < entries.len() {
+        if entries[i].dim == dim { return .Some(i) }
         i += 1u64
     }
     .None
 }
 
 priv fn build_state(seed: u64, raw_dims: str) -> ChunkTurboState {
-    let managed_dims: Vec<i32> = parse_managed_dims(raw_dims)
+    let (auto_all, managed_dims): (bool, Vec<i32>) = parse_managed_config(raw_dims)
     let primary_dim: i32 = if managed_dims.len() > 0u64 { managed_dims[0u64] } else { DEFAULT_MANAGED_DIM }
     let cfg: worldgen.GenConfig = worldgen.preset_overworld_demo(seed)
     let compiled: chunk_turbo_lib.CompiledGenConfig = chunk_turbo_lib.CompiledGenConfig.compile(cfg)
@@ -509,8 +706,11 @@ priv fn build_state(seed: u64, raw_dims: str) -> ChunkTurboState {
     let scratch: chunk_turbo_lib.ChunkScratch = chunk_turbo_lib.ChunkScratch.new(compiled)
     ChunkTurboState {
         seed: seed,
+        auto_all_dims: auto_all,
         managed_dim: primary_dim,
         managed_dims: move managed_dims,
+        dim_entries: Vec.new<DimEntry>(),
+        live_plans: Vec.new<LiveMc264Plan>(),
         dim_plans: Vec.new<DimPlan>(),
         cfg: move cfg,
         compiled: move compiled,
@@ -711,6 +911,52 @@ pub fn stream_chunk_to_world(
     (written, all_ok && written == num_secs)
 }
 
+/// Streams ALL vertical `16x16x16` block sections of `work` directly into Marrow via
+/// `WorldWrite.write_chunk_sections` without remapping (when `work.voxels` already contains
+/// live runtime `Block.getId` values, e.g. from `mc264_generate_chunk_with_buf`).
+pub fn stream_chunk_raw_to_world(
+    dim: i32,
+    work: worldgen.ChunkWork,
+    air_state: u32,
+    mut palette: [u32],
+    mut indices: [u16],
+) -> (u64, bool) needs { marrow.WorldWrite } {
+    let num_secs: u64 = work.height.to_u64() / worldgen.SECTION_HEIGHT
+    let min_sec_y: i32 = work.min_y.to_i32() / 16i32
+    let written: u64 = 0u64
+    let all_ok: bool = num_secs > 0u64
+    let s: u64 = 0u64
+    while s < num_secs {
+        let (_has_blocks, pal_len, ok_pack): (bool, u64, bool) = pack_chunk_section(
+            work, s, air_state, mut palette, mut indices,
+        )
+        if !ok_pack || pal_len == 0u64 {
+            all_ok = false
+        } else {
+            let flags: u32 = if s + 1u64 == num_secs {
+                marrow.SEC_FLAG_PRIME_HEIGHTMAPS_NOW
+            } else {
+                0u32
+            }
+            if marrow.WorldWrite.write_chunk_sections(
+                dim,
+                work.cx,
+                work.cz,
+                min_sec_y + s.to_i32(),
+                flags,
+                palette[0u64..pal_len],
+                indices[0u64..worldgen.SECTION_VOXELS],
+            ) {
+                written += 1u64
+            } else {
+                all_ok = false
+            }
+        }
+        s += 1u64
+    }
+    (written, all_ok && written == num_secs)
+}
+
 /// Streams ALL vertical `4x4x4` quart-biome sections of `work` into Marrow via
 /// `WorldWrite.write_chunk_biomes`. Returns `(biome_sections_written, all_ok)`.
 pub fn stream_chunk_biomes_to_world(
@@ -748,26 +994,36 @@ pub fn stream_chunk_biomes_to_world(
     (written, all_ok && written == num_secs)
 }
 
-/// `.Init` hook: reads configured managed dimensions, initializes resident server state,
-/// and registers terrain preview support.
+/// `.Init` hook: reads configured managed dimensions (default `"auto"`), initializes resident
+/// server state, and registers terrain preview support for explicit custom dimensions.
 pub fn on_init() needs { marrow.Core, marrow.Data, marrow.Save } {
     let seed: u64 = marrow.Core.rng_seed()
-    let raw_dims: str = marrow.Save.cfg_get(CFG_MANAGED_DIMS, "2641")
-    let preview_dims: Vec<i32> = parse_managed_dims(raw_dims)
+    let raw_dims: str = marrow.Save.cfg_get(CFG_MANAGED_DIMS, DEFAULT_MANAGED_CONFIG)
+    let (_auto, explicit_dims): (bool, Vec<i32>) = parse_managed_config(raw_dims)
     marrow.state_drop_server<ChunkTurboState>()
     if marrow.state_claim_server<ChunkTurboState>(|| -> ChunkTurboState { build_state(seed, raw_dims) }) is .Some(lease) {
         marrow.state_release<ChunkTurboState>(move lease)
     }
-    let cfg_bytes: [u8; 4] = [0x43u8, 0x54u8, 0x42u8, 0x31u8]
-    let _ = marrow.Core.terrain_preview_config(
-        marrow.PREVIEW_CFG_FLAG_REPLACE_DIM,
-        preview_dims.view_of(),
-        cfg_bytes,
-    )
+    if explicit_dims.len() > 0u64 {
+        let cfg_bytes: [u8; 4] = [0x43u8, 0x54u8, 0x42u8, 0x31u8]
+        let _ = marrow.Core.terrain_preview_config(
+            marrow.PREVIEW_CFG_FLAG_REPLACE_DIM,
+            explicit_dims.view_of(),
+            cfg_bytes,
+        )
+    }
 }
 
-/// `.Shutdown` hook: releases resident server state cleanly.
+/// `.Shutdown` hook: logs session telemetry and releases resident server state cleanly.
 pub fn on_shutdown() needs { marrow.Core } {
+    if marrow.state_try_claim_server<ChunkTurboState>() is .Ready { lease } {
+        let inter: u64 = lease.value.chunks_intercepted
+        let fb: u64 = lease.value.chunks_fallback
+        let secs: u64 = lease.value.sections_streamed
+        let live_n: u64 = lease.value.live_plans.len()
+        marrow.state_release<ChunkTurboState>(move lease)
+        marrow.Core.log(.Info, "shutdown summary: live_dims=${live_n} intercepted=${inter} fallback=${fb} sections=${secs}")
+    }
     marrow.state_drop_server<ChunkTurboState>()
 }
 
@@ -786,57 +1042,147 @@ priv fn run_dim_plan_terrain(mut plan: DimPlan, cx: i32, cz: i32) {
     chunk_turbo_lib.stage_carve_fast(mut plan.work, plan.cfg, plan.compiled, plan.scratch)
 }
 
+priv fn run_live_mc264_terrain(mut plan: LiveMc264Plan, cx: i32, cz: i32) {
+    plan.work.reset(cx, cz, plan.seed)
+    chunk_turbo_lib.mc264_generate_chunk_with_buf(
+        plan.compiled,
+        cx,
+        cz,
+        mut plan.work,
+        mut plan.coarse,
+    )
+}
+
 /// `.ChunkNoise` hook (`HOOK_CHUNK_NOISE`, `ChunkStatus.TERRAIN` on Minecraft 26.4.1):
 ///
-/// For configured managed dimensions, resolves live `Data.dimension_worldgen_info` &
-/// runtime block states, runs ChunkTurbo's terrain pipeline (`noise` + `surface` + `carve`),
-/// streams all `16x16x16` block sections and `4x4x4` quart-biome sections into the active
-/// `ProtoChunk`, and calls `Core.cancel_event()` ONLY when every block and biome section
-/// write succeeds so vanilla `ChunkGenerator.buildTerrain` is skipped cleanly.
-/// On any unmanaged dimension or write failure, returns without cancelling so vanilla
-/// `buildTerrain` runs undisturbed (fail-closed).
+/// - In `"auto"` mode (default), inspects every dimension once via `Data.dimension_worldgen_info`
+///   and `Data.dimension_worldgen_json`. Dimensions whose live `NoiseGeneratorSettings` +
+///   `MaterialRule` compile bit-for-bit (and are aquifer-free and carver-free, such as
+///   `minecraft:end` and compatible custom datapack dimensions) are accelerated directly,
+///   preserving vanilla `ChunkStatus.BIOMES` and falling back to vanilla on structure-overlapping
+///   `beardifier` chunks (`WorldRead.chunk_structure_refs > 0`).
+/// - Unsupported vanilla dimensions (e.g. Overworld aquifers, Nether carvers) are cached as
+///   `DIM_MODE_PASSTHROUGH` so vanilla `ChunkGenerator.buildTerrain` runs untouched.
+/// - Explicitly listed numeric dimension IDs (e.g. `"2641"` or `"auto,2641"`) also support
+///   custom/demo preset generation with full block + quart-biome streaming.
 pub fn on_chunk_noise() needs { marrow.Core, marrow.Data, marrow.WorldRead, marrow.WorldWrite } {
     let ev: marrow.EventContext = marrow.Core.event_context()
     if marrow.state_try_claim_server<ChunkTurboState>() is .Ready { lease } {
-        let managed: bool = is_managed_dim(lease.value.managed_dims, ev.dim)
-        if managed {
-            let plan_idx: u64 = match find_dim_plan_idx(lease.value.dim_plans, ev.dim) {
-                .Some(idx) => idx,
+        let explicit: bool = is_managed_dim(lease.value.managed_dims, ev.dim)
+        if lease.value.auto_all_dims || explicit {
+            let entry: DimEntry = match find_dim_entry_idx(lease.value.dim_entries, ev.dim) {
+                .Some(eidx) => lease.value.dim_entries[eidx],
                 .None => {
-                    let plan: DimPlan = build_dim_plan(ev.dim, lease.value.seed)
-                    lease.value.dim_plans.push(move plan)
-                    lease.value.dim_plans.len() - 1u64
+                    let (live_opt, eff_seed, ns_len): (Option<LiveMc264Plan>, u64, i64) =
+                        try_build_live_mc264_plan(ev.dim, lease.value.seed)
+                    let new_entry: DimEntry = match live_opt {
+                        .Some(live_plan) => {
+                            let h_min: i32 = live_plan.compiled.min_y
+                            let h_tot: i32 = live_plan.compiled.height
+                            let has_bd: bool = live_plan.compiled.uses_beardifier
+                            let pidx: u64 = lease.value.live_plans.len()
+                            lease.value.live_plans.push(move live_plan)
+                            marrow.Core.log(.Info, "dim ${ev.dim}: bound live MC 26.4.1 JSON accelerator (seed=${eff_seed}, y=${h_min}..${h_min + h_tot}, beardifier_guard=${has_bd}, json=${ns_len}B)")
+                            DimEntry {
+                                dim: ev.dim,
+                                mode: DIM_MODE_MC264_LIVE,
+                                plan_idx: pidx,
+                                seed: eff_seed,
+                                noise_settings_json_bytes: ns_len,
+                            }
+                        },
+                        .None => {
+                            if explicit {
+                                let plan: DimPlan = build_dim_plan(ev.dim, lease.value.seed)
+                                let p_seed: u64 = plan.seed
+                                let p_ns: i64 = plan.noise_settings_json_bytes
+                                let pidx: u64 = lease.value.dim_plans.len()
+                                lease.value.dim_plans.push(move plan)
+                                marrow.Core.log(.Info, "dim ${ev.dim}: bound explicit demo preset (seed=${p_seed})")
+                                DimEntry {
+                                    dim: ev.dim,
+                                    mode: DIM_MODE_DEMO_PRESET,
+                                    plan_idx: pidx,
+                                    seed: p_seed,
+                                    noise_settings_json_bytes: p_ns,
+                                }
+                            } else {
+                                marrow.Core.log(.Info, "dim ${ev.dim}: passthrough to vanilla buildTerrain (json=${ns_len}B)")
+                                DimEntry {
+                                    dim: ev.dim,
+                                    mode: DIM_MODE_PASSTHROUGH,
+                                    plan_idx: 0u64,
+                                    seed: eff_seed,
+                                    noise_settings_json_bytes: ns_len,
+                                }
+                            }
+                        },
+                    }
+                    lease.value.dim_entries.push(new_entry)
+                    new_entry
                 },
             }
 
-            // Generate terrain stages (noise + surface + carve); Minecraft's FEATURES /
-            // decoration stage still runs afterward for trees, ores, structures, and light.
-            run_dim_plan_terrain(mut lease.value.dim_plans[plan_idx], ev.cx, ev.cz)
+            if entry.mode == DIM_MODE_MC264_LIVE {
+                let pidx: u64 = entry.plan_idx
+                let needs_beardifier_check: bool = lease.value.live_plans[pidx].compiled.uses_beardifier
+                let has_structure_ref: bool = false
+                if needs_beardifier_check {
+                    let ref_probe: [u64; 1] = [0u64; 1]
+                    if marrow.WorldRead.chunk_structure_refs(ev.dim, ev.cx, ev.cz, mut ref_probe) > 0u32 {
+                        has_structure_ref = true
+                    }
+                }
+                if has_structure_ref {
+                    // Fail-closed: let vanilla apply exact structure beardifier shaping.
+                    lease.value.chunks_fallback += 1u64
+                } else {
+                    run_live_mc264_terrain(mut lease.value.live_plans[pidx], ev.cx, ev.cz)
+                    let (secs_w, blocks_ok): (u64, bool) = stream_chunk_raw_to_world(
+                        ev.dim,
+                        lease.value.live_plans[pidx].work,
+                        lease.value.live_plans[pidx].compiled.air_state,
+                        mut lease.value.sec_palette.view_of_mut(),
+                        mut lease.value.sec_indices.view_of_mut(),
+                    )
+                    lease.value.sections_streamed += secs_w
+                    if blocks_ok {
+                        lease.value.chunks_generated += 1u64
+                        lease.value.chunks_intercepted += 1u64
+                        marrow.Core.cancel_event()
+                    } else {
+                        lease.value.chunks_fallback += 1u64
+                    }
+                }
+            } else if entry.mode == DIM_MODE_DEMO_PRESET {
+                let pidx: u64 = entry.plan_idx
+                run_dim_plan_terrain(mut lease.value.dim_plans[pidx], ev.cx, ev.cz)
 
-            let (secs_w, blocks_ok): (u64, bool) = stream_chunk_to_world(
-                ev.dim,
-                lease.value.dim_plans[plan_idx].work,
-                lease.value.dim_plans[plan_idx].cfg.air_state,
-                lease.value.dim_plans[plan_idx].block_remap,
-                mut lease.value.sec_palette.view_of_mut(),
-                mut lease.value.sec_indices.view_of_mut(),
-            )
-            let (bios_w, biomes_ok): (u64, bool) = stream_chunk_biomes_to_world(
-                ev.dim,
-                lease.value.dim_plans[plan_idx].work,
-                lease.value.dim_plans[plan_idx].biome_hashes,
-                mut lease.value.bio_palette.view_of_mut(),
-                mut lease.value.bio_indices.view_of_mut(),
-            )
+                let (secs_w, blocks_ok): (u64, bool) = stream_chunk_to_world(
+                    ev.dim,
+                    lease.value.dim_plans[pidx].work,
+                    lease.value.dim_plans[pidx].cfg.air_state,
+                    lease.value.dim_plans[pidx].block_remap,
+                    mut lease.value.sec_palette.view_of_mut(),
+                    mut lease.value.sec_indices.view_of_mut(),
+                )
+                let (bios_w, biomes_ok): (u64, bool) = stream_chunk_biomes_to_world(
+                    ev.dim,
+                    lease.value.dim_plans[pidx].work,
+                    lease.value.dim_plans[pidx].biome_hashes,
+                    mut lease.value.bio_palette.view_of_mut(),
+                    mut lease.value.bio_indices.view_of_mut(),
+                )
 
-            lease.value.sections_streamed += secs_w
-            lease.value.biome_sections_streamed += bios_w
-            if blocks_ok && biomes_ok {
-                lease.value.chunks_generated += 1u64
-                lease.value.chunks_intercepted += 1u64
-                marrow.Core.cancel_event()
-            } else {
-                lease.value.chunks_fallback += 1u64
+                lease.value.sections_streamed += secs_w
+                lease.value.biome_sections_streamed += bios_w
+                if blocks_ok && biomes_ok {
+                    lease.value.chunks_generated += 1u64
+                    lease.value.chunks_intercepted += 1u64
+                    marrow.Core.cancel_event()
+                } else {
+                    lease.value.chunks_fallback += 1u64
+                }
             }
         }
         marrow.state_release<ChunkTurboState>(move lease)
@@ -848,8 +1194,10 @@ pub fn on_chunk_noise() needs { marrow.Core, marrow.Data, marrow.WorldRead, marr
 pub fn on_chunk_gen() needs { marrow.Core, marrow.WorldRead } {
     let ev: marrow.EventContext = marrow.Core.event_context()
     if marrow.state_try_claim_server<ChunkTurboState>() is .Ready { lease } {
-        if is_managed_dim(lease.value.managed_dims, ev.dim) {
-            lease.value.chunks_post_gen_observed += 1u64
+        if find_dim_entry_idx(lease.value.dim_entries, ev.dim) is .Some(eidx) {
+            if lease.value.dim_entries[eidx].mode != DIM_MODE_PASSTHROUGH {
+                lease.value.chunks_post_gen_observed += 1u64
+            }
         }
         marrow.state_release<ChunkTurboState>(move lease)
     }
@@ -1218,13 +1566,18 @@ pub fn on_service_call(
                 wire.put_u64_le(mut resp.view_of_mut(), 8u64, lease.value.chunks_intercepted)
                 wire.put_u64_le(mut resp.view_of_mut(), 16u64, lease.value.chunks_fallback)
                 wire.put_u64_le(mut resp.view_of_mut(), 24u64, lease.value.biome_sections_streamed)
-                wire.put_u64_le(mut resp.view_of_mut(), 32u64, lease.value.dim_plans.len())
-                let first_seed: u64 = if lease.value.dim_plans.len() > 0u64 {
+                let active_plans: u64 = lease.value.live_plans.len() + lease.value.dim_plans.len()
+                wire.put_u64_le(mut resp.view_of_mut(), 32u64, active_plans)
+                let first_seed: u64 = if lease.value.live_plans.len() > 0u64 {
+                    lease.value.live_plans[0u64].seed
+                } else if lease.value.dim_plans.len() > 0u64 {
                     lease.value.dim_plans[0u64].seed
                 } else {
                     lease.value.seed
                 }
-                let first_json: i64 = if lease.value.dim_plans.len() > 0u64 {
+                let first_json: i64 = if lease.value.live_plans.len() > 0u64 {
+                    lease.value.live_plans[0u64].noise_settings_json_bytes
+                } else if lease.value.dim_plans.len() > 0u64 {
                     lease.value.dim_plans[0u64].noise_settings_json_bytes
                 } else {
                     -1i64

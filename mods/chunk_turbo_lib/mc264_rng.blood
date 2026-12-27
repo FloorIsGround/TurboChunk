@@ -1,0 +1,437 @@
+namespace chunk_turbo_lib
+
+// Exact Minecraft 26.4.1 worldgen random number generators:
+//   - `LegacyRng`: Java 48-bit LCG (`LegacyRandomSource` + `LegacyPositionalRandomFactory`)
+//   - `XoroshiroRng`: `Xoroshiro128++` (`XoroshiroRandomSource` + SplitMix64 + MD5 `fromHashOf`)
+//
+// All arithmetic uses explicit wrapping/bitmasking to match JVM semantics bit-for-bit.
+
+priv const LEGACY_MUL: u64 = 25_214_903_917u64
+priv const LEGACY_ADD: u64 = 11u64
+priv const LEGACY_MASK: u64 = 0x0000_FFFF_FFFF_FFFFu64
+priv const DOUBLE_UNIT: f64 = 1.1102230246251565e-16f64 // 2^-53
+priv const FLOAT_UNIT: f32 = 5.9604645e-8f32            // 2^-24
+
+/// Exact Minecraft 26.4.1 `LegacyRandomSource` (48-bit LCG).
+@derive(Copy, Eq)
+pub struct LegacyRng {
+    pub state: u64
+}
+
+@overflow(wrap)
+pub fn LegacyRng.new(seed: u64) -> LegacyRng {
+    LegacyRng { state: (seed ^ LEGACY_MUL) & LEGACY_MASK }
+}
+
+@overflow(wrap)
+pub fn LegacyRng.next_bits(mut r: LegacyRng, bits: u32) -> i32 {
+    r.state = (r.state * LEGACY_MUL + LEGACY_ADD) & LEGACY_MASK
+    (r.state >> (48u32 - bits).to_u64()).to_i32()
+}
+
+@overflow(wrap)
+pub fn LegacyRng.next_int(mut r: LegacyRng) -> i32 {
+    r.next_bits(32u32)
+}
+
+@overflow(wrap)
+pub fn LegacyRng.next_int_bound(mut r: LegacyRng, bound: i32) -> i32 {
+    if bound <= 0i32 {
+        return 0i32
+    }
+    if (bound & (bound - 1i32)) == 0i32 {
+        let bits: i64 = r.next_bits(31u32).to_i64()
+        return ((bound.to_i64() * bits) >> 31i64).to_i32()
+    }
+    while true {
+        let bits: i32 = r.next_bits(31u32)
+        let val: i32 = bits % bound
+        if bits - val + (bound - 1i32) >= 0i32 {
+            return val
+        }
+    }
+    0i32
+}
+
+@overflow(wrap)
+pub fn LegacyRng.next_long(mut r: LegacyRng) -> u64 {
+    let hi: i64 = r.next_bits(32u32).to_i64()
+    let lo: i64 = r.next_bits(32u32).to_i64()
+    ((hi << 32i64) + lo).to_u64()
+}
+
+@overflow(wrap)
+pub fn LegacyRng.next_double(mut r: LegacyRng) -> f64 {
+    let hi: u64 = r.next_bits(26u32).to_u64()
+    let lo: u64 = r.next_bits(27u32).to_u64()
+    ((hi << 27u64) + lo).to_f64() * DOUBLE_UNIT
+}
+
+@overflow(wrap)
+pub fn LegacyRng.next_float(mut r: LegacyRng) -> f32 {
+    r.next_bits(24u32).to_f32() * FLOAT_UNIT
+}
+
+@overflow(wrap)
+pub fn LegacyRng.consume_count(mut r: LegacyRng, count: u32) {
+    let i: u32 = 0u32
+    while i < count {
+        let _ = r.next_int()
+        i += 1u32
+    }
+}
+
+/// Exact Java `Mth.getSeed(int x, int y, int z)` used by `PositionalRandomFactory.at`.
+@overflow(wrap)
+pub fn mc_mth_get_seed(x: i32, y: i32, z: i32) -> u64 {
+    let i: i64 = (x.to_i64() * 3_129_871i64) ^ (z.to_i64() * 116_129_781i64) ^ y.to_i64()
+    let j: i64 = i * i * 42_317_861i64 + i * 11i64
+    (j >> 16i64).to_u64()
+}
+
+/// Exact Java `String.hashCode()` for ASCII/UTF-8 identifiers.
+@overflow(wrap)
+pub fn java_string_hash(s: str) -> i32 {
+    let bytes: [u8] = s
+    let h: i32 = 0i32
+    let i: u64 = 0u64
+    while i < bytes.len() {
+        h = h * 31i32 + bytes[i].to_i32()
+        i += 1u64
+    }
+    h
+}
+
+/// Exact Minecraft `LegacyPositionalRandomFactory`.
+@derive(Copy, Eq)
+pub struct LegacyPositionalRng {
+    pub seed: u64
+}
+
+pub fn LegacyPositionalRng.from_world_seed(world_seed: u64) -> LegacyPositionalRng {
+    let r: LegacyRng = LegacyRng.new(world_seed)
+    LegacyPositionalRng { seed: r.next_long() }
+}
+
+@overflow(wrap)
+pub fn LegacyPositionalRng.at(p: LegacyPositionalRng, x: i32, y: i32, z: i32) -> LegacyRng {
+    LegacyRng.new(mc_mth_get_seed(x, y, z) ^ p.seed)
+}
+
+@overflow(wrap)
+pub fn LegacyPositionalRng.from_hash_of(p: LegacyPositionalRng, name: str) -> LegacyRng {
+    let h: u64 = java_string_hash(name).to_i64().to_u64()
+    LegacyRng.new(h ^ p.seed)
+}
+
+// ============================================================================
+// Xoroshiro128++ (`XoroshiroRandomSource` + SplitMix64 + MD5 `fromHashOf`)
+// ============================================================================
+
+@overflow(wrap)
+priv fn rotl64(x: u64, k: u32) -> u64 {
+    (x << k.to_u64()) | (x >> (64u32 - k).to_u64())
+}
+
+@overflow(wrap)
+priv fn rotl32(x: u32, k: u32) -> u32 {
+    (x << k) | (x >> (32u32 - k))
+}
+
+@overflow(wrap)
+pub fn mc_mix_stafford13(z_in: u64) -> u64 {
+    let z: u64 = (z_in ^ (z_in >> 30u64)) * 0xBF58_476D_1CE4_E5B9u64
+    z = (z ^ (z >> 27u64)) * 0x94D0_49BB_1331_11EBu64
+    z ^ (z >> 31u64)
+}
+
+@overflow(wrap)
+pub fn mc_upgrade_seed_to_128bit(seed: u64) -> (u64, u64) {
+    let lo_raw: u64 = seed ^ 0x6A09_E667_F3BC_C909u64
+    let hi_raw: u64 = lo_raw + 0x9E37_79B9_7F4A_7C15u64
+    (mc_mix_stafford13(lo_raw), mc_mix_stafford13(hi_raw))
+}
+
+/// Exact Minecraft 26.4.1 `XoroshiroRandomSource` (Xoroshiro128++).
+@derive(Copy, Eq)
+pub struct XoroshiroRng {
+    pub lo: u64
+    pub hi: u64
+}
+
+pub fn XoroshiroRng.from_lo_hi(lo_in: u64, hi_in: u64) -> XoroshiroRng {
+    if (lo_in | hi_in) == 0u64 {
+        XoroshiroRng {
+            lo: 0x9E37_79B9_7F4A_7C15u64,
+            hi: 0x6A09_E667_F3BC_C909u64,
+        }
+    } else {
+        XoroshiroRng { lo: lo_in, hi: hi_in }
+    }
+}
+
+pub fn XoroshiroRng.new(seed: u64) -> XoroshiroRng {
+    let (lo, hi): (u64, u64) = mc_upgrade_seed_to_128bit(seed)
+    XoroshiroRng.from_lo_hi(lo, hi)
+}
+
+@overflow(wrap)
+pub fn XoroshiroRng.next_long(mut r: XoroshiroRng) -> u64 {
+    let s0: u64 = r.lo
+    let s1: u64 = r.hi
+    let res: u64 = rotl64(s0 + s1, 17u32) + s0
+    let t: u64 = s1 ^ s0
+    r.lo = rotl64(s0, 49u32) ^ t ^ (t << 21u64)
+    r.hi = rotl64(t, 28u32)
+    res
+}
+
+@overflow(wrap)
+pub fn XoroshiroRng.next_bits(mut r: XoroshiroRng, bits: u32) -> u64 {
+    r.next_long() >> (64u32 - bits).to_u64()
+}
+
+@overflow(wrap)
+pub fn XoroshiroRng.next_int(mut r: XoroshiroRng) -> i32 {
+    (r.next_long() & 0xFFFF_FFFFu64).to_i32()
+}
+
+@overflow(wrap)
+pub fn XoroshiroRng.next_int_bound(mut r: XoroshiroRng, bound: i32) -> i32 {
+    if bound <= 0i32 { return 0i32 }
+    let b: u64 = bound.to_u64()
+    let rv: u64 = r.next_long() & 0xFFFF_FFFFu64
+    let prod: u64 = rv * b
+    let lo: u64 = prod & 0xFFFF_FFFFu64
+    if lo < b {
+        let thresh: u64 = (0u64 - b) % b
+        while lo < thresh {
+            rv = r.next_long() & 0xFFFF_FFFFu64
+            prod = rv * b
+            lo = prod & 0xFFFF_FFFFu64
+        }
+    }
+    (prod >> 32u64).to_i32()
+}
+
+@overflow(wrap)
+pub fn XoroshiroRng.next_double(mut r: XoroshiroRng) -> f64 {
+    r.next_bits(53u32).to_f64() * DOUBLE_UNIT
+}
+
+@overflow(wrap)
+pub fn XoroshiroRng.next_float(mut r: XoroshiroRng) -> f32 {
+    r.next_bits(24u32).to_f32() * FLOAT_UNIT
+}
+
+/// RFC 1321 MD5 returning `(lo_be, hi_be)` as big-endian `u64` pair, matching
+/// Minecraft's `RandomSupport.seedFromHashOf(String)` (`Longs.fromByteArray` on MD5 digest).
+@overflow(wrap)
+pub fn mc_md5_seed_128(s: str) -> (u64, u64) {
+    let k: [u32; 64] = [
+        0xD76A_A478u32, 0xE8C7_B756u32, 0x2420_70DBu32, 0xC1BD_CEEEu32,
+        0xF57C_0FAFu32, 0x4787_C62Au32, 0xA830_4613u32, 0xFD46_9501u32,
+        0x6980_98D8u32, 0x8B44_F7AFu32, 0xFFFF_5BB1u32, 0x895C_D7BEu32,
+        0x6B90_1122u32, 0xFD98_7193u32, 0xA679_438Eu32, 0x49B4_0821u32,
+        0xF61E_2562u32, 0xC040_B340u32, 0x265E_5A51u32, 0xE9B6_C7AAu32,
+        0xD62F_105Du32, 0x0244_1453u32, 0xD8A1_E681u32, 0xE7D3_FBC8u32,
+        0x21E1_CDE6u32, 0xC337_07D6u32, 0xF4D5_0D87u32, 0x455A_14EDu32,
+        0xA9E3_E905u32, 0xFCEF_A3F8u32, 0x676F_02D9u32, 0x8D2A_4C8Au32,
+        0xFFFA_3942u32, 0x8771_F681u32, 0x6D9D_6122u32, 0xFDE5_380Cu32,
+        0xA4BE_EA44u32, 0x4BDE_CFA9u32, 0xF6BB_4B60u32, 0xBEBF_BC70u32,
+        0x289B_7EC6u32, 0xEAA1_27FAu32, 0xD4EF_3085u32, 0x0488_1D05u32,
+        0xD9D4_D039u32, 0xE6DB_99E5u32, 0x1FA2_7CF8u32, 0xC4AC_5665u32,
+        0xF429_2244u32, 0x432A_FF97u32, 0xAB94_23A7u32, 0xFC93_A039u32,
+        0x655B_59C3u32, 0x8F0C_CC92u32, 0xFFEF_F47Du32, 0x8584_5DD1u32,
+        0x6FA8_7E4Fu32, 0xFE2C_E6E0u32, 0xA301_4314u32, 0x4E08_11A1u32,
+        0xF753_7E82u32, 0xBD3A_F235u32, 0x2AD7_D2BBu32, 0xEB86_D391u32,
+    ]
+    let r: [u32; 64] = [
+        7u32, 12u32, 17u32, 22u32, 7u32, 12u32, 17u32, 22u32,
+        7u32, 12u32, 17u32, 22u32, 7u32, 12u32, 17u32, 22u32,
+        5u32,  9u32, 14u32, 20u32, 5u32,  9u32, 14u32, 20u32,
+        5u32,  9u32, 14u32, 20u32, 5u32,  9u32, 14u32, 20u32,
+        4u32, 11u32, 16u32, 23u32, 4u32, 11u32, 16u32, 23u32,
+        4u32, 11u32, 16u32, 23u32, 4u32, 11u32, 16u32, 23u32,
+        6u32, 10u32, 15u32, 21u32, 6u32, 10u32, 15u32, 21u32,
+        6u32, 10u32, 15u32, 21u32, 6u32, 10u32, 15u32, 21u32,
+    ]
+
+    let src: [u8] = s
+    let orig_len: u64 = src.len()
+    let padded_len: u64 = ((orig_len + 9u64 + 63u64) / 64u64) * 64u64
+    let buf: Vec<u8> = Vec.filled<u8>(padded_len, 0u8)
+    let i: u64 = 0u64
+    while i < orig_len {
+        buf[i] = src[i]
+        i += 1u64
+    }
+    buf[orig_len] = 0x80u8
+    let bit_len: u64 = orig_len * 8u64
+    wire.put_u64_le(mut buf.view_of_mut(), padded_len - 8u64, bit_len)
+
+    let a0: u32 = 0x6745_2301u32
+    let b0: u32 = 0xEFCD_AB89u32
+    let c0: u32 = 0x98BA_DCFEu32
+    let d0: u32 = 0x1032_5476u32
+
+    let off: u64 = 0u64
+    while off < padded_len {
+        let m: [u32; 16] = [0u32; 16]
+        let wi: u64 = 0u64
+        while wi < 16u64 {
+            m[wi] = wire.get_u32_le(buf.view_of(), off + wi * 4u64)
+            wi += 1u64
+        }
+        let a: u32 = a0
+        let b: u32 = b0
+        let c: u32 = c0
+        let d: u32 = d0
+        let step: u64 = 0u64
+        while step < 64u64 {
+            let f: u32 = 0u32
+            let g: u64 = 0u64
+            if step < 16u64 {
+                f = (b & c) | ((b ^ 0xFFFF_FFFFu32) & d)
+                g = step
+            } else if step < 32u64 {
+                f = (d & b) | ((d ^ 0xFFFF_FFFFu32) & c)
+                g = (5u64 * step + 1u64) % 16u64
+            } else if step < 48u64 {
+                f = b ^ c ^ d
+                g = (3u64 * step + 5u64) % 16u64
+            } else {
+                f = c ^ (b | (d ^ 0xFFFF_FFFFu32))
+                g = (7u64 * step) % 16u64
+            }
+            let tmp: u32 = d
+            d = c
+            c = b
+            b = b + rotl32(a + f + k[step] + m[g], r[step])
+            a = tmp
+            step += 1u64
+        }
+        a0 += a
+        b0 += b
+        c0 += c
+        d0 += d
+        off += 64u64
+    }
+
+    let digest: [u8; 16] = [0u8; 16]
+    wire.put_u32_le(mut digest, 0u64, a0)
+    wire.put_u32_le(mut digest, 4u64, b0)
+    wire.put_u32_le(mut digest, 8u64, c0)
+    wire.put_u32_le(mut digest, 12u64, d0)
+
+    let hi_be: u64 = 0u64
+    let lo_be: u64 = 0u64
+    let bi: u64 = 0u64
+    while bi < 8u64 {
+        hi_be = (hi_be << 8u64) | digest[bi].to_u64()
+        lo_be = (lo_be << 8u64) | digest[8u64 + bi].to_u64()
+        bi += 1u64
+    }
+    (hi_be, lo_be)
+}
+
+/// Exact Minecraft `XoroshiroPositionalRandomFactory`.
+@derive(Copy, Eq)
+pub struct XoroshiroPositionalRng {
+    pub lo: u64
+    pub hi: u64
+}
+
+pub fn XoroshiroPositionalRng.from_world_seed(world_seed: u64) -> XoroshiroPositionalRng {
+    let r: XoroshiroRng = XoroshiroRng.new(world_seed)
+    let lo: u64 = r.next_long()
+    let hi: u64 = r.next_long()
+    XoroshiroPositionalRng { lo: lo, hi: hi }
+}
+
+@overflow(wrap)
+pub fn XoroshiroPositionalRng.at(p: XoroshiroPositionalRng, x: i32, y: i32, z: i32) -> XoroshiroRng {
+    let ps: u64 = mc_mth_get_seed(x, y, z)
+    XoroshiroRng.from_lo_hi(ps ^ p.lo, p.hi)
+}
+
+@overflow(wrap)
+pub fn XoroshiroPositionalRng.from_hash_of(p: XoroshiroPositionalRng, name: str) -> XoroshiroRng {
+    let (h_lo, h_hi): (u64, u64) = mc_md5_seed_128(name)
+    XoroshiroRng.from_lo_hi(h_lo ^ p.lo, h_hi ^ p.hi)
+}
+
+/// Unified RNG wrapper supporting both `LegacyRandomSource` and `XoroshiroRandomSource`.
+@derive(Copy, Eq)
+pub enum McRng {
+    Legacy(LegacyRng)
+    Xoroshiro(XoroshiroRng)
+}
+
+pub fn McRng.next_double(mut m: McRng) -> f64 {
+    match m {
+        .Legacy(r) => {
+            let rv: LegacyRng = r
+            let v: f64 = rv.next_double()
+            m = .Legacy(rv)
+            v
+        },
+        .Xoroshiro(r) => {
+            let rv: XoroshiroRng = r
+            let v: f64 = rv.next_double()
+            m = .Xoroshiro(rv)
+            v
+        },
+    }
+}
+
+pub fn McRng.next_int_bound(mut m: McRng, bound: i32) -> i32 {
+    match m {
+        .Legacy(r) => {
+            let rv: LegacyRng = r
+            let v: i32 = rv.next_int_bound(bound)
+            m = .Legacy(rv)
+            v
+        },
+        .Xoroshiro(r) => {
+            let rv: XoroshiroRng = r
+            let v: i32 = rv.next_int_bound(bound)
+            m = .Xoroshiro(rv)
+            v
+        },
+    }
+}
+
+pub fn McRng.next_float(mut m: McRng) -> f32 {
+    match m {
+        .Legacy(r) => {
+            let rv: LegacyRng = r
+            let v: f32 = rv.next_float()
+            m = .Legacy(rv)
+            v
+        },
+        .Xoroshiro(r) => {
+            let rv: XoroshiroRng = r
+            let v: f32 = rv.next_float()
+            m = .Xoroshiro(rv)
+            v
+        },
+    }
+}
+
+pub fn McRng.next_long(mut m: McRng) -> u64 {
+    match m {
+        .Legacy(r) => {
+            let rv: LegacyRng = r
+            let v: u64 = rv.next_long()
+            m = .Legacy(rv)
+            v
+        },
+        .Xoroshiro(r) => {
+            let rv: XoroshiroRng = r
+            let v: u64 = rv.next_long()
+            m = .Xoroshiro(rv)
+            v
+        },
+    }
+}

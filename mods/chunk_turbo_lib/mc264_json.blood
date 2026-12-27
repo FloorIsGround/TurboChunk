@@ -1,0 +1,427 @@
+namespace chunk_turbo_lib
+
+// Compact, zero-dependency, arena-based UTF-8 JSON parser for live Marrow
+// `Data.dimension_worldgen_json` payloads (NoiseGeneratorSettings, BiomeSource, MaterialRule).
+// Fail-closed on syntax errors, unbounded nesting (> 64), or truncated input.
+
+pub const JSON_NULL: u8 = 0u8
+pub const JSON_BOOL: u8 = 1u8
+pub const JSON_NUM: u8 = 2u8
+pub const JSON_STR: u8 = 3u8
+pub const JSON_ARR: u8 = 4u8
+pub const JSON_OBJ: u8 = 5u8
+
+priv const JSON_MAX_DEPTH: u32 = 64u32
+
+@derive(Copy, Eq)
+pub struct JsonNode {
+    pub kind: u8
+    pub bool_val: bool
+    pub num_val: f64
+    /// For `JSON_STR`: index into `doc.strings`.
+    /// For `JSON_ARR`: start index into `doc.arr_items`.
+    /// For `JSON_OBJ`: start index into `doc.obj_keys` / `doc.obj_vals`.
+    pub start: u32
+    /// Element count for `JSON_ARR` / `JSON_OBJ`.
+    pub len: u32
+}
+
+pub struct JsonDoc {
+    pub root: u32
+    pub nodes: Vec<JsonNode>
+    pub strings: Vec<str>
+    pub arr_items: Vec<u32>
+    pub obj_keys: Vec<u32>
+    pub obj_vals: Vec<u32>
+}
+
+priv struct JsonParser {
+    pub pos: u64
+    pub depth: u32
+    pub ok: bool
+    pub nodes: Vec<JsonNode>
+    pub strings: Vec<str>
+    pub arr_items: Vec<u32>
+    pub obj_keys: Vec<u32>
+    pub obj_vals: Vec<u32>
+}
+
+priv fn jp_skip_ws(src: [u8], mut p: JsonParser) {
+    let n: u64 = src.len()
+    while p.pos < n {
+        let b: u8 = src[p.pos]
+        if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 {
+            p.pos += 1u64
+        } else {
+            break
+        }
+    }
+}
+
+priv fn jp_parse_str_raw(src: [u8], mut p: JsonParser) -> Option<u32> {
+    let n: u64 = src.len()
+    if p.pos >= n || src[p.pos] != 34u8 {
+        p.ok = false
+        return .None
+    }
+    p.pos += 1u64
+    let buf: Vec<u8> = Vec.new<u8>()
+    while p.pos < n {
+        let b: u8 = src[p.pos]
+        p.pos += 1u64
+        if b == 34u8 {
+            let s: str = std.text.from_utf8_slice(buf.view_of()) ?? ""
+            let idx: u32 = p.strings.len().to_u32()
+            p.strings.push(move s)
+            return .Some(idx)
+        }
+        if b == 92u8 {
+            if p.pos >= n { p.ok = false; return .None }
+            let esc: u8 = src[p.pos]
+            p.pos += 1u64
+            if esc == 34u8 || esc == 92u8 || esc == 47u8 {
+                buf.push(esc)
+            } else if esc == 98u8 {
+                buf.push(8u8)
+            } else if esc == 102u8 {
+                buf.push(12u8)
+            } else if esc == 110u8 {
+                buf.push(10u8)
+            } else if esc == 114u8 {
+                buf.push(13u8)
+            } else if esc == 116u8 {
+                buf.push(9u8)
+            } else if esc == 117u8 {
+                if p.pos + 4u64 > n { p.ok = false; return .None }
+                let .Some(h0) = prim.hex_nibble(src[p.pos]) else { p.ok = false; return .None }
+                let .Some(h1) = prim.hex_nibble(src[p.pos + 1u64]) else { p.ok = false; return .None }
+                let .Some(h2) = prim.hex_nibble(src[p.pos + 2u64]) else { p.ok = false; return .None }
+                let .Some(h3) = prim.hex_nibble(src[p.pos + 3u64]) else { p.ok = false; return .None }
+                p.pos += 4u64
+                let cp: u32 = (h0.to_u32() << 12u32) | (h1.to_u32() << 8u32) | (h2.to_u32() << 4u32) | h3.to_u32()
+                if cp < 0x80u32 {
+                    buf.push(cp.to_u8())
+                } else if cp < 0x800u32 {
+                    buf.push((0xC0u32 | (cp >> 6u32)).to_u8())
+                    buf.push((0x80u32 | (cp & 0x3Fu32)).to_u8())
+                } else {
+                    buf.push((0xE0u32 | (cp >> 12u32)).to_u8())
+                    buf.push((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+                    buf.push((0x80u32 | (cp & 0x3Fu32)).to_u8())
+                }
+            } else {
+                p.ok = false
+                return .None
+            }
+        } else {
+            buf.push(b)
+        }
+    }
+    p.ok = false
+    .None
+}
+
+priv fn jp_parse_num(src: [u8], mut p: JsonParser) -> Option<f64> {
+    let n: u64 = src.len()
+    let start: u64 = p.pos
+    if p.pos < n && src[p.pos] == 45u8 {
+        p.pos += 1u64
+    }
+    let neg: bool = p.pos > start
+    let int_digits: u64 = 0u64
+    let val: f64 = 0.0f64
+    while p.pos < n && src[p.pos] >= 48u8 && src[p.pos] <= 57u8 {
+        val = val * 10.0f64 + (src[p.pos] - 48u8).to_f64()
+        p.pos += 1u64
+        int_digits += 1u64
+    }
+    if int_digits == 0u64 {
+        p.ok = false
+        return .None
+    }
+    let frac_scale: f64 = 1.0f64
+    if p.pos < n && src[p.pos] == 46u8 {
+        p.pos += 1u64
+        let frac_digits: u64 = 0u64
+        while p.pos < n && src[p.pos] >= 48u8 && src[p.pos] <= 57u8 {
+            if frac_digits < 18u64 {
+                val = val * 10.0f64 + (src[p.pos] - 48u8).to_f64()
+                frac_scale *= 10.0f64
+            }
+            p.pos += 1u64
+            frac_digits += 1u64
+        }
+        if frac_digits == 0u64 {
+            p.ok = false
+            return .None
+        }
+    }
+    let exp_val: i32 = 0i32
+    if p.pos < n && (src[p.pos] == 101u8 || src[p.pos] == 69u8) {
+        p.pos += 1u64
+        let exp_neg: bool = false
+        if p.pos < n && src[p.pos] == 45u8 {
+            exp_neg = true
+            p.pos += 1u64
+        } else if p.pos < n && src[p.pos] == 43u8 {
+            p.pos += 1u64
+        }
+        let exp_digits: u64 = 0u64
+        while p.pos < n && src[p.pos] >= 48u8 && src[p.pos] <= 57u8 {
+            if exp_val < 1000i32 {
+                exp_val = exp_val * 10i32 + (src[p.pos] - 48u8).to_i32()
+            }
+            p.pos += 1u64
+            exp_digits += 1u64
+        }
+        if exp_digits == 0u64 {
+            p.ok = false
+            return .None
+        }
+        if exp_neg { exp_val = -exp_val }
+    }
+    let res: f64 = val / frac_scale
+    if exp_val > 0i32 {
+        let e: i32 = 0i32
+        while e < exp_val && e < 308i32 {
+            res *= 10.0f64
+            e += 1i32
+        }
+    } else if exp_val < 0i32 {
+        let e: i32 = 0i32
+        let lim: i32 = -exp_val
+        while e < lim && e < 325i32 {
+            res /= 10.0f64
+            e += 1i32
+        }
+    }
+    if neg { res = -res }
+    .Some(res)
+}
+
+priv fn jp_match_lit(src: [u8], mut p: JsonParser, lit: str) -> bool {
+    let lb: [u8] = lit
+    let ln: u64 = lb.len()
+    if p.pos + ln > src.len() { return false }
+    let i: u64 = 0u64
+    while i < ln {
+        if src[p.pos + i] != lb[i] { return false }
+        i += 1u64
+    }
+    p.pos += ln
+    true
+}
+
+priv fn jp_parse_value(src: [u8], mut p: JsonParser) -> u32 {
+    jp_skip_ws(src, mut p)
+    if !p.ok || p.pos >= src.len() || p.depth > JSON_MAX_DEPTH {
+        p.ok = false
+        return 0u32
+    }
+    let b: u8 = src[p.pos]
+    if b == 34u8 {
+        let .Some(sidx) = jp_parse_str_raw(src, mut p) else { return 0u32 }
+        let idx: u32 = p.nodes.len().to_u32()
+        p.nodes.push(JsonNode { kind: JSON_STR, bool_val: false, num_val: 0.0f64, start: sidx, len: 0u32 })
+        return idx
+    }
+    if b == 123u8 {
+        // Object `{ ... }`
+        p.pos += 1u64
+        p.depth += 1u32
+        let keys: Vec<u32> = Vec.new<u32>()
+        let vals: Vec<u32> = Vec.new<u32>()
+        jp_skip_ws(src, mut p)
+        if p.pos < src.len() && src[p.pos] == 125u8 {
+            p.pos += 1u64
+        } else {
+            while p.ok {
+                jp_skip_ws(src, mut p)
+                let .Some(kidx) = jp_parse_str_raw(src, mut p) else { p.ok = false; break }
+                jp_skip_ws(src, mut p)
+                if p.pos >= src.len() || src[p.pos] != 58u8 { p.ok = false; break }
+                p.pos += 1u64
+                let vidx: u32 = jp_parse_value(src, mut p)
+                if !p.ok { break }
+                keys.push(kidx)
+                vals.push(vidx)
+                jp_skip_ws(src, mut p)
+                if p.pos < src.len() && src[p.pos] == 44u8 {
+                    p.pos += 1u64
+                } else if p.pos < src.len() && src[p.pos] == 125u8 {
+                    p.pos += 1u64
+                    break
+                } else {
+                    p.ok = false
+                    break
+                }
+            }
+        }
+        p.depth -= 1u32
+        let start: u32 = p.obj_keys.len().to_u32()
+        let count: u32 = keys.len().to_u32()
+        let i: u64 = 0u64
+        while i < keys.len() {
+            p.obj_keys.push(keys[i])
+            p.obj_vals.push(vals[i])
+            i += 1u64
+        }
+        let idx: u32 = p.nodes.len().to_u32()
+        p.nodes.push(JsonNode { kind: JSON_OBJ, bool_val: false, num_val: 0.0f64, start: start, len: count })
+        return idx
+    }
+    if b == 91u8 {
+        // Array `[ ... ]`
+        p.pos += 1u64
+        p.depth += 1u32
+        let elems: Vec<u32> = Vec.new<u32>()
+        jp_skip_ws(src, mut p)
+        if p.pos < src.len() && src[p.pos] == 93u8 {
+            p.pos += 1u64
+        } else {
+            while p.ok {
+                let eidx: u32 = jp_parse_value(src, mut p)
+                if !p.ok { break }
+                elems.push(eidx)
+                jp_skip_ws(src, mut p)
+                if p.pos < src.len() && src[p.pos] == 44u8 {
+                    p.pos += 1u64
+                } else if p.pos < src.len() && src[p.pos] == 93u8 {
+                    p.pos += 1u64
+                    break
+                } else {
+                    p.ok = false
+                    break
+                }
+            }
+        }
+        p.depth -= 1u32
+        let start: u32 = p.arr_items.len().to_u32()
+        let count: u32 = elems.len().to_u32()
+        let i: u64 = 0u64
+        while i < elems.len() {
+            p.arr_items.push(elems[i])
+            i += 1u64
+        }
+        let idx: u32 = p.nodes.len().to_u32()
+        p.nodes.push(JsonNode { kind: JSON_ARR, bool_val: false, num_val: 0.0f64, start: start, len: count })
+        return idx
+    }
+    if b == 116u8 {
+        if jp_match_lit(src, mut p, "true") {
+            let idx: u32 = p.nodes.len().to_u32()
+            p.nodes.push(JsonNode { kind: JSON_BOOL, bool_val: true, num_val: 0.0f64, start: 0u32, len: 0u32 })
+            return idx
+        }
+        p.ok = false
+        return 0u32
+    }
+    if b == 102u8 {
+        if jp_match_lit(src, mut p, "false") {
+            let idx: u32 = p.nodes.len().to_u32()
+            p.nodes.push(JsonNode { kind: JSON_BOOL, bool_val: false, num_val: 0.0f64, start: 0u32, len: 0u32 })
+            return idx
+        }
+        p.ok = false
+        return 0u32
+    }
+    if b == 110u8 {
+        if jp_match_lit(src, mut p, "null") {
+            let idx: u32 = p.nodes.len().to_u32()
+            p.nodes.push(JsonNode { kind: JSON_NULL, bool_val: false, num_val: 0.0f64, start: 0u32, len: 0u32 })
+            return idx
+        }
+        p.ok = false
+        return 0u32
+    }
+    if b == 45u8 || (b >= 48u8 && b <= 57u8) {
+        let .Some(nv) = jp_parse_num(src, mut p) else { return 0u32 }
+        let idx: u32 = p.nodes.len().to_u32()
+        p.nodes.push(JsonNode { kind: JSON_NUM, bool_val: false, num_val: nv, start: 0u32, len: 0u32 })
+        return idx
+    }
+    p.ok = false
+    0u32
+}
+
+/// Parses UTF-8 JSON bytes into a `JsonDoc` arena; returns `.None` on any syntax error.
+pub fn JsonDoc.parse(src: [u8]) -> Option<JsonDoc> {
+    let p: JsonParser = JsonParser {
+        pos: 0u64,
+        depth: 0u32,
+        ok: true,
+        nodes: Vec.with_capacity<JsonNode>(64u64),
+        strings: Vec.with_capacity<str>(32u64),
+        arr_items: Vec.with_capacity<u32>(32u64),
+        obj_keys: Vec.with_capacity<u32>(64u64),
+        obj_vals: Vec.with_capacity<u32>(64u64),
+    }
+    let root: u32 = jp_parse_value(src, mut p)
+    jp_skip_ws(src, mut p)
+    if !p.ok || p.pos != src.len() {
+        return .None
+    }
+    .Some(JsonDoc {
+        root: root,
+        nodes: move p.nodes,
+        strings: move p.strings,
+        arr_items: move p.arr_items,
+        obj_keys: move p.obj_keys,
+        obj_vals: move p.obj_vals,
+    })
+}
+
+pub fn JsonDoc.kind(d: JsonDoc, idx: u32) -> u8 {
+    d.nodes[idx.to_u64()].kind
+}
+
+pub fn JsonDoc.as_str(d: JsonDoc, idx: u32) -> Option<str> {
+    let nd: JsonNode = d.nodes[idx.to_u64()]
+    if nd.kind != JSON_STR { return .None }
+    .Some(d.strings[nd.start.to_u64()].clone())
+}
+
+pub fn JsonDoc.as_f64(d: JsonDoc, idx: u32) -> Option<f64> {
+    let nd: JsonNode = d.nodes[idx.to_u64()]
+    if nd.kind != JSON_NUM { return .None }
+    .Some(nd.num_val)
+}
+
+pub fn JsonDoc.as_i32(d: JsonDoc, idx: u32) -> Option<i32> {
+    let nd: JsonNode = d.nodes[idx.to_u64()]
+    if nd.kind != JSON_NUM { return .None }
+    .Some(nd.num_val.to_i32())
+}
+
+pub fn JsonDoc.as_bool(d: JsonDoc, idx: u32) -> Option<bool> {
+    let nd: JsonNode = d.nodes[idx.to_u64()]
+    if nd.kind != JSON_BOOL { return .None }
+    .Some(nd.bool_val)
+}
+
+pub fn JsonDoc.obj_get(d: JsonDoc, obj_idx: u32, key: str) -> Option<u32> {
+    let nd: JsonNode = d.nodes[obj_idx.to_u64()]
+    if nd.kind != JSON_OBJ { return .None }
+    let i: u32 = 0u32
+    while i < nd.len {
+        let slot: u64 = (nd.start + i).to_u64()
+        let kidx: u64 = d.obj_keys[slot].to_u64()
+        if d.strings[kidx] == key {
+            return .Some(d.obj_vals[slot])
+        }
+        i += 1u32
+    }
+    .None
+}
+
+pub fn JsonDoc.arr_len(d: JsonDoc, arr_idx: u32) -> u32 {
+    let nd: JsonNode = d.nodes[arr_idx.to_u64()]
+    if nd.kind != JSON_ARR { return 0u32 }
+    nd.len
+}
+
+pub fn JsonDoc.arr_get(d: JsonDoc, arr_idx: u32, elem: u32) -> Option<u32> {
+    let nd: JsonNode = d.nodes[arr_idx.to_u64()]
+    if nd.kind != JSON_ARR || elem >= nd.len { return .None }
+    .Some(d.arr_items[(nd.start + elem).to_u64()])
+}
