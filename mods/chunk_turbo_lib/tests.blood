@@ -454,3 +454,68 @@ test "thread_budget_dynamic_half_fraction_fixed_and_adaptive_mspt" {
     let tasks: u64 = (128u64 + cl - 1u64) / cl
     assert tasks <= 12u64 && tasks >= 10u64
 }
+
+priv fn assert_dim_cpu_parity(cfg: worldgen.GenConfig, seed: u64) {
+    let compiled: CompiledGenConfig = CompiledGenConfig.compile(cfg)
+    let ref_w: worldgen.ChunkWork = worldgen.ChunkWork.new(cfg.min_y, cfg.height)
+    let fast_w: worldgen.ChunkWork = worldgen.ChunkWork.new(cfg.min_y, cfg.height)
+    let scratch: ChunkScratch = ChunkScratch.new(compiled)
+    // Verify near-spawn AND far (+/- 1,000,000 block) chunk coordinates bit-exactly!
+    let coords: [ChunkCoord; 4] = [
+        ChunkCoord { cx: 0i32, cz: 0i32 },
+        ChunkCoord { cx: -3i32, cz: 5i32 },
+        ChunkCoord { cx: 62500i32, cz: -62500i32 },
+        ChunkCoord { cx: -62500i32, cz: 62500i32 },
+    ]
+    let i: u64 = 0u64
+    while i < 4u64 {
+        let c: ChunkCoord = coords[i]
+        ref_w.reset(c.cx, c.cz, seed)
+        worldgen.generate_chunk_full(mut ref_w, cfg)
+        fast_w.reset(c.cx, c.cz, seed)
+        generate_chunk_fast(mut fast_w, cfg, compiled, mut scratch)
+        assert digests_eq(ref_w.blake3_digest(), fast_w.blake3_digest())
+        i += 1u64
+    }
+}
+
+test "four_dimensions_bit_exact_cpu_parity_and_topology_sanity" {
+    let seed: u64 = 0xD1AE4510_2026CAFEu64
+
+    // 1. Overworld H=384 (-64..320)
+    let ow: worldgen.GenConfig = preset_overworld_384(seed)
+    assert_dim_cpu_parity(ow, seed)
+
+    // 2. Nether H=128 (0..128): bedrock floor + solid bedrock ceiling + ceiling rules
+    let nether: worldgen.GenConfig = preset_nether_demo(seed)
+    assert_dim_cpu_parity(nether, seed)
+    let nw: worldgen.ChunkWork = worldgen.ChunkWork.new(nether.min_y, nether.height)
+    let nc: CompiledGenConfig = CompiledGenConfig.compile(nether)
+    let ns: ChunkScratch = ChunkScratch.new(nc)
+    nw.reset(0i32, 0i32, seed)
+    generate_chunk_fast(mut nw, nether, nc, mut ns)
+    assert nw.get(0i32, 0i32, 0i32) == worldgen.STATE_BEDROCK
+    assert nw.get(0i32, 127i32, 0i32) == worldgen.STATE_BEDROCK
+
+    // 3. The End H=256 (0..256): open void at bottom & top
+    let end_cfg: worldgen.GenConfig = preset_end_demo(seed)
+    assert_dim_cpu_parity(end_cfg, seed)
+    let ew: worldgen.ChunkWork = worldgen.ChunkWork.new(end_cfg.min_y, end_cfg.height)
+    let ec: CompiledGenConfig = CompiledGenConfig.compile(end_cfg)
+    let es: ChunkScratch = ChunkScratch.new(ec)
+    ew.reset(0i32, 0i32, seed)
+    generate_chunk_fast(mut ew, end_cfg, ec, mut es)
+    assert ew.get(0i32, 0i32, 0i32) == worldgen.STATE_AIR
+    assert ew.get(0i32, 255i32, 0i32) == worldgen.STATE_AIR
+
+    // 4. Overworld Caves H=384 (-64..320, has_ceiling: true): bedrock floor + ceiling
+    let caves: worldgen.GenConfig = preset_overworld_caves_384(seed)
+    assert_dim_cpu_parity(caves, seed)
+    let cw: worldgen.ChunkWork = worldgen.ChunkWork.new(caves.min_y, caves.height)
+    let cc: CompiledGenConfig = CompiledGenConfig.compile(caves)
+    let cs: ChunkScratch = ChunkScratch.new(cc)
+    cw.reset(0i32, 0i32, seed)
+    generate_chunk_fast(mut cw, caves, cc, mut cs)
+    assert cw.get(0i32, -64i32, 0i32) == worldgen.STATE_BEDROCK
+    assert cw.get(0i32, 319i32, 0i32) == worldgen.STATE_BEDROCK
+}

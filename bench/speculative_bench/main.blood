@@ -238,16 +238,24 @@ pub fn main() {
         }
         ctx_p.close()
 
-        // 2. Overworld H=384 (-64..320) shootout
-        let cfg384_r: worldgen.GenConfig = worldgen.preset_overworld_demo(seed)
-        cfg384_r.min_y = -64i16; cfg384_r.height = 384u16
-        let cfg384_c: worldgen.GenConfig = worldgen.preset_overworld_demo(seed)
-        cfg384_c.min_y = -64i16; cfg384_c.height = 384u16
-        run_preset_shootout("Overworld H=384 (-64..320)", cfg384_r, move cfg384_c, seed, 3u64)
+        // 2. Dimension 1: Overworld H=384 (-64..320)
+        let ow_r: worldgen.GenConfig = chunk_turbo_lib.preset_overworld_384(seed)
+        let ow_c: worldgen.GenConfig = chunk_turbo_lib.preset_overworld_384(seed)
+        run_preset_shootout("1/4 Overworld H=384 (-64..320)", ow_r, move ow_c, seed, 3u64)
 
-        // 3. Floating Isles H=128 shootout (heavy 3D density noise!)
-        let cfg_ir: worldgen.GenConfig = worldgen.preset_floating_isles_demo(seed)
-        let cfg_ic: worldgen.GenConfig = worldgen.preset_floating_isles_demo(seed)
-        run_preset_shootout("Floating Isles H=128", cfg_ir, move cfg_ic, seed, 3u64)
+        // 3. Dimension 2: Nether H=128 (0..128, bedrock roof+floor, lava sea, ceiling rules)
+        let ne_r: worldgen.GenConfig = chunk_turbo_lib.preset_nether_demo(seed)
+        let ne_c: worldgen.GenConfig = chunk_turbo_lib.preset_nether_demo(seed)
+        run_preset_shootout("2/4 Nether H=128 (0..128, roof+lava)", ne_r, move ne_c, seed, 3u64)
+
+        // 4. Dimension 3: The End H=256 (0..256, dry sparse void + islands)
+        let en_r: worldgen.GenConfig = chunk_turbo_lib.preset_end_demo(seed)
+        let en_c: worldgen.GenConfig = chunk_turbo_lib.preset_end_demo(seed)
+        run_preset_shootout("3/4 The End H=256 (0..256, void+islands)", en_r, move en_c, seed, 3u64)
+
+        // 5. Dimension 4: Overworld Caves H=384 (-64..320, has_ceiling: true)
+        let cv_r: worldgen.GenConfig = chunk_turbo_lib.preset_overworld_caves_384(seed)
+        let cv_c: worldgen.GenConfig = chunk_turbo_lib.preset_overworld_caves_384(seed)
+        run_preset_shootout("4/4 Overworld Caves H=384 (-64..320, ceiling)", cv_r, move cv_c, seed, 3u64)
     }
 }
