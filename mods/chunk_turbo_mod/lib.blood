@@ -139,7 +139,6 @@ pub struct TerrainWorkerScratch {
     pub sec_palette: Vec<u32>
     pub sec_indices: Vec<u16>
     pub sec_batch: marrow.ChunkSectionBatch
-    pub sec_batch_buf: Vec<u8>
     pub bio_palette: Vec<u64>
     pub bio_indices: Vec<u8>
     pub bio_batch: marrow.ChunkBiomeBatch
@@ -166,8 +165,7 @@ pub fn TerrainWorkerScratch.new(min_y: i16, height: u16) -> TerrainWorkerScratch
         demo_scratch: Vec.new<chunk_turbo_lib.ChunkScratch>(),
         sec_palette: Vec.filled<u32>(MAX_SECTION_PALETTE, 0u32),
         sec_indices: Vec.filled<u16>(worldgen.SECTION_VOXELS, 0u16),
-        sec_batch: marrow.ChunkSectionBatch.with_capacity(131_072u64),
-        sec_batch_buf: Vec.filled<u8>(262_144u64, 0u8),
+        sec_batch: marrow.ChunkSectionBatch.with_capacity(262_144u64),
         bio_palette: Vec.filled<u64>(marrow.CHUNK_BIOME_MAX_PALETTE, 0u64),
         bio_indices: Vec.filled<u8>(marrow.CHUNK_BIOME_QUART_VOL, 0u8),
         bio_batch: marrow.ChunkBiomeBatch.with_capacity(4096u64),
@@ -890,16 +888,27 @@ priv fn find_datapack_json_blob(
     .None
 }
 
-/// Resolves the live dimension's full vertical height accessor bounds (`min_y`, `height`)
-/// from server datapack `dimension` / `dimension_type` JSONs. Needed for `HOOK_CHUNK_NOISE_BIOMES`
-/// because Nether (`0..256`) and The End (`0..256`) have `dimension_type.height = 256` (16 sections)
-/// while `NoiseGeneratorSettings.noise.height = 128` (8 sections).
+/// Resolves the live dimension's full vertical height accessor bounds (`min_y`, `height`).
+/// Prefers `WorldRead.world_info(dim)` (`Level.getMinY` / `Level.getHeight`: `-64..320`
+/// Overworld, `0..256` Nether/End, and custom `-2032..2032` dimensions) with zero JSON
+/// parsing, falling back to server datapack `dimension` / `dimension_type` JSONs when
+/// `world_info` is unavailable (e.g. before world metadata sync or in minimal SimHost tests).
 priv fn resolve_dimension_type_bounds(
     mut snap: StartupSnapshot,
     dim: i32,
     fallback_min_y: i32,
     fallback_height: i32,
 ) -> (i32, i32) needs { marrow.Data, marrow.WorldRead } {
+    if marrow.WorldRead.world_info(dim) is .Some(wi) {
+        if wi.height > 0i32
+            && (wi.height & 15i32) == 0i32
+            && (wi.min_y & 15i32) == 0i32
+            && wi.min_y <= fallback_min_y
+            && (wi.min_y + wi.height) >= (fallback_min_y + fallback_height)
+        {
+            return (wi.min_y, wi.height)
+        }
+    }
     let name_buf: [u8; 256] = [0u8; 256]
     let nlen: i64 = marrow.WorldRead.dimension_name(dim, mut name_buf)
     let dim_id: str = if nlen > 0i64 && nlen <= 256i64 {
@@ -1337,36 +1346,19 @@ priv fn section_is_air(work: worldgen.ChunkWork, sec: u64, air: u32) -> bool {
     true
 }
 
-@inline(always)
+/// Packs all non-air sections in `[0 .. min(max_secs, num_secs))` into `sec_batch` in a
+/// single voxel pass per section (using 12-byte uniform records for single-state sections
+/// and one uniform air record for 100%-void chunks, zero steady-state allocations).
+/// Returns `(sections_queued, ok)`.
 @overflow(wrap)
-priv fn write_u16_le_4096(src: [u16], mut dst: [u8]) {
-    if src.len() < worldgen.SECTION_VOXELS || dst.len() < marrow.WRITE_CHUNK_SECTION_INDICES_BYTES {
-        return
-    }
-    let j: u64 = 0u64
-    while j < worldgen.SECTION_VOXELS {
-        let iv: u16 = src[j]
-        let bo: u64 = j << 1u64
-        dst[bo] = (iv & 0xFFu16).to_u8()
-        dst[bo + 1u64] = (iv >> 8u16).to_u8()
-        j += 1u64
-    }
-}
-
-/// Directly encodes all non-air sections in `[0 .. min(max_secs, num_secs))` into the exact
-/// `write_chunk_sections_batch` wire payload inside `out_buf` in a single voxel pass per
-/// section (zero `Vec.push` calls, zero 4,096-index re-validation pass, zero duplicate
-/// uniformity scan, zero steady-state allocations once `out_buf` covers the chunk).
-/// Returns `(sections_encoded, payload_bytes, ok)`.
-@overflow(wrap)
-pub fn encode_chunk_sections_batch_direct(
+pub fn pack_chunk_sections_into_batch(
     work: worldgen.ChunkWork,
     air_state: u32,
     max_secs: u64,
     mut palette: [u32],
     mut indices: [u16],
-    mut out_buf: Vec<u8>,
-) -> (u64, u64, bool) {
+    mut sec_batch: marrow.ChunkSectionBatch,
+) -> (u64, bool) {
     let num_secs: u64 = work.height.to_u64() / worldgen.SECTION_HEIGHT
     let min_sec_y: i32 = work.min_y.to_i32() / 16i32
     let pal_cap: u64 = palette.len()
@@ -1376,18 +1368,15 @@ pub fn encode_chunk_sections_batch_direct(
         || indices.len() < worldgen.SECTION_VOXELS
         || pal_cap == 0u64
     {
-        return (0u64, 0u64, false)
+        return (0u64, false)
     }
     let eff_secs: u64 = if max_secs == 0u64 || max_secs > num_secs { num_secs } else { max_secs }
     let top: u64 = eff_secs - 1u64
     while top > 0u64 && section_is_air(work, top, air_state) {
         top -= 1u64
     }
-    if out_buf.len() < marrow.CHUNK_SECTION_BATCH_PAYLOAD_HDR_BYTES {
-        out_buf = Vec.filled<u8>(262_144u64, 0u8)
-    }
+    marrow.ChunkSectionBatch.clear(mut sec_batch)
     let vox: [u32] = work.voxels.view_of()
-    let pos: u64 = marrow.CHUNK_SECTION_BATCH_PAYLOAD_HDR_BYTES
     let queued: u64 = 0u64
     let s: u64 = 0u64
     while s <= top {
@@ -1401,26 +1390,9 @@ pub fn encode_chunk_sections_batch_direct(
         let sec_y: i32 = min_sec_y + s.to_i32()
         if k == worldgen.SECTION_VOXELS {
             if s == top || first_st != air_state {
-                let need: u64 = pos + marrow.CHUNK_SECTION_BATCH_UNIFORM_REC_BYTES
-                if need > marrow.CHUNK_SECTION_BATCH_MAX_PAYLOAD_BYTES {
-                    return (0u64, 0u64, false)
+                if !marrow.ChunkSectionBatch.push_uniform(mut sec_batch, sec_y, first_st, 0u32) {
+                    return (0u64, false)
                 }
-                if need > out_buf.len() {
-                    let old_len: u64 = out_buf.len()
-                    let grown: Vec<u8> = Vec.filled<u8>(need + 32_768u64, 0u8)
-                    let ci: u64 = 0u64
-                    while ci < old_len {
-                        grown[ci] = out_buf[ci]
-                        ci += 1u64
-                    }
-                    out_buf = move grown
-                }
-                let om: [u8] = out_buf.view_of_mut()
-                wire.put_i32_le(mut om, pos, sec_y)
-                wire.put_u16_le(mut om, pos + 4u64, marrow.SEC_BATCH_FLAG_UNIFORM.to_u16())
-                wire.put_u16_le(mut om, pos + 6u64, 1u16)
-                wire.put_u32_le(mut om, pos + 8u64, first_st)
-                pos = need
                 queued += 1u64
             }
         } else {
@@ -1455,7 +1427,7 @@ pub fn encode_chunk_sections_batch_direct(
                             palette[pal_len] = st
                             pal_len += 1u64
                         } else {
-                            return (0u64, 0u64, false)
+                            return (0u64, false)
                         }
                     }
                     last_st = st
@@ -1464,122 +1436,9 @@ pub fn encode_chunk_sections_batch_direct(
                 }
                 i += 1u64
             }
-            let rec_bytes: u64 = marrow.CHUNK_SECTION_BATCH_REC_HDR_BYTES + pal_len * 4u64 + marrow.WRITE_CHUNK_SECTION_INDICES_BYTES
-            let need: u64 = pos + rec_bytes
-            if need > marrow.CHUNK_SECTION_BATCH_MAX_PAYLOAD_BYTES {
-                return (0u64, 0u64, false)
-            }
-            if need > out_buf.len() {
-                let old_len: u64 = out_buf.len()
-                let grown: Vec<u8> = Vec.filled<u8>(need + 65_536u64, 0u8)
-                let ci: u64 = 0u64
-                while ci < old_len {
-                    grown[ci] = out_buf[ci]
-                    ci += 1u64
-                }
-                out_buf = move grown
-            }
-            let om: [u8] = out_buf.view_of_mut()
-            wire.put_i32_le(mut om, pos, sec_y)
-            wire.put_u16_le(mut om, pos + 4u64, 0u16)
-            wire.put_u16_le(mut om, pos + 6u64, pal_len.to_u16())
-            let p_off: u64 = pos + marrow.CHUNK_SECTION_BATCH_REC_HDR_BYTES
-            let p: u64 = 0u64
-            while p < pal_len {
-                wire.put_u32_le(mut om, p_off + p * 4u64, palette[p])
-                p += 1u64
-            }
-            let i_off: u64 = p_off + pal_len * 4u64
-            write_u16_le_4096(indices, mut out_buf.slice_mut(i_off, i_off + marrow.WRITE_CHUNK_SECTION_INDICES_BYTES))
-            pos = need
-            queued += 1u64
-        }
-        s += 1u64
-    }
-    if queued == 0u64 {
-        return (0u64, 0u64, false)
-    }
-    let hdr: [u8] = out_buf.view_of_mut()
-    wire.put_u16_le(mut hdr, 0u64, queued.to_u16())
-    wire.put_u16_le(mut hdr, 2u64, 0u16)
-    (queued, pos, true)
-}
-
-/// Directly packs all non-air sections in `[0 .. min(max_secs, num_secs))` into `out_buf`
-/// and commits the chunk in ONE `TerrainWorker.write_chunk_sections_batch` FFM call.
-pub fn stream_chunk_raw_to_worker_direct(
-    dim: i32,
-    work: worldgen.ChunkWork,
-    air_state: u32,
-    max_secs: u64,
-    mut palette: [u32],
-    mut indices: [u16],
-    mut out_buf: Vec<u8>,
-) -> (u64, bool) needs { marrow.TerrainWorker } {
-    let (queued, byte_len, ok): (u64, u64, bool) = encode_chunk_sections_batch_direct(
-        work, air_state, max_secs, mut palette, mut indices, mut out_buf,
-    )
-    if !ok || queued == 0u64 {
-        return (0u64, false)
-    }
-    if !marrow.TerrainWorker.write_chunk_sections_batch(
-        dim,
-        work.cx,
-        work.cz,
-        marrow.SEC_FLAG_PRIME_HEIGHTMAPS_NOW,
-        out_buf.view_of()[0u64..byte_len],
-    ) {
-        return (0u64, false)
-    }
-    (queued, true)
-}
-
-/// Fresh TERRAIN sections already contain air. Packs all non-air sections (using compact
-/// 12-byte uniform records whenever a section is single-state, and keeping one uniform air
-/// record for 100%-void chunks) into `sec_batch` and commits the entire chunk in ONE
-/// `TerrainWorker.write_chunk_sections_batch` FFM call with `SEC_FLAG_PRIME_HEIGHTMAPS_NOW`.
-pub fn stream_chunk_raw_to_worker(
-    dim: i32,
-    work: worldgen.ChunkWork,
-    air_state: u32,
-    mut palette: [u32],
-    mut indices: [u16],
-    mut sec_batch: marrow.ChunkSectionBatch,
-) -> (u64, bool) needs { marrow.TerrainWorker } {
-    let num_secs: u64 = work.height.to_u64() / worldgen.SECTION_HEIGHT
-    let min_sec_y: i32 = work.min_y.to_i32() / 16i32
-    if num_secs == 0u64 || num_secs * worldgen.SECTION_VOXELS > work.voxels.len() {
-        return (0u64, false)
-    }
-    let top: u64 = num_secs - 1u64
-    while top > 0u64 && section_is_air(work, top, air_state) {
-        top -= 1u64
-    }
-    marrow.ChunkSectionBatch.clear(mut sec_batch)
-    let queued: u64 = 0u64
-    let s: u64 = 0u64
-    while s <= top {
-        let start: u64 = s * worldgen.SECTION_VOXELS
-        let first_st: u32 = work.voxels[start]
-        let k: u64 = 1u64
-        while k < worldgen.SECTION_VOXELS && work.voxels[start + k] == first_st {
-            k += 1u64
-        }
-        if k == worldgen.SECTION_VOXELS {
-            if s == top || first_st != air_state {
-                if !marrow.ChunkSectionBatch.push_uniform(
-                    mut sec_batch, min_sec_y + s.to_i32(), first_st, 0u32,
-                ) {
-                    return (0u64, false)
-                }
-                queued += 1u64
-            }
-        } else {
-            let (_has_blocks, pal_len, ok): (bool, u64, bool) = pack_chunk_section(work, s, air_state, mut palette, mut indices)
-            if !ok || pal_len == 0u64 { return (0u64, false) }
             if !marrow.ChunkSectionBatch.push_section(
                 mut sec_batch,
-                min_sec_y + s.to_i32(),
+                sec_y,
                 palette[0u64..pal_len],
                 indices[0u64..worldgen.SECTION_VOXELS],
                 0u32,
@@ -1590,19 +1449,51 @@ pub fn stream_chunk_raw_to_worker(
         }
         s += 1u64
     }
-    if queued == 0u64 {
+    (queued, queued > 0u64)
+}
+
+/// Packs all non-air sections in `[0 .. min(max_secs, num_secs))` into `sec_batch` and
+/// submits the chunk with zero SDK-side heap allocation or payload copy via
+/// `TerrainWorker.submit_chunk_section_batch` (`SEC_FLAG_PRIME_HEIGHTMAPS_NOW`).
+pub fn stream_chunk_raw_to_worker_max_secs(
+    dim: i32,
+    work: worldgen.ChunkWork,
+    air_state: u32,
+    max_secs: u64,
+    mut palette: [u32],
+    mut indices: [u16],
+    mut sec_batch: marrow.ChunkSectionBatch,
+) -> (u64, bool) needs { marrow.TerrainWorker } {
+    let (queued, ok): (u64, bool) = pack_chunk_sections_into_batch(
+        work, air_state, max_secs, mut palette, mut indices, mut sec_batch,
+    )
+    if !ok || queued == 0u64 {
         return (0u64, false)
     }
-    if !marrow.TerrainWorker.write_chunk_sections_batch(
+    if !marrow.TerrainWorker.submit_chunk_section_batch(
         dim,
         work.cx,
         work.cz,
         marrow.SEC_FLAG_PRIME_HEIGHTMAPS_NOW,
-        marrow.ChunkSectionBatch.bytes(sec_batch),
+        mut sec_batch,
     ) {
         return (0u64, false)
     }
     (queued, true)
+}
+
+/// Fresh TERRAIN sections already contain air. Packs all non-air sections into `sec_batch`
+/// and submits them in one zero-alloc, zero-copy `TerrainWorker.submit_chunk_section_batch`
+/// FFM call with `SEC_FLAG_PRIME_HEIGHTMAPS_NOW`.
+pub fn stream_chunk_raw_to_worker(
+    dim: i32,
+    work: worldgen.ChunkWork,
+    air_state: u32,
+    mut palette: [u32],
+    mut indices: [u16],
+    mut sec_batch: marrow.ChunkSectionBatch,
+) -> (u64, bool) needs { marrow.TerrainWorker } {
+    stream_chunk_raw_to_worker_max_secs(dim, work, air_state, 0u64, mut palette, mut indices, mut sec_batch)
 }
 
 /// Packs all `num_secs` quart-biome sections (`quarts[sec * 64 + y*16 + z*4 + x]`) into
@@ -1703,11 +1594,11 @@ pub fn stream_noise_biomes_to_worker(
         }
         s += 1u64
     }
-    if !marrow.TerrainWorker.write_chunk_biomes_batch(
+    if !marrow.TerrainWorker.submit_chunk_biome_batch(
         dim,
         cx,
         cz,
-        marrow.ChunkBiomeBatch.bytes(bio_batch),
+        mut bio_batch,
     ) {
         return (0u64, false)
     }
@@ -2116,14 +2007,14 @@ priv fn run_worker_with_plan(
                 sc.work_dirty_secs,
             )
             sc.work_dirty_secs = cur_top_secs
-            let (secs_w, blocks_ok): (u64, bool) = stream_chunk_raw_to_worker_direct(
+            let (secs_w, blocks_ok): (u64, bool) = stream_chunk_raw_to_worker_max_secs(
                 ctx.dim,
                 sc.work,
                 compiled.air_state,
                 cur_top_secs,
                 mut sc.sec_palette.view_of_mut(),
                 mut sc.sec_indices.view_of_mut(),
-                mut sc.sec_batch_buf,
+                mut sc.sec_batch,
             )
             sc.sections_streamed += secs_w
             if blocks_ok {

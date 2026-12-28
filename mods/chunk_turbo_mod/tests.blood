@@ -770,8 +770,39 @@ priv layer CheckSectionFlags: marrow.TerrainWorker needs { marrow.WorldWrite } {
         }
         marrow.WorldWrite.write_chunk_sections_batch(dim, cx, cz, chunk_flags, payload)
     }
+    fn submit_chunk_section_batch(dim: i32, cx: i32, cz: i32, chunk_flags: u32, mut batch: marrow.ChunkSectionBatch) -> bool {
+        let payload: [u8] = marrow.ChunkSectionBatch.bytes(batch)
+        assert chunk_flags == marrow.SEC_FLAG_PRIME_HEIGHTMAPS_NOW
+        let .Some(count) = marrow.decode_chunk_section_batch_header(payload) else { assert false; return false }
+        if cx == 0i32 {
+            // Section -1 (mixed), Section 0 (uniform solid 55), Section 1 (mixed); air sections -2 and 2 skipped!
+            assert count == 3u32
+            let .Some(r0) = marrow.decode_chunk_section_batch_record(payload, 4u64) else { assert false; return false }
+            assert r0.sec_y == -1i32 && !r0.uniform
+            let .Some(r1) = marrow.decode_chunk_section_batch_record(payload, r0.next_off) else { assert false; return false }
+            assert r1.sec_y == 0i32 && r1.uniform && r1.palette_len == 1u64
+            let .Some(r2) = marrow.decode_chunk_section_batch_record(payload, r1.next_off) else { assert false; return false }
+            assert r2.sec_y == 1i32 && !r2.uniform && r2.next_off == payload.len()
+        } else {
+            // 100%-air void chunk: single 12-byte uniform air record at sec_y = -2
+            assert count == 1u32
+            let .Some(r0) = marrow.decode_chunk_section_batch_record(payload, 4u64) else { assert false; return false }
+            assert r0.sec_y == -2i32 && r0.uniform && r0.palette_len == 1u64 && r0.next_off == payload.len()
+        }
+        marrow.WorldWrite.write_chunk_sections_batch(dim, cx, cz, chunk_flags, payload)
+    }
     fn write_chunk_biomes(dim: i32, cx: i32, cz: i32, sec_y: i32, palette: [u64], indices: [u8]) -> bool { false }
     fn write_chunk_biomes_batch(dim: i32, cx: i32, cz: i32, payload: [u8]) -> bool {
+        let .Some(count) = marrow.decode_chunk_biome_batch_header(payload) else { assert false; return false }
+        assert count == 2u32
+        let .Some(r0) = marrow.decode_chunk_biome_batch_record(payload, 4u64) else { assert false; return false }
+        assert r0.sec_y == 0i32 && r0.uniform && r0.palette_len == 1u64
+        let .Some(r1) = marrow.decode_chunk_biome_batch_record(payload, r0.next_off) else { assert false; return false }
+        assert r1.sec_y == 1i32 && !r1.uniform && r1.palette_len == 2u64 && r1.next_off == payload.len()
+        marrow.WorldWrite.write_chunk_biomes_batch(dim, cx, cz, payload)
+    }
+    fn submit_chunk_biome_batch(dim: i32, cx: i32, cz: i32, mut batch: marrow.ChunkBiomeBatch) -> bool {
+        let payload: [u8] = marrow.ChunkBiomeBatch.bytes(batch)
         let .Some(count) = marrow.decode_chunk_biome_batch_header(payload) else { assert false; return false }
         assert count == 2u32
         let .Some(r0) = marrow.decode_chunk_biome_batch_record(payload, 4u64) else { assert false; return false }
@@ -844,27 +875,18 @@ test "raw_sparse_uniform_and_void_sections_batch_and_noise_biomes_batch" {
             )
             assert bok && bn == 2u64
 
-            // Verify direct single-pass batch encoder produces byte-identical, Marrow-validated payloads
-            // with zero steady-state allocations.
-            let direct_buf: Vec<u8> = Vec.filled<u8>(65_536u64, 0u8)
-            let (dq, dlen, dok): (u64, u64, bool) = encode_direct_zero_alloc(
-                work, 7u32, 4u64, mut palette, mut indices, mut direct_buf,
+            // Verify zero-alloc steady-state packing into ChunkSectionBatch + max_secs sky skip.
+            let (pq, pok): (u64, bool) = pack_batch_zero_alloc(
+                work, 7u32, 4u64, mut palette, mut indices, mut sec_batch,
             )
-            assert dok && dq == 3u64
-            let .Some(valid_cnt) = marrow.validate_chunk_section_batch_payload(direct_buf.view_of()[0u64..dlen]) else {
+            assert pok && pq == 3u64
+            let .Some(valid_cnt) = marrow.validate_chunk_section_batch_payload(marrow.ChunkSectionBatch.bytes(sec_batch)) else {
                 assert false
                 return
             }
             assert valid_cnt == 3u32
-            let ref_bytes: [u8] = marrow.ChunkSectionBatch.bytes(sec_batch)
-            assert dlen == ref_bytes.len()
-            let bi: u64 = 0u64
-            while bi < dlen {
-                assert direct_buf[bi] == ref_bytes[bi]
-                bi += 1u64
-            }
-            let (dn, dstream_ok): (u64, bool) = stream_chunk_raw_to_worker_direct(
-                1i32, work, 7u32, 4u64, mut palette, mut indices, mut direct_buf,
+            let (dn, dstream_ok): (u64, bool) = stream_chunk_raw_to_worker_max_secs(
+                1i32, work, 7u32, 4u64, mut palette, mut indices, mut sec_batch,
             )
             assert dstream_ok && dn == 3u64
         }
@@ -873,13 +895,13 @@ test "raw_sparse_uniform_and_void_sections_batch_and_noise_biomes_batch" {
 }
 
 @budget(max_heap_allocs: 0)
-priv fn encode_direct_zero_alloc(
+priv fn pack_batch_zero_alloc(
     work: worldgen.ChunkWork,
     air_state: u32,
     max_secs: u64,
     mut palette: [u32],
     mut indices: [u16],
-    mut out_buf: Vec<u8>,
-) -> (u64, u64, bool) {
-    encode_chunk_sections_batch_direct(work, air_state, max_secs, mut palette, mut indices, mut out_buf)
+    mut sec_batch: marrow.ChunkSectionBatch,
+) -> (u64, bool) {
+    pack_chunk_sections_into_batch(work, air_state, max_secs, mut palette, mut indices, mut sec_batch)
 }

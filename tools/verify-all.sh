@@ -6,10 +6,11 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
-# Auto-select newest local Marrow runtime (0.3.23 -> git-2988e34415 -> 0.3.22 -> 0.3.20 -> 0.3.17) + Blood 0.0.25.
+# Auto-select newest local Marrow runtime (0.3.23 -> git-8391aaed4b -> git-2988e34415 -> 0.3.22 -> 0.3.20 -> 0.3.17) + Blood 0.0.25.
 if [[ -z "${MARROW_BIN:-}" ]]; then
     for cand in \
         "$HOME/.local/share/marrow/runtimes/0.3.23" \
+        "$HOME/.local/share/marrow/runtimes/git-8391aaed4b" \
         "$HOME/.local/share/marrow/runtimes/git-2988e34415" \
         "$HOME/.local/share/marrow/runtimes/0.3.22" \
         "$HOME/.local/share/marrow/runtimes/0.3.20" \
