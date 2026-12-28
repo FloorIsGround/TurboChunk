@@ -709,6 +709,19 @@ priv fn budget_checked_mc264_gen_full(
     mc264_generate_chunk_with_scratch(dim, cx, cz, mut work, mut scratch)
 }
 
+@budget(max_heap_allocs: 0)
+priv fn budget_checked_mc264_noise_biomes(
+    dim: Mc264CompiledDim,
+    cx: i32,
+    cz: i32,
+    dim_min_y: i32,
+    dim_height: i32,
+    mut out_quarts: Vec<u16>,
+    mut scratch: Mc264ChunkScratch,
+) {
+    assert mc264_generate_noise_biomes_with_scratch(dim, cx, cz, dim_min_y, dim_height, mut out_quarts, mut scratch)
+}
+
 priv fn test_str_bytes(s: str) -> Vec<u8> {
     let b: [u8] = s
     let v: Vec<u8> = Vec.with_capacity<u8>(b.len())
@@ -842,6 +855,25 @@ test "mc264_overworld_primitives_mth_get_seed_col3d_and_modded_datapack_dimensio
     // Warmup chunk allocates scratch buffers; second chunk runs with ZERO heap allocations!
     mc264_generate_chunk_with_scratch(mdim, 0i32, 0i32, mut mwork1, mut mscratch)
     budget_checked_mc264_gen_full(mdim, 1i32, -1i32, mut mwork1, mut mscratch)
+    // Verify zero-alloc noise-biome chunk evaluation matches scalar mc264_sample_noise_biome!
+    let nb_quarts: Vec<u16> = Vec.filled<u16>(12u64 * 64u64, 0u16)
+    assert mc264_generate_noise_biomes_with_scratch(mdim, 1i32, -1i32, -64i32, 192i32, mut nb_quarts, mut mscratch)
+    budget_checked_mc264_noise_biomes(mdim, 2i32, -1i32, -64i32, 192i32, mut nb_quarts, mut mscratch)
+    let check_qy: i32 = 0i32
+    while check_qy < 48i32 {
+        let check_lz: i32 = 0i32
+        while check_lz < 4i32 {
+            let check_lx: i32 = 0i32
+            while check_lx < 4i32 {
+                let got_b: u16 = nb_quarts[check_qy.to_u64() * 16u64 + (check_lz * 4i32 + check_lx).to_u64()]
+                let exp_b: u16 = mc264_sample_noise_biome(mdim, 8i32 + check_lx, -16i32 + check_qy, -4i32 + check_lz)
+                assert got_b == exp_b
+                check_lx += 1i32
+            }
+            check_lz += 1i32
+        }
+        check_qy += 1i32
+    }
     // A 2D climate needs a single biome per cached X/Z column.
     assert mdim.climate_is_2d
     assert mscratch.qb_col_vals.cap() == 4096u64

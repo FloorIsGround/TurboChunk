@@ -6,27 +6,28 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
-# Auto-select local Marrow v0.3.20 (fallback v0.3.17) + Blood 0.0.25 runtime when installed side-by-side.
-RT_0320="$HOME/.local/share/marrow/runtimes/0.3.20"
-RT_0317="$HOME/.local/share/marrow/runtimes/0.3.17"
-if [[ -z "${MARROW_BIN:-}" && -x "$RT_0320/bin/marrow" ]]; then
-    MARROW_BIN="$RT_0320/bin/marrow"
-    export MARROW_SDK="${MARROW_SDK:-$RT_0320/sdk}"
-    export MARROW_LIB="${MARROW_LIB:-$RT_0320/lib/libmarrow.so}"
-    if [[ -z "${MARROW_BLOOD:-}" && -x "$HOME/.blood/toolchains/v0.0.25/blood" ]]; then
-        export MARROW_BLOOD="$HOME/.blood/toolchains/v0.0.25/blood"
-        export BLOOD_TOOLCHAIN="${BLOOD_TOOLCHAIN:-0.0.25}"
-    fi
-elif [[ -z "${MARROW_BIN:-}" && -x "$RT_0317/bin/marrow" ]]; then
-    MARROW_BIN="$RT_0317/bin/marrow"
-    export MARROW_SDK="${MARROW_SDK:-$RT_0317/sdk}"
-    export MARROW_LIB="${MARROW_LIB:-$RT_0317/lib/libmarrow.so}"
-    if [[ -z "${MARROW_BLOOD:-}" && -x "$HOME/.blood/toolchains/v0.0.25/blood" ]]; then
-        export MARROW_BLOOD="$HOME/.blood/toolchains/v0.0.25/blood"
-        export BLOOD_TOOLCHAIN="${BLOOD_TOOLCHAIN:-0.0.25}"
-    fi
-else
-    MARROW_BIN="${MARROW_BIN:-marrow}"
+# Auto-select newest local Marrow runtime (0.3.23 -> git-2988e34415 -> 0.3.22 -> 0.3.20 -> 0.3.17) + Blood 0.0.25.
+if [[ -z "${MARROW_BIN:-}" ]]; then
+    for cand in \
+        "$HOME/.local/share/marrow/runtimes/0.3.23" \
+        "$HOME/.local/share/marrow/runtimes/git-2988e34415" \
+        "$HOME/.local/share/marrow/runtimes/0.3.22" \
+        "$HOME/.local/share/marrow/runtimes/0.3.20" \
+        "$HOME/.local/share/marrow/runtimes/0.3.17"; do
+        if [[ -x "$cand/bin/marrow" ]]; then
+            MARROW_BIN="$cand/bin/marrow"
+            export MARROW_SDK="${MARROW_SDK:-$cand/sdk}"
+            export MARROW_LIB="${MARROW_LIB:-$cand/lib/libmarrow.so}"
+            if [[ -z "${MARROW_BLOOD:-}" && -x "$HOME/.blood/toolchains/v0.0.25/blood" ]]; then
+                export MARROW_BLOOD="$HOME/.blood/toolchains/v0.0.25/blood"
+                export BLOOD_TOOLCHAIN="${BLOOD_TOOLCHAIN:-0.0.25}"
+            fi
+            break
+        fi
+    done
+fi
+if [[ -z "${MARROW_BIN:-}" ]]; then
+    MARROW_BIN="marrow"
     export MARROW_SDK="${MARROW_SDK:-$HOME/.local/share/marrow/sdk}"
     export MARROW_LIB="${MARROW_LIB:-$HOME/.local/share/marrow/lib/libmarrow.so}"
 fi

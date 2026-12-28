@@ -100,7 +100,12 @@ pub enum PublishedTerrainPlan {
     Mc264Live {
         pub dim: i32
         pub seed: u64
+        pub dim_min_y: i32
+        pub dim_height: i32
         pub compiled: chunk_turbo_lib.Mc264CompiledDim
+        /// Precomputed `xxh64(biome_name, 0)` hashes matching `compiled.biome_source.biome_names`.
+        pub biome_hashes: Vec<u64>
+        pub noise_biomes_ready: bool
         /// Canonical `xxh64("ns:path", 0)` hashes of structures whose live datapack
         /// `worldgen/structure/*.json` specifies `"terrain_adaptation": "none"` (or omits it,
         /// matching vanilla `TerrainAdjustment.NONE`). Fail-closed: any structure ref hash NOT
@@ -131,9 +136,13 @@ pub struct TerrainWorkerScratch {
     pub demo_scratch: Vec<chunk_turbo_lib.ChunkScratch>
     pub sec_palette: Vec<u32>
     pub sec_indices: Vec<u16>
+    pub sec_batch: marrow.ChunkSectionBatch
     pub bio_palette: Vec<u64>
     pub bio_indices: Vec<u8>
+    pub bio_batch: marrow.ChunkBiomeBatch
+    pub nb_quarts: Vec<u16>
     pub chunks_intercepted: u64
+    pub noise_biomes_intercepted: u64
     pub chunks_fallback: u64
     pub sections_streamed: u64
     pub biome_sections_streamed: u64
@@ -151,9 +160,13 @@ pub fn TerrainWorkerScratch.new(min_y: i16, height: u16) -> TerrainWorkerScratch
         demo_scratch: Vec.new<chunk_turbo_lib.ChunkScratch>(),
         sec_palette: Vec.filled<u32>(MAX_SECTION_PALETTE, 0u32),
         sec_indices: Vec.filled<u16>(worldgen.SECTION_VOXELS, 0u16),
+        sec_batch: marrow.ChunkSectionBatch.with_capacity(131_072u64),
         bio_palette: Vec.filled<u64>(marrow.CHUNK_BIOME_MAX_PALETTE, 0u64),
         bio_indices: Vec.filled<u8>(marrow.CHUNK_BIOME_QUART_VOL, 0u8),
+        bio_batch: marrow.ChunkBiomeBatch.with_capacity(4096u64),
+        nb_quarts: Vec.new<u16>(),
         chunks_intercepted: 0u64,
+        noise_biomes_intercepted: 0u64,
         chunks_fallback: 0u64,
         sections_streamed: 0u64,
         biome_sections_streamed: 0u64,
@@ -830,6 +843,109 @@ priv fn load_non_beardifier_structure_hashes(mut snap: StartupSnapshot) -> Vec<u
     out
 }
 
+priv fn find_datapack_json_blob(
+    mut snap: StartupSnapshot,
+    dir_prefix: str,
+    target_reg_id: str,
+) -> Option<Vec<u8>> needs { marrow.Data } {
+    if target_reg_id.len() == 0u64 { return .None }
+    let list_buf: Vec<u8> = tracked_directory(mut snap, dir_prefix, ".json")
+    let bytes: [u8] = list_buf.view_of()
+    let n: u64 = bytes.len()
+    let pos: u64 = 0u64
+    while pos < n {
+        let line_start: u64 = pos
+        let tab_pos: u64 = n
+        while pos < n && bytes[pos] != 10u8 {
+            if bytes[pos] == 9u8 && tab_pos == n { tab_pos = pos }
+            pos += 1u64
+        }
+        let line_end: u64 = pos
+        if pos < n && bytes[pos] == 10u8 { pos += 1u64 }
+        if tab_pos > line_start && tab_pos < line_end {
+            let res_id: str = str.from_utf8_lossy(bytes[line_start..tab_pos])
+            let depth_val: u32 = 0u32
+            let dp: u64 = tab_pos + 1u64
+            while dp < line_end {
+                let b: u8 = bytes[dp]
+                if b >= 48u8 && b <= 57u8 { depth_val = depth_val * 10u32 + (b - 48u8).to_u32() }
+                dp += 1u64
+            }
+            if depth_val > 0u32 {
+                if chunk_turbo_lib.mc264_registry_id_from_resource(res_id, dir_prefix, ".json") is .Some(reg_id) {
+                    if reg_id == target_reg_id {
+                        return tracked_blob(mut snap, res_id, depth_val - 1u32)
+                    }
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// Resolves the live dimension's full vertical height accessor bounds (`min_y`, `height`)
+/// from server datapack `dimension` / `dimension_type` JSONs. Needed for `HOOK_CHUNK_NOISE_BIOMES`
+/// because Nether (`0..256`) and The End (`0..256`) have `dimension_type.height = 256` (16 sections)
+/// while `NoiseGeneratorSettings.noise.height = 128` (8 sections).
+priv fn resolve_dimension_type_bounds(
+    mut snap: StartupSnapshot,
+    dim: i32,
+    fallback_min_y: i32,
+    fallback_height: i32,
+) -> (i32, i32) needs { marrow.Data, marrow.WorldRead } {
+    let name_buf: [u8; 256] = [0u8; 256]
+    let nlen: i64 = marrow.WorldRead.dimension_name(dim, mut name_buf)
+    let dim_id: str = if nlen > 0i64 && nlen <= 256i64 {
+        str.from_utf8_lossy(name_buf[0u64..nlen.to_u64()])
+    } else if dim == 0i32 {
+        "minecraft:overworld"
+    } else if dim == -1i32 {
+        "minecraft:the_nether"
+    } else if dim == 1i32 {
+        "minecraft:the_end"
+    } else {
+        ""
+    }
+    if dim_id.len() == 0u64 {
+        return (fallback_min_y, fallback_height)
+    }
+
+    let type_id: str = dim_id.clone()
+    if find_datapack_json_blob(mut snap, "dimension", dim_id) is .Some(dim_blob) {
+        if chunk_turbo_lib.JsonDoc.parse(dim_blob.view_of()) is .Some(doc) {
+            if doc.obj_get(doc.root, "type") is .Some(ty_i) {
+                if doc.as_str(ty_i) is .Some(ts) {
+                    type_id = ts.clone()
+                } else if doc.obj_get(ty_i, "min_y") is .Some(mi) && doc.obj_get(ty_i, "height") is .Some(hi) {
+                    let mn: i32 = doc.as_i32(mi) ?? fallback_min_y
+                    let ht: i32 = doc.as_i32(hi) ?? fallback_height
+                    if ht > 0i32 && (ht & 15i32) == 0i32 && (mn & 15i32) == 0i32
+                        && mn <= fallback_min_y && (mn + ht) >= (fallback_min_y + fallback_height)
+                    {
+                        return (mn, ht)
+                    }
+                }
+            }
+        }
+    }
+
+    if find_datapack_json_blob(mut snap, "dimension_type", type_id) is .Some(dt_blob) {
+        if chunk_turbo_lib.JsonDoc.parse(dt_blob.view_of()) is .Some(doc) {
+            if doc.obj_get(doc.root, "min_y") is .Some(mi) && doc.obj_get(doc.root, "height") is .Some(hi) {
+                let mn: i32 = doc.as_i32(mi) ?? fallback_min_y
+                let ht: i32 = doc.as_i32(hi) ?? fallback_height
+                if ht > 0i32 && (ht & 15i32) == 0i32 && (mn & 15i32) == 0i32
+                    && mn <= fallback_min_y && (mn + ht) >= (fallback_min_y + fallback_height)
+                {
+                    return (mn, ht)
+                }
+            }
+        }
+    }
+
+    (fallback_min_y, fallback_height)
+}
+
 /// Loads all worldgen datapack JSON tables across vanilla + active mods/datapacks.
 priv fn load_datapack_registry(mut snap: StartupSnapshot) -> chunk_turbo_lib.Mc264DatapackRegistry needs { marrow.Data } {
     let reg: chunk_turbo_lib.Mc264DatapackRegistry = chunk_turbo_lib.Mc264DatapackRegistry.empty()
@@ -849,12 +965,12 @@ priv fn try_build_live_mc264_plan(
     dim: i32,
     fallback_seed: u64,
     registry: chunk_turbo_lib.Mc264DatapackRegistry,
-) -> (Option<chunk_turbo_lib.Mc264CompiledDim>, u64, i64, str) needs { marrow.Data, marrow.WorldRead } {
+) -> (Option<chunk_turbo_lib.Mc264CompiledDim>, u64, i32, i32, i64, str) needs { marrow.Data, marrow.WorldRead } {
     let .Some(wg_info) = marrow.Data.dimension_worldgen_info(dim) else {
-        return (.None, fallback_seed, -1i64, "no dimension_worldgen_info")
+        return (.None, fallback_seed, 0i32, 0i32, -1i64, "no dimension_worldgen_info")
     }
     if (wg_info.flags & marrow.DIM_WG_FLAG_NOISE_BASED) == 0u32 {
-        return (.None, wg_info.seed, -1i64, "non-noise chunk generator")
+        return (.None, wg_info.seed, wg_info.min_y, wg_info.height, -1i64, "non-noise chunk generator")
     }
 
     let .Some(ns_json) = read_dimension_worldgen_json(
@@ -862,7 +978,7 @@ priv fn try_build_live_mc264_plan(
         marrow.DIM_WG_JSON_NOISE_SETTINGS,
         MAX_WG_JSON_READ_BYTES,
     ) else {
-        return (.None, wg_info.seed, -1i64, "missing NoiseGeneratorSettings JSON")
+        return (.None, wg_info.seed, wg_info.min_y, wg_info.height, -1i64, "missing NoiseGeneratorSettings JSON")
     }
     let ns_len: i64 = ns_json.len().to_i64()
 
@@ -877,7 +993,7 @@ priv fn try_build_live_mc264_plan(
             let h_end_a: u64 = std.hash.xxh64("minecraft:end", 0u64)
             let h_end_b: u64 = std.hash.xxh64("minecraft:the_end", 0u64)
             if wg_info.settings_id_hash != h_end_a && wg_info.settings_id_hash != h_end_b {
-                return (.None, wg_info.seed, ns_len, "missing BiomeSource JSON")
+                return (.None, wg_info.seed, wg_info.min_y, wg_info.height, ns_len, "missing BiomeSource JSON")
             }
             Vec.new<u8>()
         },
@@ -912,21 +1028,30 @@ priv fn try_build_live_mc264_plan(
         registry,
     ) {
         .Ok(c) => move c,
-        .Unsupported(reason) => return (.None, wg_info.seed, ns_len, move reason),
+        .Unsupported(reason) => return (.None, wg_info.seed, wg_info.min_y, wg_info.height, ns_len, move reason),
     }
 
-    // Verify compiled vertical noise range lies within the live dimension's vertical bounds.
+    // Verify compiled vertical noise range lies within the live dimension's vertical bounds,
+    // and resolve full `dimension_type` height (e.g., 256 for Nether/End vs noise.height=128).
+    let base_dim_min_y: i32 = if wg_info.height > 0i32 { wg_info.min_y } else { compiled.min_y }
+    let base_dim_height: i32 = if wg_info.height > 0i32 { wg_info.height } else { compiled.height }
     if wg_info.height > 0i32 {
         let c_top: i32 = compiled.min_y + compiled.height
         let d_top: i32 = wg_info.min_y + wg_info.height
         if compiled.min_y < wg_info.min_y || c_top > d_top {
-            return (.None, wg_info.seed, ns_len, "compiled height outside dimension bounds")
+            return (.None, wg_info.seed, base_dim_min_y, base_dim_height, ns_len, "compiled height outside dimension bounds")
         }
     }
+    let (eff_dim_min_y, eff_dim_height): (i32, i32) = resolve_dimension_type_bounds(
+        mut snap,
+        dim,
+        base_dim_min_y,
+        base_dim_height,
+    )
 
     // Fail-closed runtime block-state resolution for air, default_fluid, lava, dirt, uncarvables, and all MaterialRule blocks.
     let .Some(air_id) = tracked_block(mut snap, "minecraft:air") else {
-        return (.None, wg_info.seed, ns_len, "unresolved minecraft:air")
+        return (.None, wg_info.seed, eff_dim_min_y, eff_dim_height, ns_len, "unresolved minecraft:air")
     }
     compiled.air_state = air_id
 
@@ -937,7 +1062,7 @@ priv fn try_build_live_mc264_plan(
     } else if wg_info.default_fluid_state != 0u32 {
         compiled.default_fluid_state = wg_info.default_fluid_state
     } else {
-        return (.None, wg_info.seed, ns_len, "unresolved default_fluid")
+        return (.None, wg_info.seed, eff_dim_min_y, eff_dim_height, ns_len, "unresolved default_fluid")
     }
 
     compiled.water_state = tracked_block(mut snap, "minecraft:water") ?? 0u32
@@ -947,7 +1072,7 @@ priv fn try_build_live_mc264_plan(
     let bi: u64 = 0u64
     while bi < compiled.block_names.len() {
         let .Some(bid) = tracked_block(mut snap, compiled.block_names[bi]) else {
-            return (.None, wg_info.seed, ns_len, "unresolved block: ${compiled.block_names[bi]}")
+            return (.None, wg_info.seed, eff_dim_min_y, eff_dim_height, ns_len, "unresolved block: ${compiled.block_names[bi]}")
         }
         compiled.block_ids[bi] = bid
         bi += 1u64
@@ -958,12 +1083,12 @@ priv fn try_build_live_mc264_plan(
         if tracked_block(mut snap, compiled.uncarvable_names[ui]) is .Some(uid) {
             compiled.uncarvable_ids[ui] = uid
         } else {
-            return (.None, wg_info.seed, ns_len, "unresolved uncarvable block: ${compiled.uncarvable_names[ui]}")
+            return (.None, wg_info.seed, eff_dim_min_y, eff_dim_height, ns_len, "unresolved uncarvable block: ${compiled.uncarvable_names[ui]}")
         }
         ui += 1u64
     }
 
-    (.Some(move compiled), wg_info.seed, ns_len, "ok")
+    (.Some(move compiled), wg_info.seed, eff_dim_min_y, eff_dim_height, ns_len, "ok")
 }
 
 priv fn find_dim_entry_idx(entries: Vec<DimEntry>, dim: i32) -> Option<u64> {
@@ -1203,14 +1328,17 @@ priv fn section_is_air(work: worldgen.ChunkWork, sec: u64, air: u32) -> bool {
     true
 }
 
-/// Fresh TERRAIN sections already contain air. Keep one write for void chunks
-/// so heightmaps are primed before cancelling vanilla generation.
+/// Fresh TERRAIN sections already contain air. Packs all non-air sections (using compact
+/// 12-byte uniform records whenever a section is single-state, and keeping one uniform air
+/// record for 100%-void chunks) into `sec_batch` and commits the entire chunk in ONE
+/// `TerrainWorker.write_chunk_sections_batch` FFM call with `SEC_FLAG_PRIME_HEIGHTMAPS_NOW`.
 pub fn stream_chunk_raw_to_worker(
     dim: i32,
     work: worldgen.ChunkWork,
     air_state: u32,
     mut palette: [u32],
     mut indices: [u16],
+    mut sec_batch: marrow.ChunkSectionBatch,
 ) -> (u64, bool) needs { marrow.TerrainWorker } {
     let num_secs: u64 = work.height.to_u64() / worldgen.SECTION_HEIGHT
     let min_sec_y: i32 = work.min_y.to_i32() / 16i32
@@ -1221,22 +1349,163 @@ pub fn stream_chunk_raw_to_worker(
     while top > 0u64 && section_is_air(work, top, air_state) {
         top -= 1u64
     }
-    let written: u64 = 0u64
+    marrow.ChunkSectionBatch.clear(mut sec_batch)
+    let queued: u64 = 0u64
     let s: u64 = 0u64
     while s <= top {
-        if s == top || !section_is_air(work, s, air_state) {
+        let start: u64 = s * worldgen.SECTION_VOXELS
+        let first_st: u32 = work.voxels[start]
+        let k: u64 = 1u64
+        while k < worldgen.SECTION_VOXELS && work.voxels[start + k] == first_st {
+            k += 1u64
+        }
+        if k == worldgen.SECTION_VOXELS {
+            if s == top || first_st != air_state {
+                if !marrow.ChunkSectionBatch.push_uniform(
+                    mut sec_batch, min_sec_y + s.to_i32(), first_st, 0u32,
+                ) {
+                    return (0u64, false)
+                }
+                queued += 1u64
+            }
+        } else {
             let (_has_blocks, pal_len, ok): (bool, u64, bool) = pack_chunk_section(work, s, air_state, mut palette, mut indices)
-            if !ok || pal_len == 0u64 { return (written, false) }
-            let flags: u32 = if s == top { marrow.SEC_FLAG_PRIME_HEIGHTMAPS_NOW } else { 0u32 }
-            if !marrow.TerrainWorker.write_chunk_sections(
-                dim, work.cx, work.cz, min_sec_y + s.to_i32(), flags,
-                palette[0u64..pal_len], indices[0u64..worldgen.SECTION_VOXELS],
-            ) { return (written, false) }
-            written += 1u64
+            if !ok || pal_len == 0u64 { return (0u64, false) }
+            if !marrow.ChunkSectionBatch.push_section(
+                mut sec_batch,
+                min_sec_y + s.to_i32(),
+                palette[0u64..pal_len],
+                indices[0u64..worldgen.SECTION_VOXELS],
+                0u32,
+            ) {
+                return (0u64, false)
+            }
+            queued += 1u64
         }
         s += 1u64
     }
-    (written, true)
+    if queued == 0u64 {
+        return (0u64, false)
+    }
+    if !marrow.TerrainWorker.write_chunk_sections_batch(
+        dim,
+        work.cx,
+        work.cz,
+        marrow.SEC_FLAG_PRIME_HEIGHTMAPS_NOW,
+        marrow.ChunkSectionBatch.bytes(sec_batch),
+    ) {
+        return (0u64, false)
+    }
+    (queued, true)
+}
+
+/// Packs all `num_secs` quart-biome sections (`quarts[sec * 64 + y*16 + z*4 + x]`) into
+/// `bio_batch` (using compact 16-byte uniform records whenever a section has 1 biome) and
+/// commits the entire chunk in ONE `TerrainWorker.write_chunk_biomes_batch` FFM call.
+pub fn stream_noise_biomes_to_worker(
+    dim: i32,
+    cx: i32,
+    cz: i32,
+    dim_min_y: i32,
+    dim_height: i32,
+    quarts: [u16],
+    biome_hashes: [u64],
+    mut bio_palette: [u64],
+    mut bio_indices: [u8],
+    mut bio_batch: marrow.ChunkBiomeBatch,
+) -> (u64, bool) needs { marrow.TerrainWorker } {
+    if dim_height <= 0i32 || (dim_height & 15i32) != 0i32 || (dim_min_y & 15i32) != 0i32 {
+        return (0u64, false)
+    }
+    let num_secs: u64 = (dim_height / 16i32).to_u64()
+    if num_secs == 0u64
+        || num_secs * marrow.CHUNK_BIOME_QUART_VOL > quarts.len()
+        || bio_palette.len() < marrow.CHUNK_BIOME_MAX_PALETTE
+        || bio_indices.len() < marrow.CHUNK_BIOME_QUART_VOL
+    {
+        return (0u64, false)
+    }
+    let min_sec_y: i32 = dim_min_y / 16i32
+    let bh_len: u64 = biome_hashes.len()
+    marrow.ChunkBiomeBatch.clear(mut bio_batch)
+    let s: u64 = 0u64
+    while s < num_secs {
+        let base: u64 = s * marrow.CHUNK_BIOME_QUART_VOL
+        let b0: u16 = quarts[base]
+        if b0.to_u64() >= bh_len { return (0u64, false) }
+        let k: u64 = 1u64
+        while k < marrow.CHUNK_BIOME_QUART_VOL && quarts[base + k] == b0 {
+            k += 1u64
+        }
+        let sec_y: i32 = min_sec_y + s.to_i32()
+        if k == marrow.CHUNK_BIOME_QUART_VOL {
+            let h0: u64 = biome_hashes[b0.to_u64()]
+            if h0 == 0u64 || !marrow.ChunkBiomeBatch.push_uniform(mut bio_batch, sec_y, h0) {
+                return (0u64, false)
+            }
+        } else {
+            let h0: u64 = biome_hashes[b0.to_u64()]
+            if h0 == 0u64 { return (0u64, false) }
+            bio_palette[0u64] = h0
+            let pal_len: u64 = 1u64
+            let pi: u64 = 0u64
+            while pi < k {
+                bio_indices[pi] = 0u8
+                pi += 1u64
+            }
+            let last_b: u16 = b0
+            let last_idx: u8 = 0u8
+            let q: u64 = k
+            while q < marrow.CHUNK_BIOME_QUART_VOL {
+                let b: u16 = quarts[base + q]
+                if b == last_b {
+                    bio_indices[q] = last_idx
+                } else {
+                    if b.to_u64() >= bh_len { return (0u64, false) }
+                    let bh: u64 = biome_hashes[b.to_u64()]
+                    if bh == 0u64 { return (0u64, false) }
+                    let found: u64 = pal_len
+                    let p: u64 = 0u64
+                    while p < pal_len {
+                        if bio_palette[p] == bh {
+                            found = p
+                            break
+                        }
+                        p += 1u64
+                    }
+                    if found == pal_len {
+                        if pal_len >= marrow.CHUNK_BIOME_MAX_PALETTE {
+                            return (0u64, false)
+                        }
+                        bio_palette[pal_len] = bh
+                        pal_len += 1u64
+                    }
+                    last_b = b
+                    last_idx = found.to_u8()
+                    bio_indices[q] = last_idx
+                }
+                q += 1u64
+            }
+            if !marrow.ChunkBiomeBatch.push_section(
+                mut bio_batch,
+                sec_y,
+                bio_palette[0u64..pal_len],
+                bio_indices[0u64..marrow.CHUNK_BIOME_QUART_VOL],
+            ) {
+                return (0u64, false)
+            }
+        }
+        s += 1u64
+    }
+    if !marrow.TerrainWorker.write_chunk_biomes_batch(
+        dim,
+        cx,
+        cz,
+        marrow.ChunkBiomeBatch.bytes(bio_batch),
+    ) {
+        return (0u64, false)
+    }
+    (num_secs, true)
 }
 
 /// Streams ALL vertical `4x4x4` quart-biome sections of `work` into Marrow via
@@ -1346,7 +1615,7 @@ priv fn publish_dim_plan(
     }
 
     ensure_registry_loaded(mut st, cur_rev)
-    let (live_opt, eff_seed, ns_len, reason): (Option<chunk_turbo_lib.Mc264CompiledDim>, u64, i64, str) =
+    let (live_opt, eff_seed, eff_dim_min_y, eff_dim_height, ns_len, reason): (Option<chunk_turbo_lib.Mc264CompiledDim>, u64, i32, i32, i64, str) =
         try_build_live_mc264_plan(mut st.startup, dim, st.seed, st.registry)
 
     let new_entry: DimEntry = match live_opt {
@@ -1356,15 +1625,32 @@ priv fn publish_dim_plan(
             let has_bd: bool = compiled.uses_beardifier
             let has_cv: bool = compiled.has_carvers
             let has_aq: bool = compiled.aquifer_cfg.enabled
+            let nb_hashes: Vec<u64> = Vec.with_capacity<u64>(compiled.biome_source.biome_names.len())
+            let all_bh_ok: bool = compiled.has_biome_source && compiled.biome_source.biome_names.len() > 0u64
+            let bni: u64 = 0u64
+            while bni < compiled.biome_source.biome_names.len() {
+                let bh: u64 = std.hash.xxh64(compiled.biome_source.biome_names[bni], 0u64)
+                if bh == 0u64 { all_bh_ok = false }
+                nb_hashes.push(bh)
+                bni += 1u64
+            }
+            let nb_ready: bool = all_bh_ok
+                && eff_dim_height > 0i32
+                && (eff_dim_height & 15i32) == 0i32
+                && (eff_dim_min_y & 15i32) == 0i32
             let plan: PublishedTerrainPlan = .Mc264Live {
                 dim: dim,
                 seed: eff_seed,
+                dim_min_y: eff_dim_min_y,
+                dim_height: eff_dim_height,
                 compiled: move compiled,
+                biome_hashes: move nb_hashes,
+                noise_biomes_ready: nb_ready,
                 non_beardifier_structure_hashes: clone_u64_vec(st.non_beardifier_structure_hashes),
             }
             if marrow.terrain_plan_publish<PublishedTerrainPlan>(dim, eff_seed, cur_rev, move plan) {
                 push_unique_dim(mut st.published_dims, dim)
-                marrow.Core.log(.Info, "dim ${dim}: published parallel MC 26.4.1 JSON plan (seed=${eff_seed}, rev=${cur_rev}, y=${h_min}..${h_min + h_tot}, beardifier_guard=${has_bd}, carvers=${has_cv}, aquifers=${has_aq}, json=${ns_len}B)")
+                marrow.Core.log(.Info, "dim ${dim}: published parallel MC 26.4.1 JSON plan (seed=${eff_seed}, rev=${cur_rev}, y=${h_min}..${h_min + h_tot}, dim_y=${eff_dim_min_y}..${eff_dim_min_y + eff_dim_height}, noise_biomes=${nb_ready}, beardifier_guard=${has_bd}, carvers=${has_cv}, aquifers=${has_aq}, json=${ns_len}B)")
                 DimEntry {
                     dim: dim,
                     mode: DIM_MODE_MC264_LIVE,
@@ -1624,6 +1910,7 @@ priv fn run_worker_with_plan(
                 compiled.air_state,
                 mut sc.sec_palette.view_of_mut(),
                 mut sc.sec_indices.view_of_mut(),
+                mut sc.sec_batch,
             )
             sc.sections_streamed += secs_w
             if blocks_ok {
@@ -1779,6 +2066,115 @@ pub fn on_chunk_noise_worker(ctx: marrow.TerrainWorkerContext) needs { marrow.Te
         plan_sh,
         |pl: PublishedTerrainPlan| -> bool {
             run_worker_with_plan(ctx, pl, mut sc)
+        },
+    )
+    marrow.terrain_scratch_release<TerrainWorkerScratch>(
+        marrow.TerrainScratchLease { handle: lease_h, value: move sc },
+    )
+    if ok_cancel {
+        marrow.TerrainWorker.cancel_event()
+    }
+}
+
+priv fn run_noise_biomes_worker_with_plan(
+    ctx: marrow.TerrainWorkerContext,
+    pl: PublishedTerrainPlan,
+    mut sc: TerrainWorkerScratch,
+) -> bool needs { marrow.TerrainWorker } {
+    match pl {
+        .Mc264Live { dim_min_y, dim_height, compiled, biome_hashes, noise_biomes_ready, .. } => {
+            if !noise_biomes_ready {
+                return false
+            }
+            if !chunk_turbo_lib.mc264_generate_noise_biomes_with_scratch(
+                compiled,
+                ctx.cx,
+                ctx.cz,
+                dim_min_y,
+                dim_height,
+                mut sc.nb_quarts,
+                mut sc.mc264_scratch,
+            ) {
+                return false
+            }
+            let (bios_w, ok): (u64, bool) = stream_noise_biomes_to_worker(
+                ctx.dim,
+                ctx.cx,
+                ctx.cz,
+                dim_min_y,
+                dim_height,
+                sc.nb_quarts.view_of(),
+                biome_hashes.view_of(),
+                mut sc.bio_palette.view_of_mut(),
+                mut sc.bio_indices.view_of_mut(),
+                mut sc.bio_batch,
+            )
+            if ok {
+                sc.biome_sections_streamed += bios_w
+                sc.noise_biomes_intercepted += 1u64
+                true
+            } else {
+                false
+            }
+        },
+        .DemoPreset { .. } => false,
+    }
+}
+
+/// Parallel `.ChunkNoiseBiomes` worker (`parallel_terrain: true`, `HOOK_CHUNK_NOISE_BIOMES`,
+/// `ChunkStatus.NOISE_BIOMES` on Minecraft 26.4.1):
+///
+/// Shares the exact same `PublishedTerrainPlan` and worker-local `TerrainWorkerScratch` slot
+/// as `on_chunk_noise_worker`, populating `ProtoChunk.noiseBiomeChunk` in a single batched
+/// `TerrainWorker.write_chunk_biomes_batch` FFM call (with 16-byte uniform section records)
+/// while pre-warming the worker's `64x64` quart-biome and 2D climate caches for `TERRAIN`.
+pub fn on_chunk_noise_biomes_worker(ctx: marrow.TerrainWorkerContext) needs { marrow.TerrainWorker } {
+    let .Some(plan_sh) = marrow.terrain_plan_acquire<PublishedTerrainPlan>(
+        ctx.dim,
+        ctx.seed,
+        ctx.data_revision,
+    ) else {
+        return
+    }
+    defer std.sync.Shared.release<PublishedTerrainPlan>(move plan_sh)
+
+    let (ready, init_min_y, init_height): (bool, i16, u16) =
+        std.sync.Shared.with<PublishedTerrainPlan, (bool, i16, u16)>(
+            plan_sh,
+            |pl: PublishedTerrainPlan| -> (bool, i16, u16) {
+                match pl {
+                    .Mc264Live { compiled, noise_biomes_ready, .. } => (
+                        noise_biomes_ready,
+                        compiled.min_y.to_i16(),
+                        compiled.height.to_u16(),
+                    ),
+                    .DemoPreset { cfg, .. } => (false, cfg.min_y, cfg.height),
+                }
+            },
+        )
+    if !ready {
+        return
+    }
+
+    let lease: marrow.TerrainScratchLease<TerrainWorkerScratch> =
+        match marrow.terrain_scratch_try_claim<TerrainWorkerScratch>() {
+            .Ready { lease: l } => move l,
+            .Missing => {
+                let init_sc: TerrainWorkerScratch = TerrainWorkerScratch.new(init_min_y, init_height)
+                let .Some(l) = marrow.terrain_scratch_init<TerrainWorkerScratch>(move init_sc) else {
+                    return
+                }
+                move l
+            },
+            .Busy => return,
+        }
+
+    let lease_h: u64 = lease.handle
+    let sc: TerrainWorkerScratch = move lease.value
+    let ok_cancel: bool = std.sync.Shared.with<PublishedTerrainPlan, bool>(
+        plan_sh,
+        |pl: PublishedTerrainPlan| -> bool {
+            run_noise_biomes_worker_with_plan(ctx, pl, mut sc)
         },
     )
     marrow.terrain_scratch_release<TerrainWorkerScratch>(

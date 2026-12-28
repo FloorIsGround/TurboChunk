@@ -4120,6 +4120,269 @@ pub fn mc264_sample_noise_biome(dim: Mc264CompiledDim, qx: i32, qy: i32, qz: i32
     mc264_sample_noise_biome_cached(dim, qx, qy, qz, mut scratch)
 }
 
+/// Evaluates all `4x4x(dim_height/4)` quart biomes for chunk `(cx, cz)` across `[dim_min_y, dim_min_y + dim_height)`
+/// into `out_quarts` in exact `NoiseBiomeChunk` YZX section layout:
+/// `out_quarts[sec * 64 + local_qy * 16 + lz * 4 + lx]` (where `sec = qy_off >> 2`, `local_qy = qy_off & 3`).
+///
+/// Shares `scratch.df_c2_*` and `scratch.qb_col_*` with `mc264_generate_chunk_with_scratch` so
+/// `HOOK_CHUNK_NOISE_BIOMES` pre-warms the worker's quart-biome and 2D climate caches for `TERRAIN`
+/// with zero steady-state heap allocations.
+pub fn mc264_generate_noise_biomes_with_scratch(
+    dim: Mc264CompiledDim,
+    cx: i32,
+    cz: i32,
+    dim_min_y: i32,
+    dim_height: i32,
+    mut out_quarts: Vec<u16>,
+    mut scratch: Mc264ChunkScratch,
+) -> bool {
+    if !dim.has_biome_source
+        || dim.biome_source.biome_names.len() == 0u64
+        || dim_height <= 0i32
+        || (dim_height & 15i32) != 0i32
+        || (dim_min_y & 15i32) != 0i32
+    {
+        return false
+    }
+    let qy0_dim: i32 = dim_min_y >> 2i32
+    let qny_dim: i32 = dim_height >> 2i32
+    let total_quarts: u64 = qny_dim.to_u64() * 16u64
+    if out_quarts.len() < total_quarts {
+        out_quarts = Vec.filled<u16>(total_quarts, 0u16)
+    }
+
+    let kind: u8 = dim.biome_source.kind
+    if kind == MC264_BS_FIXED {
+        std.slice.fill(mut out_quarts.slice_mut(0u64, total_quarts), 0u16)
+        return true
+    }
+
+    let qx0: i32 = cx << 2i32
+    let qz0: i32 = cz << 2i32
+    if kind == MC264_BS_THE_END {
+        // `TheEndBiomeSource` depends only on `bx >> 4 == cx` and `bz >> 4 == cz` (uniform across chunk).
+        let hint: u32 = 0xFFFF_FFFFu32
+        let b0: u16 = mc264_sample_noise_biome_hinted(dim, qx0, 0i32, qz0, mut hint, mut scratch)
+        std.slice.fill(mut out_quarts.slice_mut(0u64, total_quarts), b0)
+        return true
+    }
+
+    if kind == MC264_BS_CHECKERBOARD {
+        let sh: i32 = dim.biome_source.checker_shift
+        let cb_len: i32 = dim.biome_source.checker_biomes.len().to_i32()
+        if cb_len <= 0i32 { return false }
+        let slice16: [u16; 16] = [0u16; 16]
+        let lz: i32 = 0i32
+        while lz < 4i32 {
+            let qz: i32 = qz0 + lz
+            let lx: i32 = 0i32
+            while lx < 4i32 {
+                let qx: i32 = qx0 + lx
+                let idx: i32 = mc264_floor_mod((qx >> sh) + (qz >> sh), cb_len)
+                slice16[(lz * 4i32 + lx).to_u64()] = dim.biome_source.checker_biomes[idx.to_u64()]
+                lx += 1i32
+            }
+            lz += 1i32
+        }
+        let qy_off: u64 = 0u64
+        let qny_u: u64 = qny_dim.to_u64()
+        while qy_off < qny_u {
+            let dst_base: u64 = qy_off * 16u64
+            let k: u64 = 0u64
+            while k < 16u64 {
+                out_quarts[dst_base + k] = slice16[k]
+                k += 1u64
+            }
+            qy_off += 1u64
+        }
+        return true
+    }
+
+    if kind != MC264_BS_MULTI_NOISE {
+        return false
+    }
+
+    let bx0: i32 = cx << 4i32
+    let bz0: i32 = cz << 4i32
+    mc264_scratch_prepare_df(dim, bx0, bz0, false, mut scratch)
+    let cur_dim_ep: u32 = scratch.dim_cache_epoch
+    let last_leaf: u32 = 0xFFFF_FFFFu32
+    let ter_qy0: i32 = (dim.min_y - 2i32) >> 2i32
+
+    if dim.climate_is_2d {
+        // 2D climate (e.g., Nether): evaluate once per `(qx, qz)` column, share `qb_col_*` (`qny=1`) with TERRAIN!
+        while scratch.qb_col_ep.len() < 4096u64 {
+            scratch.qb_col_ep.push(0u32)
+            scratch.qb_col_qx.push(0i32)
+            scratch.qb_col_qz.push(0i32)
+            scratch.qb_col_qy0.push(0i32)
+            scratch.qb_col_qny.push(0u16)
+        }
+        if scratch.qb_col_vals.len() < 4096u64 {
+            scratch.qb_col_vals = Vec.filled<u16>(4096u64, 0u16)
+        }
+        let slice16: [u16; 16] = [0u16; 16]
+        let lz: i32 = 0i32
+        while lz < 4i32 {
+            let qz: i32 = qz0 + lz
+            let bz_q: i32 = qz << 2i32
+            let lx: i32 = 0i32
+            while lx < 4i32 {
+                let qx: i32 = qx0 + lx
+                let bx_q: i32 = qx << 2i32
+                let qb_slot: u64 = ((((qx & 63i32) << 6i32) | (qz & 63i32))).to_u64()
+                let b: u16 = 0u16
+                if scratch.qb_col_ep[qb_slot] == cur_dim_ep
+                    && scratch.qb_col_qx[qb_slot] == qx
+                    && scratch.qb_col_qz[qb_slot] == qz
+                    && scratch.qb_col_qy0[qb_slot] == ter_qy0
+                    && scratch.qb_col_qny[qb_slot] == 1u16
+                {
+                    b = scratch.qb_col_vals[qb_slot]
+                } else {
+                    let qt: i64 = mc_climate_quantize(mc264_eval_df_cached(dim, dim.climate_dfs[0u64], bx_q, 0i32, bz_q, mut scratch))
+                    let qh: i64 = mc_climate_quantize(mc264_eval_df_cached(dim, dim.climate_dfs[1u64], bx_q, 0i32, bz_q, mut scratch))
+                    let qc: i64 = mc_climate_quantize(mc264_eval_df_cached(dim, dim.climate_dfs[2u64], bx_q, 0i32, bz_q, mut scratch))
+                    let qe: i64 = mc_climate_quantize(mc264_eval_df_cached(dim, dim.climate_dfs[3u64], bx_q, 0i32, bz_q, mut scratch))
+                    let qd: i64 = mc_climate_quantize(mc264_eval_df_cached(dim, dim.climate_dfs[4u64], bx_q, 0i32, bz_q, mut scratch))
+                    let qw: i64 = mc_climate_quantize(mc264_eval_df_cached(dim, dim.climate_dfs[5u64], bx_q, 0i32, bz_q, mut scratch))
+                    b = dim.biome_source.rtree.search_quantized_with_hint(qt, qh, qc, qe, qd, qw, mut last_leaf)
+                    scratch.qb_col_ep[qb_slot] = cur_dim_ep
+                    scratch.qb_col_qx[qb_slot] = qx
+                    scratch.qb_col_qz[qb_slot] = qz
+                    scratch.qb_col_qy0[qb_slot] = ter_qy0
+                    scratch.qb_col_qny[qb_slot] = 1u16
+                    scratch.qb_col_vals[qb_slot] = b
+                }
+                slice16[(lz * 4i32 + lx).to_u64()] = b
+                lx += 1i32
+            }
+            lz += 1i32
+        }
+        let qy_off: u64 = 0u64
+        let qny_u: u64 = qny_dim.to_u64()
+        while qy_off < qny_u {
+            let dst_base: u64 = qy_off * 16u64
+            let k: u64 = 0u64
+            while k < 16u64 {
+                out_quarts[dst_base + k] = slice16[k]
+                k += 1u64
+            }
+            qy_off += 1u64
+        }
+        return true
+    }
+
+    // 3D MultiNoise (e.g., Overworld): hoist all 2D climate channels once per `(qx, qz)` column,
+    // and share `qb_col_*` directly with TERRAIN when `(ter_qy0, ter_qny)` covers `[qy0_dim, qy0_dim + qny_dim)`.
+    let ter_qny: i32 = (dim.height >> 2i32) + 2i32
+    let share_qb: bool = ter_qny > 0i32
+        && ter_qny <= 128i32
+        && ter_qy0 <= qy0_dim
+        && (ter_qy0 + ter_qny) >= (qy0_dim + qny_dim)
+    if share_qb {
+        while scratch.qb_col_ep.len() < 4096u64 {
+            scratch.qb_col_ep.push(0u32)
+            scratch.qb_col_qx.push(0i32)
+            scratch.qb_col_qz.push(0i32)
+            scratch.qb_col_qy0.push(0i32)
+            scratch.qb_col_qny.push(0u16)
+        }
+        let count: u64 = 4096u64 * ter_qny.to_u64()
+        if scratch.qb_col_vals.len() < count {
+            scratch.qb_col_vals = Vec.filled<u16>(count, 0u16)
+        }
+    }
+
+    let y_shift: u64 = if share_qb { (qy0_dim - ter_qy0).to_u64() } else { 0u64 }
+    let qny_u: u64 = qny_dim.to_u64()
+    let lz: i32 = 0i32
+    while lz < 4i32 {
+        let qz: i32 = qz0 + lz
+        let bz_q: i32 = qz << 2i32
+        let lx: i32 = 0i32
+        while lx < 4i32 {
+            let qx: i32 = qx0 + lx
+            let bx_q: i32 = qx << 2i32
+            let xz_off: u64 = (lz * 4i32 + lx).to_u64()
+            if share_qb {
+                let qb_slot: u64 = ((((qx & 63i32) << 6i32) | (qz & 63i32))).to_u64()
+                let cv_base: u64 = qb_slot * ter_qny.to_u64()
+                if scratch.qb_col_ep[qb_slot] == cur_dim_ep
+                    && scratch.qb_col_qx[qb_slot] == qx
+                    && scratch.qb_col_qz[qb_slot] == qz
+                    && scratch.qb_col_qy0[qb_slot] == ter_qy0
+                    && scratch.qb_col_qny[qb_slot] == ter_qny.to_u16()
+                {
+                    let qy_off: u64 = 0u64
+                    while qy_off < qny_u {
+                        out_quarts[qy_off * 16u64 + xz_off] = scratch.qb_col_vals[cv_base + y_shift + qy_off]
+                        qy_off += 1u64
+                    }
+                    lx += 1i32
+                    continue
+                }
+                let q2d: [i64; 6] = [0i64; 6]
+                let ch: u64 = 0u64
+                while ch < 6u64 {
+                    if dim.climate_ch_2d[ch] {
+                        q2d[ch] = mc_climate_quantize(mc264_eval_df_cached(dim, dim.climate_dfs[ch], bx_q, 0i32, bz_q, mut scratch))
+                    }
+                    ch += 1u64
+                }
+                let iy: i32 = 0i32
+                while iy < ter_qny {
+                    let by_q: i32 = (ter_qy0 + iy) << 2i32
+                    let qt: i64 = if dim.climate_ch_2d[0u64] { q2d[0u64] } else { mc_climate_quantize(mc264_eval_df_cached(dim, dim.climate_dfs[0u64], bx_q, by_q, bz_q, mut scratch)) }
+                    let qh: i64 = if dim.climate_ch_2d[1u64] { q2d[1u64] } else { mc_climate_quantize(mc264_eval_df_cached(dim, dim.climate_dfs[1u64], bx_q, by_q, bz_q, mut scratch)) }
+                    let qc: i64 = if dim.climate_ch_2d[2u64] { q2d[2u64] } else { mc_climate_quantize(mc264_eval_df_cached(dim, dim.climate_dfs[2u64], bx_q, by_q, bz_q, mut scratch)) }
+                    let qe: i64 = if dim.climate_ch_2d[3u64] { q2d[3u64] } else { mc_climate_quantize(mc264_eval_df_cached(dim, dim.climate_dfs[3u64], bx_q, by_q, bz_q, mut scratch)) }
+                    let qd: i64 = if dim.climate_ch_2d[4u64] { q2d[4u64] } else { mc_climate_quantize(mc264_eval_df_cached(dim, dim.climate_dfs[4u64], bx_q, by_q, bz_q, mut scratch)) }
+                    let qw: i64 = if dim.climate_ch_2d[5u64] { q2d[5u64] } else { mc_climate_quantize(mc264_eval_df_cached(dim, dim.climate_dfs[5u64], bx_q, by_q, bz_q, mut scratch)) }
+                    let b: u16 = dim.biome_source.rtree.search_quantized_with_hint(qt, qh, qc, qe, qd, qw, mut last_leaf)
+                    scratch.qb_col_vals[cv_base + iy.to_u64()] = b
+                    iy += 1i32
+                }
+                scratch.qb_col_ep[qb_slot] = cur_dim_ep
+                scratch.qb_col_qx[qb_slot] = qx
+                scratch.qb_col_qz[qb_slot] = qz
+                scratch.qb_col_qy0[qb_slot] = ter_qy0
+                scratch.qb_col_qny[qb_slot] = ter_qny.to_u16()
+                let qy_off: u64 = 0u64
+                while qy_off < qny_u {
+                    out_quarts[qy_off * 16u64 + xz_off] = scratch.qb_col_vals[cv_base + y_shift + qy_off]
+                    qy_off += 1u64
+                }
+            } else {
+                let q2d: [i64; 6] = [0i64; 6]
+                let ch: u64 = 0u64
+                while ch < 6u64 {
+                    if dim.climate_ch_2d[ch] {
+                        q2d[ch] = mc_climate_quantize(mc264_eval_df_cached(dim, dim.climate_dfs[ch], bx_q, 0i32, bz_q, mut scratch))
+                    }
+                    ch += 1u64
+                }
+                let qy_off: i32 = 0i32
+                while qy_off < qny_dim {
+                    let by_q: i32 = (qy0_dim + qy_off) << 2i32
+                    let qt: i64 = if dim.climate_ch_2d[0u64] { q2d[0u64] } else { mc_climate_quantize(mc264_eval_df_cached(dim, dim.climate_dfs[0u64], bx_q, by_q, bz_q, mut scratch)) }
+                    let qh: i64 = if dim.climate_ch_2d[1u64] { q2d[1u64] } else { mc_climate_quantize(mc264_eval_df_cached(dim, dim.climate_dfs[1u64], bx_q, by_q, bz_q, mut scratch)) }
+                    let qc: i64 = if dim.climate_ch_2d[2u64] { q2d[2u64] } else { mc_climate_quantize(mc264_eval_df_cached(dim, dim.climate_dfs[2u64], bx_q, by_q, bz_q, mut scratch)) }
+                    let qe: i64 = if dim.climate_ch_2d[3u64] { q2d[3u64] } else { mc_climate_quantize(mc264_eval_df_cached(dim, dim.climate_dfs[3u64], bx_q, by_q, bz_q, mut scratch)) }
+                    let qd: i64 = if dim.climate_ch_2d[4u64] { q2d[4u64] } else { mc_climate_quantize(mc264_eval_df_cached(dim, dim.climate_dfs[4u64], bx_q, by_q, bz_q, mut scratch)) }
+                    let qw: i64 = if dim.climate_ch_2d[5u64] { q2d[5u64] } else { mc_climate_quantize(mc264_eval_df_cached(dim, dim.climate_dfs[5u64], bx_q, by_q, bz_q, mut scratch)) }
+                    let b: u16 = dim.biome_source.rtree.search_quantized_with_hint(qt, qh, qc, qe, qd, qw, mut last_leaf)
+                    out_quarts[qy_off.to_u64() * 16u64 + xz_off] = b
+                    qy_off += 1i32
+                }
+            }
+            lx += 1i32
+        }
+        lz += 1i32
+    }
+    true
+}
+
 priv fn mc264_is_uncarvable(dim: Mc264CompiledDim, state: u32) -> bool {
     let i: u64 = 0u64
     let n: u64 = dim.uncarvable_ids.len()
