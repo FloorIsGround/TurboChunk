@@ -1,6 +1,8 @@
-# ChunkTurbo — CPU & CUDA Chunk Generation Accelerator for Marrow (Blood)
+# TurboChunk — Parallel CPU & CUDA Chunk Generation Accelerator for Marrow (Blood)
 
-A modular, deterministic chunk-generation acceleration library, live Minecraft `26.4.1` Marrow `v0.3.20` mod (`parallel_terrain: true`, lock-free `on_chunk_noise_worker`), and optional CUDA GPU backend for [Marrow](https://github.com/MarrowMC/marrow) (targeting Marrow SDK `0.3.20`, Blood `0.0.25`, MC `26.4.1`).
+*(Marrow mod ID: `chunk-turbo`, library ID: `chunk-turbo-lib`)*
+
+A modular, deterministic chunk-generation acceleration library, live Minecraft `26.4.1` Marrow `v0.3.20+` mod (`parallel_terrain: true`, lock-free `on_chunk_noise_worker`), and optional CUDA GPU backend for [Marrow](https://github.com/MarrowMC/marrow) (targeting Marrow SDK `^0.3.20`, Blood `0.0.25`, MC `26.4.1`; verified on Marrow `0.3.20` and `0.3.22`).
 
 ## Scope & Architecture
 
@@ -37,7 +39,11 @@ Measured on a real headless Minecraft `26.4.1` `DedicatedServer` (**AMD Ryzen 9 
 
 - **Bit-exact multi-threaded parity:** **544 / 544 chunks (`34,603,008 / 34,603,008` voxels, `0` diffs)** across Overworld (`256` chunks, including `TerrainAdjustment.NONE` mineshafts/ruined portals/shipwrecks/ocean ruins), The Nether (`144` chunks), and The End (`144` chunks).
 - **Dynamic datapack registry:** Loaded `noises=65`, `dfs=55`, `rules=44`, `conds=8`, `biomes=68`, `carvers=4`, `non_beardifier_structs=23` live on `.WorldLoad` and automatically republished on `data_revision` change (`rev=0 -> rev=1`).
-- **End-to-end `EMPTY -> FULL` note:** On a separate `16×16 = 256`-chunk Overworld `EMPTY -> FULL` burst (which includes `STRUCTURE_STARTS`, `BIOMES`, `TERRAIN`, `FEATURES`, `LIGHT`, `SPAWN`, and `FULL`), Vanilla median was `829.56 ms` (`780.7–831.1`) vs. ChunkTurbo `908.23 ms` (`769.0–935.6`) — once `TERRAIN` is accelerated in parallel, `FEATURES` and `LIGHT` dominate `FULL` wall time (and `.ChunkGen` serialized callback overhead adds minor variance).
+- **End-to-end `EMPTY -> FULL` with Marrow Accelerated Light (`-Dmarrow.accel.light=true`, Marrow `v0.3.19+`):** Across 3 interleaved rounds × 4 arms (`Vanilla`, `LightAccel only`, `TurboChunk only`, `TurboChunk + LightAccel`) on the same 23-worker MC `26.4.1` server (seed `42`), enabling both stacked cleanly with zero errors/traps and beat every single trial of all other arms:
+  - **Overworld `EMPTY -> FULL` (`256` ch):** Vanilla `586.95 ms` (`577.5–591.1`) → LightAccel only `567.52 ms` → TurboChunk only `568.51 ms` → **`TurboChunk + LightAccel` `528.53 ms`** (`523.0–540.8`, **`1.11×` / `-10.0%`**).
+  - **The Nether `EMPTY -> FULL` (`144` ch):** Vanilla `244.10 ms` (`229.8–269.2`) → LightAccel only `221.15 ms` → TurboChunk only `195.55 ms` → **`TurboChunk + LightAccel` `187.22 ms`** (`180.9–200.0`, **`1.30×` / `-23.3%`**).
+  - **Server Tick MSPT during burst (3-run mean / peak):** Vanilla `5.21 ms` / `53.34 ms` → **`TurboChunk + LightAccel` `3.71 ms` / `38.95 ms`** (`-27%` peak MSPT).
+- **Cross-OS & Cross-Hardware Fleet Verification (`marrow 0.3.22`, `blood 0.0.25`, MC `26.4.1`):** Verified live across **Linux `x86-64-v3`** (Ryzen 9 9900X + AMD RADV), **Linux `x86-64-v2`** (Ivy Bridge Xeon E5-2660 v2 + Quadro K2200, compiled with `BLOOD_CPU=x86-64-v2`, zero `SIGILL`), and **Windows 11 Pro `x86-64-v3`** (Ryzen 5 5600X + RTX 2060, native LLVM 20 + MSVC `.clot` build) — all 3 platforms passed fuzzing, `default`-world dedicated server multi-dimension chunkgen (with and without `-Dmarrow.accel.light=true`), and hardware Vulkan multi-dimension client rendering with matching landmarks at `(1600, 1600)`.
 - **Direct `NoiseBasedChunkGenerator.buildTerrain` Bit-Exact Oracle Parity (`0` diffs across all 3 dimensions):**
   - **Overworld (`dim 0`):** **300/300 chunks (`29,491,200 / 29,491,200` voxels, `0` diffs)** across `31` unique Overworld blocks (`100/100` contiguous `10×10`, `100/100` isolated stride-32 wide-world sample, and `100/100` special-biome suite).
   - **The Nether (`dim -1`):** **100/100 chunks (`3,276,800 / 3,276,800` voxels, `0` diffs)** across all 5 Nether biomes including far `|x| >= 704` coordinates.
@@ -134,6 +140,15 @@ To point the Blood FFI loader at a custom library path or force CPU-only executi
 
 - `CHUNK_TURBO_CUDA_LIB=/path/to/libchunk_turbo_cuda.so` — explicit path to the compiled CUDA shared library.
 - `CHUNK_TURBO_DISABLE_CUDA=1` — disables CUDA loading and forces CPU fallback.
+
+## Server & Cross-Hardware Deployment Notes
+
+- **Pair with Marrow's Accelerated Light Engine (recommended on Marrow `v0.3.19+`):**
+  - Pass `-Dmarrow.accel.light=true` to the server JVM (or client JVM for singleplayer/integrated server) so Marrow's coalesced threaded light engine, 64-bucket COW snapshots, and split Block/Sky BFS run alongside TurboChunk's parallel terrain workers. Add `-Dmarrow.accel.stats=true` if you want shutdown lighting counters.
+- **HDD-backed servers (`sync-chunk-writes=false`):**
+  - TurboChunk runs purely in memory during `ChunkStatus.TERRAIN` and can generate burst chunks (`forceload`, fast elytra flight, pregen) faster than a spinning HDD can sequentially `fsync()` each region write when Minecraft's default `sync-chunk-writes=true` is enabled — which can cause multi-minute `Saving chunks` stalls on shutdown. On HDD-backed servers, set `sync-chunk-writes=false` in `server.properties` (and consider Marrow's storage accelerator once available).
+- **Pre-AVX2 x86-64 CPUs (`x86-64-v2` vs `x86-64-v3`):**
+  - Blood `0.0.25` defaults to `x86-64-v3` (AVX2/BMI1/BMI2 — Haswell / Zen+ or newer). On older pre-AVX2 CPUs (e.g., Ivy Bridge Xeons), running an `x86-64-v3` `.clot` or runtime causes `SIGILL`; compile with `BLOOD_CPU=x86-64-v2` when targeting universal x86-64 servers (tracked upstream in [MarrowMC/marrow#2226](https://github.com/MarrowMC/marrow/issues/2226)).
 
 ## License
 
