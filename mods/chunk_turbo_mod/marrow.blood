@@ -1,16 +1,17 @@
 Mod {
     id: "chunk-turbo"
     name: "ChunkTurbo"
-    version: "0.2.0"
-    description: "Accelerated deterministic chunk generation via HOOK_CHUNK_NOISE, bulk block/biome streaming, off-thread terrain previews, and chunkgen IPC for Marrow."
+    version: "0.3.0"
+    description: "Parallel deterministic chunk generation via Marrow v0.3.20 parallel_terrain workers, bulk block/biome streaming, off-thread terrain previews, and chunkgen IPC."
     license: "MIT"
     authors: ["FloorIsGround"]
     namespaces: ["chunk_turbo_mod"]
-    sdk: "^0.3.17"
+    sdk: "^0.3.20"
     side: .Server
     mc: ["26.4.1"]
     caps: [.Gen, .WorldRead, .WorldWrite, .Save, .Assets]
-    hooks: [.Init, .Shutdown, .ServerTick, .ChunkNoise, .ChunkGen]
+    hooks: [.Init, .Shutdown, .WorldLoad, .ServerTick, .ChunkNoise, .ChunkGen]
+    parallel_terrain: true
     terrain_preview: true
     has_services: true
     provides: ["chunk_turbo.gen.v1"]

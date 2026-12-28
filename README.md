@@ -1,6 +1,6 @@
 # ChunkTurbo — CPU & CUDA Chunk Generation Accelerator for Marrow (Blood)
 
-A modular, deterministic chunk-generation acceleration library, live Minecraft `26.4.1` Marrow `v0.3.17` mod (`HOOK_CHUNK_NOISE`), and optional CUDA GPU backend for [Marrow](https://github.com/MarrowMC/marrow) (targeting Marrow SDK `0.3.17`, Blood `0.0.25`, MC `26.4.1`).
+A modular, deterministic chunk-generation acceleration library, live Minecraft `26.4.1` Marrow `v0.3.20` mod (`parallel_terrain: true`, lock-free `on_chunk_noise_worker`), and optional CUDA GPU backend for [Marrow](https://github.com/MarrowMC/marrow) (targeting Marrow SDK `0.3.20`, Blood `0.0.25`, MC `26.4.1`).
 
 ## Scope & Architecture
 
@@ -10,11 +10,13 @@ ChunkTurbo provides two complementary acceleration tiers cleanly separated acros
    - Pure-Blood, sandbox-clean (`marrow check --sandbox`: 0 violations), zero steady-state heap allocations (`@budget(max_heap_allocs: 0)` verified in tests across both vanilla End and full modded/aquifer/carver dimensions).
    - **Live Minecraft `26.4.1` Dynamic Datapack Worldgen Compiler (`mc264_json.blood`, `mc264_registry.blood`, `mc264_rng.blood`, `mc264_noise.blood`, `mc264_biomes.blood`, `mc264_carver.blood`, `mc264_overworld.blood`, `mc264_worldgen.blood`)**: Compiles live server `NoiseGeneratorSettings`, `BiomeSource`, `MaterialRule`, `MaterialCondition`, `WorldCarver`, and `worldgen/noise` + `worldgen/density_function` datapack JSONs (loaded generically via Marrow `v0.3.17` `Data.dimension_worldgen_json` + `Data.list_data_resources`/`Data.read_data_resource`) into a bit-exact FP32/FP64 evaluator matching `minecraft-26.4.1-client.jar` instruction-for-instruction across **all 33 `DensityFunction` opcodes** (including `CubicSpline`, `RangeChoice`, `IntervalSelect`, `FindTopSurface`, `Shift/ShiftA/ShiftB`, `Cache`, `Upscale`, `BlendedNoise`, `EndIslandFunction`), **MultiNoise `Climate$RTree` + Voronoi `BiomeManager`**, **`CaveWorldCarver` + `CanyonWorldCarver`**, **`NoiseBasedAquifer`**, **`OreVeinRule`**, **`BandlandsRule`**, and **`SurfaceExtensions`** (`eroded_badlands` pillars & `frozen_ocean`/`deep_frozen_ocean` icebergs).
    - **Marrow SDK `worldgen` Accelerator (`compiled_graph.blood`, `fast_noise.blood`, `pipeline_fast.blood`, `batch_scheduler.blood`, `multi_player.blood`)**: Drop-in bit-exact (`BLAKE3`-identical) stages for Marrow's native Blood `worldgen.GenConfig` pipeline, multi-core & shared-border strip schedulers, and a Vessel-complementary multi-player fair compute batch planner (`plan_multiplayer_dispatch`).
-2. **`mods/chunk_turbo_mod/` (`chunk-turbo`, Marrow `Mod`)**
-   - Hooks `.Init`, `.Shutdown`, `.ServerTick`, `.ChunkGen`, and **`.ChunkNoise` (`ChunkStatus.TERRAIN`)**, streaming generated `16×16×16` sections via `WorldWrite.write_chunk_sections` while preserving vanilla `ChunkStatus.BIOMES`.
-   - **Default `managed_dims = "auto"` (all vanilla & modded noise dimensions, fail-closed)**: On first chunk in any dimension, loads the live server datapack worldgen registry (refreshed automatically on `Data.data_revision()` changes), compiles the dimension's live `NoiseGeneratorSettings` + `BiomeSource` + `MaterialRule` + carvers + aquifers, and resolves every block state via `WorldRead.block_state_id`.
-     - **Accelerated live out-of-the-box:** **Overworld (`dim 0`)**, **The Nether (`dim -1`)**, **The End (`dim 1`)**, and **arbitrary modded/datapack noise-based dimensions** built from standard MC `26.4.1` JSON worldgen registries. Chunks overlapping structures (`WorldRead.chunk_structure_refs > 0` when `beardifier` is present) automatically fall back cleanly to vanilla `ChunkGenerator.buildTerrain`.
-     - **Fail-closed safety:** Non-noise generators (e.g., Superflat/Debug) or modded dimensions using unrecognized custom Java `DensityFunction`/carver codecs automatically bind as `DIM_MODE_PASSTHROUGH` with zero chunk-buffer allocation so vanilla runs untouched.
+2. **`mods/chunk_turbo_mod/` (`chunk-turbo` `0.3.0`, Marrow `Mod`, `parallel_terrain: true`)**
+   - Hooks `.Init`, `.Shutdown`, `.WorldLoad`, `.ServerTick`, `.ChunkGen`, and **lock-free parallel `.ChunkNoise` (`on_chunk_noise_worker`, `ChunkStatus.TERRAIN`)**, running concurrently across up to **32 chunkgen worker threads** with zero `g_mrt_lock` contention (and automatically handling Marrow's serialized mixed-pack fallback slot `32`).
+   - **Immutable Plan Publishing + Per-Worker Scratch (`marrow.terrain_plan_publish` / `terrain_plan_acquire` / `terrain_scratch_*`)**: On `.WorldLoad` (and automatically on live `/reload` via `Data.data_revision()` in `.ServerTick`, plus lazy discovery of brand-new modded dimensions in `.ChunkGen`), compiles each supported dimension's live `NoiseGeneratorSettings` + `BiomeSource` + `MaterialRule` + carvers + aquifers + `worldgen/structure/*.json` into an immutable `PublishedTerrainPlan` shared across all workers via `std.sync.Shared`. Each worker leases its own persistent `TerrainWorkerScratch` (including per-worker `64×64` cross-chunk border caches) with zero steady-state heap allocations and streams `16×16×16` block sections via `TerrainWorker.write_chunk_sections` (preserving vanilla `ChunkStatus.BIOMES`).
+   - **Default `managed_dims = "auto"` (all vanilla & modded noise dimensions, fail-closed)**:
+     - **Accelerated live out-of-the-box:** **Overworld (`dim 0`)**, **The Nether (`dim -1`)**, **The End (`dim 1`)**, and **arbitrary modded/datapack noise-based dimensions** built from standard MC `26.4.1` JSON worldgen registries.
+     - **Data-driven `TerrainAdjustment.NONE` beardifier filter (fail-closed):** Reads live `worldgen/structure/*.json` to identify structures whose `"terrain_adaptation"` is `"none"` (23/52 vanilla structures including `mineshaft`, `ruined_portal`, `ocean_ruin_*`, `shipwreck`, `monument`, `fortress`, `bastion_remnant`, and `end_city`). Chunks referencing ONLY `TerrainAdjustment.NONE` structures stay on the fast Blood parallel worker path (matching vanilla `Beardifier.forStructuresInChunk` -> `Beardifier.EMPTY`), while chunks referencing any beardifier (`beard_thin`/`beard_box`/`bury`/`encapsulate`) or unknown structure fall back cleanly to vanilla `ChunkGenerator.buildTerrain`.
+     - **Fail-closed safety:** Non-noise generators (e.g., Superflat/Debug) or modded dimensions using unrecognized custom Java `DensityFunction`/carver codecs publish no plan (`DIM_MODE_PASSTHROUGH`) so vanilla runs untouched.
    - Also provides off-thread `on_terrain_preview` (`MTS1` / `MCS1`), optional explicit demo dimension support (e.g. `managed_dims = "auto,2641"`), and the `chunk_turbo.gen.v1` IPC service.
 3. **`native/chunk_turbo_cuda/` + `native/chunk_turbo_gpu/`**
    - Optional CUDA GPU backend (`libchunk_turbo_cuda.so`) loaded dynamically via a thread-safe `dlopen` shim (`cuda_loader.c`) with automatic runtime GPU detection and explicit backend reporting (`BatchRunResult`).
@@ -22,20 +24,24 @@ ChunkTurbo provides two complementary acceleration tiers cleanly separated acros
 
 ## Verified Live Minecraft `26.4.1` Parity & Performance
 
-### Live Headless Minecraft `26.4.1` Multi-Dimension Verification (`marrow mc-driver`)
+### Live Multi-Threaded Minecraft `26.4.1` Server Verification & Benchmark (`Marrow v0.3.20`, `parallel_terrain: true`)
 
-Verified end-to-end against real Minecraft `26.4.1` (Marrow `0.3.17`, default `managed_dims = "auto"`, seed `42`), visiting **Overworld (`dim 0`)**, **The Nether (`dim -1`)**, and **The End (`dim 1`)** in a single live session:
+Measured on a real headless Minecraft `26.4.1` `DedicatedServer` (**AMD Ryzen 9 9900X**, 24 threads, OpenJDK `25.0.5.1`, MC `Util.backgroundExecutor()` 23-worker `ForkJoinPool`, seed `42`, default `managed_dims = "auto"`), **3 strictly interleaved Vanilla vs. ChunkTurbo pairs** in fresh JVMs and fresh worlds (`BIOMES` pre-populated with a 2-chunk halo before timing `TERRAIN`):
 
-- **Dynamic server datapack registry:** Loaded `noises=65`, `dfs=55`, `rules=44`, `conds=8`, `biomes=68`, `carvers=4` live from the running server.
-- **All 3 vanilla dimensions bound & accelerated live:**
-  - `dim 0` (Overworld): `y=-64..320`, `beardifier_guard=true`, `carvers=true`, `aquifers=true`
-  - `dim -1` (Nether): `y=0..128`, `beardifier_guard=true`, `carvers=true`, `aquifers=false`
-  - `dim 1` (The End): `y=0..128`, `beardifier_guard=true`, `carvers=false`, `aquifers=false`
-- **Session result:** `live_dims=3`, `intercepted=1334`, `fallback=221` (structure-overlapping `beardifier` chunks), `sections=16656`, `0` passthroughs, `0` traps, `0` errors.
+| Live Multi-Threaded MC `26.4.1` Workload (3 interleaved pairs, `0` voxel diffs) | Vanilla MC `26.4.1` (median / range) | ChunkTurbo `0.3.0` (`Marrow v0.3.20` `parallel_terrain`) | Throughput (Vanilla → ChunkTurbo) | Median Speedup |
+|---|---:|---:|---:|---:|
+| **Overworld `TERRAIN` (`dim 0`, `16×16 = 256` ch, `25.17M` voxels)** | `1,343.07 ms` (`1322.5–1359.7`) | **`801.15 ms`** (`793.3–804.0`) | `191 ch/s` → **`320 ch/s`** | **`1.68×`** (`-40.4%`) |
+| **The Nether `TERRAIN` (`dim -1`, `12×12 = 144` ch, `4.72M` voxels)** | `304.83 ms` (`301.5–315.2`) | **`186.17 ms`** (`173.8–191.3`) | `472 ch/s` → **`774 ch/s`** | **`1.64×`** (`-38.9%`) |
+| **The End `TERRAIN` (`dim 1`, `12×12 = 144` ch, `4.72M` voxels)** | `101.29 ms` (`95.3–101.3`) | **`71.37 ms`** (`70.9–72.6`) | `1,422 ch/s` → **`2,018 ch/s`** | **`1.42×`** (`-29.5%`) |
+| **Live Server Tick MSPT during burst (mean / peak)** | `5.57 ms` / `52.22 ms` | **`4.37 ms`** / **`43.82 ms`** | No `g_mrt_lock` tick stalls | Lower avg & peak MSPT |
+
+- **Bit-exact multi-threaded parity:** **544 / 544 chunks (`34,603,008 / 34,603,008` voxels, `0` diffs)** across Overworld (`256` chunks, including `TerrainAdjustment.NONE` mineshafts/ruined portals/shipwrecks/ocean ruins), The Nether (`144` chunks), and The End (`144` chunks).
+- **Dynamic datapack registry:** Loaded `noises=65`, `dfs=55`, `rules=44`, `conds=8`, `biomes=68`, `carvers=4`, `non_beardifier_structs=23` live on `.WorldLoad` and automatically republished on `data_revision` change (`rev=0 -> rev=1`).
+- **End-to-end `EMPTY -> FULL` note:** On a separate `16×16 = 256`-chunk Overworld `EMPTY -> FULL` burst (which includes `STRUCTURE_STARTS`, `BIOMES`, `TERRAIN`, `FEATURES`, `LIGHT`, `SPAWN`, and `FULL`), Vanilla median was `829.56 ms` (`780.7–831.1`) vs. ChunkTurbo `908.23 ms` (`769.0–935.6`) — once `TERRAIN` is accelerated in parallel, `FEATURES` and `LIGHT` dominate `FULL` wall time (and `.ChunkGen` serialized callback overhead adds minor variance).
 - **Direct `NoiseBasedChunkGenerator.buildTerrain` Bit-Exact Oracle Parity (`0` diffs across all 3 dimensions):**
-  - **Overworld (`dim 0`):** **300/300 chunks (`29,491,200 / 29,491,200` voxels, `0` diffs)** across `31` unique Overworld blocks: `100/100` contiguous `10×10` grid (`-5..4 × -5..4`), `100/100` isolated stride-32 wide-world sample (`5,120×5,120` blocks, 30 block types), and `100/100` special-biome suite (`eroded_badlands`, `frozen_ocean`, `deep_frozen_ocean`, `ice_caves`, `sulfur_caves`, `deep_dark`, `wooded_badlands`, `badlands`, `stony_peaks`, `jagged_peaks`, `windswept_gravelly_hills`, `desert`, `swamp`, `mangrove_swamp`, `ocean`, `cherry_grove`).
+  - **Overworld (`dim 0`):** **300/300 chunks (`29,491,200 / 29,491,200` voxels, `0` diffs)** across `31` unique Overworld blocks (`100/100` contiguous `10×10`, `100/100` isolated stride-32 wide-world sample, and `100/100` special-biome suite).
   - **The Nether (`dim -1`):** **100/100 chunks (`3,276,800 / 3,276,800` voxels, `0` diffs)** across all 5 Nether biomes including far `|x| >= 704` coordinates.
-  - **The End (`dim 1`):** **100/100 chunks (`3,276,800 / 3,276,800` voxels, `0` diffs)** + earlier **973/973** full Anvil `.mca` End chunks (**31,883,264/31,883,264** blocks, `0` diffs).
+  - **The End (`dim 1`):** **100/100 chunks (`3,276,800 / 3,276,800` voxels, `0` diffs)** + **973/973** full Anvil `.mca` End chunks (**31,883,264/31,883,264** blocks, `0` diffs).
 
 ### Live MC `26.4.1` `ChunkStatus.TERRAIN` Benchmark (1T, Vanilla Java `26.4.1` vs. ChunkTurbo Blood)
 
@@ -110,11 +116,11 @@ Simulates **16 concurrent players** scattered across distant regions of an `H=38
 ## Usage
 
 ```bash
-# 1. Run full Marrow v0.3.17 verification (DAG, --sandbox, pack, 29 unit/SimHost/MTS1/MCS1/IPC
-#    tests, strict-wiring, release .clot fuse, inspect, and 40-run black-box fuzz)
+# 1. Run full Marrow v0.3.20 verification (DAG, --sandbox, pack, 29 unit/SimHost/SimTerrainWorker/
+#    MTS1/MCS1/IPC tests, strict-wiring, release .clot fuse, inspect, and 40-run black-box fuzz)
 ./tools/verify-all.sh
 
-# 2. Fuse a release .clot for Minecraft 26.4.1 (Marrow 0.3.17)
+# 2. Fuse a release .clot for Minecraft 26.4.1 (Marrow 0.3.20)
 marrow fuse ./mods --mc 26.4.1 --compile --release -o ./chunk-turbo.clot
 
 # 3. Build CUDA library (optional; requires nvcc + NVIDIA GPU, sm_50+, defaults to sm_89)

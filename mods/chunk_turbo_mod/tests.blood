@@ -118,9 +118,47 @@ test "parse_managed_dims_and_preset_selection" {
         settings_id_hash: std.hash.xxh64("minecraft:caves", 0u64),
     }
     assert select_preset_kind(2i32, true, info_caves) == DIM_PRESET_CAVES_384
+
+    // Verify fail-closed beardifier structure-ref filter (`TerrainAdjustment.NONE` allowlist).
+    let h_mineshaft: u64 = std.hash.xxh64("minecraft:mineshaft", 0u64)
+    let h_ruined: u64 = std.hash.xxh64("minecraft:ruined_portal", 0u64)
+    let h_village: u64 = std.hash.xxh64("minecraft:village_plains", 0u64)
+    let h_modded: u64 = std.hash.xxh64("modid:unknown_structure", 0u64)
+    let none_list: Vec<u64> = Vec.new<u64>()
+    none_list.push(h_mineshaft)
+    none_list.push(h_ruined)
+
+    let refs_none: [u64; 2] = [h_mineshaft, h_ruined]
+    assert !refs_need_beardifier_fallback(refs_none, 2u64, none_list)
+    let refs_mixed: [u64; 2] = [h_mineshaft, h_village]
+    assert refs_need_beardifier_fallback(refs_mixed, 2u64, none_list)
+    let refs_unknown: [u64; 1] = [h_modded]
+    assert refs_need_beardifier_fallback(refs_unknown, 1u64, none_list)
 }
 
-test "simhost_hook_chunk_noise_intercepts_cancels_and_streams_blocks_biomes_and_ipc" {
+priv fn make_worker_ctx(
+    slot: u32,
+    dim: i32,
+    cx: i32,
+    cz: i32,
+    seed: u64,
+    data_revision: u64,
+    serial: bool,
+) -> marrow.TerrainWorkerContext {
+    marrow.TerrainWorkerContext {
+        stage: marrow.CHUNK_STAGE_NOISE,
+        worker_slot: slot,
+        dim: dim,
+        cx: cx,
+        cz: cz,
+        flags: if serial { marrow.TERRAIN_WORKER_FLAG_SERIAL } else { 0u32 },
+        seed: seed,
+        data_revision: data_revision,
+        world_epoch: 1u64,
+    }
+}
+
+test "simhost_parallel_terrain_worker_intercepts_cancels_and_streams_blocks_biomes_and_ipc" {
     let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
     std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| {
         st.rng_seed = 0x51F02026CAFEBEEFu64
@@ -155,34 +193,61 @@ test "simhost_hook_chunk_noise_intercepts_cancels_and_streams_blocks_biomes_and_
         // Configure explicit custom dim 2641 (disabling auto) to verify explicit opt-in mode.
         marrow.Save.cfg_set(CFG_MANAGED_DIMS, "2641")
         on_init()
+        on_world_load()
         on_server_tick()
+        let rev: u64 = marrow.Data.data_revision()
 
         // Verify terrain_preview_config registered DEFAULT_MANAGED_DIM.
         let tp_info: marrow.TerrainPreviewInfo = marrow.WorldRead.terrain_preview_info(DEFAULT_MANAGED_DIM)
         assert tp_info.provider_count >= 1u32
         assert (tp_info.flags & marrow.PREVIEW_INFO_FLAG_REPLACES_DIM) != 0u32
 
-        // 1. Unmanaged dim (dim 0 when default managed_dims="2641") must pass through untouched!
-        let ev_unmanaged: marrow.EventContext = marrow.event_context_empty()
-        ev_unmanaged.dim = 0i32
-        ev_unmanaged.cx = 0i32
-        ev_unmanaged.cz = 0i32
-        ev_unmanaged.flags = marrow.CHUNK_STAGE_NOISE.to_u32()
-        marrow.sim_set_event_cancelled(s, false)
-        marrow.sim_set_event_context(s, ev_unmanaged)
-        on_chunk_noise()
-        assert !marrow.sim_event_cancelled(s)
+        provide { marrow.TerrainWorker = marrow.SimTerrainWorker } {
+            // 1. Unmanaged dim (dim 0 when managed_dims="2641") has no published plan -> passthrough!
+            marrow.sim_set_terrain_worker_slot(s, 0u32)
+            marrow.sim_set_event_cancelled(s, false)
+            on_chunk_noise_worker(make_worker_ctx(0u32, 0i32, 0i32, 0i32, 0x51F02026CAFEBEEFu64, rev, false))
+            assert !marrow.sim_event_cancelled(s)
 
-        // 2. Managed dim (DEFAULT_MANAGED_DIM): HOOK_CHUNK_NOISE writes 8 block sections + 8 biome sections and cancels vanilla buildTerrain!
+            // 2. Mismatched seed or data_revision -> fail-closed passthrough!
+            marrow.sim_set_event_cancelled(s, false)
+            on_chunk_noise_worker(make_worker_ctx(0u32, DEFAULT_MANAGED_DIM, 2i32, -1i32, 999u64, rev, false))
+            assert !marrow.sim_event_cancelled(s)
+            marrow.sim_set_event_cancelled(s, false)
+            on_chunk_noise_worker(make_worker_ctx(0u32, DEFAULT_MANAGED_DIM, 2i32, -1i32, 0x51F02026CAFEBEEFu64, rev + 1u64, false))
+            assert !marrow.sim_event_cancelled(s)
+
+            // 3. Managed dim (DEFAULT_MANAGED_DIM) on worker_slot 0: writes 8 block + 8 biome sections and cancels!
+            marrow.sim_set_event_cancelled(s, false)
+            on_chunk_noise_worker(make_worker_ctx(0u32, DEFAULT_MANAGED_DIM, 2i32, -1i32, 0x51F02026CAFEBEEFu64, rev, false))
+            assert marrow.sim_event_cancelled(s)
+
+            // 4. Verify isolated worker_slot 1 also runs cleanly with its own scratch box!
+            marrow.sim_set_terrain_worker_slot(s, 1u32)
+            marrow.sim_set_event_cancelled(s, false)
+            on_chunk_noise_worker(make_worker_ctx(1u32, DEFAULT_MANAGED_DIM, 3i32, -1i32, 0x51F02026CAFEBEEFu64, rev, false))
+            assert marrow.sim_event_cancelled(s)
+
+            // Verify worker slot 0 and 1 each kept independent scratch telemetry, then clean up scratch boxes.
+            marrow.sim_set_terrain_worker_slot(s, 0u32)
+            let .Ready { lease: sc0 } = marrow.terrain_scratch_try_claim<TerrainWorkerScratch>() else { assert false; return }
+            assert sc0.value.chunks_intercepted == 1u64 && sc0.value.sections_streamed == 8u64 && sc0.value.biome_sections_streamed == 8u64
+            marrow.terrain_scratch_release<TerrainWorkerScratch>(move sc0)
+            marrow.terrain_scratch_drop<TerrainWorkerScratch>()
+
+            marrow.sim_set_terrain_worker_slot(s, 1u32)
+            let .Ready { lease: sc1 } = marrow.terrain_scratch_try_claim<TerrainWorkerScratch>() else { assert false; return }
+            assert sc1.value.chunks_intercepted == 1u64 && sc1.value.sections_streamed == 8u64 && sc1.value.biome_sections_streamed == 8u64
+            marrow.terrain_scratch_release<TerrainWorkerScratch>(move sc1)
+            marrow.terrain_scratch_drop<TerrainWorkerScratch>()
+        }
+
         let ev: marrow.EventContext = marrow.event_context_empty()
         ev.dim = DEFAULT_MANAGED_DIM
         ev.cx = 2i32
         ev.cz = -1i32
         ev.flags = marrow.CHUNK_STAGE_NOISE.to_u32()
-        marrow.sim_set_event_cancelled(s, false)
         marrow.sim_set_event_context(s, ev)
-        on_chunk_noise()
-        assert marrow.sim_event_cancelled(s)
         on_chunk_gen()
 
         let (secs_written, bio_secs_written): (u64, u64) = std.sync.Shared.with_mutex<marrow.SimState, (u64, u64)>(
@@ -191,8 +256,8 @@ test "simhost_hook_chunk_noise_intercepts_cancels_and_streams_blocks_biomes_and_
                 (st.worldgen.sections_written, st.worldgen.biome_sections_written)
             },
         )
-        assert secs_written == 8u64
-        assert bio_secs_written == 8u64
+        assert secs_written == 16u64
+        assert bio_secs_written == 16u64
 
         // Verify runtime block-state remapping wrote resolved bedrock (107) at y=0, and biomes were populated.
         assert marrow.WorldRead.get_block(DEFAULT_MANAGED_DIM, 32i32, 0i32, -16i32) == 107u32
@@ -205,22 +270,21 @@ test "simhost_hook_chunk_noise_intercepts_cancels_and_streams_blocks_biomes_and_
         }
         assert (std.text.from_utf8_slice(json_bytes.view_of()) ?? "") == noise_json
 
-        // Verify IPC `IPC_OP_STATS` (chunks_generated == 1, NOT double-counted by on_chunk_gen!).
+        // Verify IPC `IPC_OP_STATS`.
         let resp_stats: Vec<u8> = on_service_call(0u32, 0u64, svc_h, IPC_OP_STATS, req_stats)
         assert resp_stats.len() == 32u64
         assert wire.get_u16_le(resp_stats.view_of(), 6u64) == IPC_STATUS_OK
         assert wire.get_u64_le(resp_stats.view_of(), 8u64) == 1u64
-        assert wire.get_u64_le(resp_stats.view_of(), 16u64) == 8u64
+        assert wire.get_u64_le(resp_stats.view_of(), 16u64) == 1u64
         assert wire.get_u64_le(resp_stats.view_of(), 24u64) == 1u64
 
-        // Verify IPC `IPC_OP_WORLDGEN_STATS` reports HOOK_CHUNK_NOISE & JSON metadata.
+        // Verify IPC `IPC_OP_WORLDGEN_STATS` reports published plan metadata.
         let resp_wg: Vec<u8> = on_service_call(0u32, 0u64, svc_h, IPC_OP_WORLDGEN_STATS, req_stats)
         assert resp_wg.len() == 56u64
         assert wire.get_u16_le(resp_wg.view_of(), 6u64) == IPC_STATUS_OK
-        assert wire.get_u64_le(resp_wg.view_of(), 8u64) == 1u64   // chunks_intercepted
-        assert wire.get_u64_le(resp_wg.view_of(), 16u64) == 0u64  // chunks_fallback
-        assert wire.get_u64_le(resp_wg.view_of(), 24u64) == 8u64  // biome_sections_streamed
-        assert wire.get_u64_le(resp_wg.view_of(), 32u64) == 1u64  // dim_plans.len()
+        assert wire.get_u64_le(resp_wg.view_of(), 8u64) == 1u64   // chunks_post_gen_observed
+        assert wire.get_u64_le(resp_wg.view_of(), 24u64) == 1u64  // published_dims.len()
+        assert wire.get_u64_le(resp_wg.view_of(), 32u64) == 1u64  // active_plans
         assert wire.get_u64_le(resp_wg.view_of(), 40u64) == 0x51F02026CAFEBEEFu64
         assert wire.get_i64_le(resp_wg.view_of(), 48u64) == noise_json.len().to_i64()
 
@@ -255,7 +319,7 @@ test "simhost_hook_chunk_noise_intercepts_cancels_and_streams_blocks_biomes_and_
     marrow.sim_close(move s)
 }
 
-test "simhost_hook_chunk_noise_multi_dimension_nether_and_fail_closed_fallback" {
+test "simhost_parallel_terrain_worker_multi_dimension_nether_and_fail_closed_fallback" {
     let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
     register_test_blocks(s)
     // Intentionally omit biome registry first to prove fail-closed fallback!
@@ -275,42 +339,40 @@ test "simhost_hook_chunk_noise_multi_dimension_nether_and_fail_closed_fallback" 
         // Opt Nether (-1) into managed dimensions via Save config.
         marrow.Save.cfg_set(CFG_MANAGED_DIMS, "2641,-1")
         on_init()
+        on_world_load()
+        let rev: u64 = marrow.Data.data_revision()
 
-        // 1. Without biome registry entries, write_chunk_biomes fails closed -> MUST NOT cancel vanilla buildTerrain!
-        let ev: marrow.EventContext = marrow.event_context_empty()
-        ev.dim = -1i32
-        ev.cx = 0i32
-        ev.cz = 0i32
-        ev.flags = marrow.CHUNK_STAGE_NOISE.to_u32()
-        marrow.sim_set_event_cancelled(s, false)
-        marrow.sim_set_event_context(s, ev)
-        on_chunk_noise()
-        assert !marrow.sim_event_cancelled(s)
+        provide { marrow.TerrainWorker = marrow.SimTerrainWorker } {
+            // 1. Without biome registry entries, write_chunk_biomes fails closed -> MUST NOT cancel vanilla buildTerrain!
+            marrow.sim_set_terrain_worker_slot(s, 0u32)
+            marrow.sim_set_event_cancelled(s, false)
+            on_chunk_noise_worker(make_worker_ctx(0u32, -1i32, 0i32, 0i32, 0x0E74_0001u64, rev, false))
+            assert !marrow.sim_event_cancelled(s)
 
-        let svc_h: u64 = std.hash.xxh64(SERVICE_ID, 0u64)
-        let req_wg: [u8; 6] = [0u8; 6]
-        wire.put_u32_le(mut req_wg, 0u64, IPC_MAGIC)
-        wire.put_u16_le(mut req_wg, 4u64, IPC_VERSION)
-        let resp1: Vec<u8> = on_service_call(0u32, 0u64, svc_h, IPC_OP_WORLDGEN_STATS, req_wg)
-        assert wire.get_u64_le(resp1.view_of(), 8u64) == 0u64   // chunks_intercepted == 0
-        assert wire.get_u64_le(resp1.view_of(), 16u64) == 1u64  // chunks_fallback == 1
+            let .Ready { lease: sc_a } = marrow.terrain_scratch_try_claim<TerrainWorkerScratch>() else { assert false; return }
+            assert sc_a.value.chunks_intercepted == 0u64 && sc_a.value.chunks_fallback == 1u64
+            marrow.terrain_scratch_release<TerrainWorkerScratch>(move sc_a)
 
-        // 2. Now register biomes -> Nether interception succeeds, writes 8 block + 8 biome sections, and cancels vanilla!
-        register_test_biomes(s)
-        marrow.sim_set_event_cancelled(s, false)
-        marrow.sim_set_event_context(s, ev)
-        on_chunk_noise()
-        assert marrow.sim_event_cancelled(s)
+            // 2. Now register biomes -> Nether interception succeeds on serialized fallback slot (32), writes 8 block + 8 biome sections, and cancels vanilla!
+            register_test_biomes(s)
+            marrow.sim_set_terrain_worker_slot(s, marrow.TERRAIN_WORKER_SERIAL_SLOT)
+            marrow.sim_set_event_cancelled(s, false)
+            on_chunk_noise_worker(make_worker_ctx(marrow.TERRAIN_WORKER_SERIAL_SLOT, -1i32, 0i32, 0i32, 0x0E74_0001u64, rev, true))
+            assert marrow.sim_event_cancelled(s)
 
-        // Bedrock roof at y=127 (resolved id 107) and Nether biome hash (indices 5..7 in register_test_biomes).
-        assert marrow.WorldRead.get_block(-1i32, 0i32, 127i32, 0i32) == 107u32
-        let nb: u32 = marrow.WorldRead.biome_at(-1i32, 0i32, 64i32, 0i32)
-        assert nb >= 5u32 && nb <= 7u32
+            // Bedrock roof at y=127 (resolved id 107) and Nether biome hash (indices 5..7 in register_test_biomes).
+            assert marrow.WorldRead.get_block(-1i32, 0i32, 127i32, 0i32) == 107u32
+            let nb: u32 = marrow.WorldRead.biome_at(-1i32, 0i32, 64i32, 0i32)
+            assert nb >= 5u32 && nb <= 7u32
 
-        let resp2: Vec<u8> = on_service_call(0u32, 0u64, svc_h, IPC_OP_WORLDGEN_STATS, req_wg)
-        assert wire.get_u64_le(resp2.view_of(), 8u64) == 1u64   // chunks_intercepted == 1
-        assert wire.get_u64_le(resp2.view_of(), 16u64) == 1u64  // chunks_fallback == 1
-        assert wire.get_u64_le(resp2.view_of(), 24u64) == 8u64  // biome_sections_streamed == 8
+            let .Ready { lease: sc_b } = marrow.terrain_scratch_try_claim<TerrainWorkerScratch>() else { assert false; return }
+            assert sc_b.value.chunks_intercepted == 1u64 && sc_b.value.biome_sections_streamed == 8u64
+            marrow.terrain_scratch_release<TerrainWorkerScratch>(move sc_b)
+            marrow.terrain_scratch_drop<TerrainWorkerScratch>()
+
+            marrow.sim_set_terrain_worker_slot(s, 0u32)
+            marrow.terrain_scratch_drop<TerrainWorkerScratch>()
+        }
 
         on_shutdown()
     }
@@ -378,115 +440,96 @@ test "simhost_auto_all_dims_compiles_live_mc264_end_and_fails_closed_on_aquifers
     provide { marrow.SimHost(s) } {
         // Default config (`"auto"`, no cfg_set call!).
         on_init()
+        on_world_load()
+        let rev: u64 = marrow.Data.data_revision()
 
-        // 1. Overworld (aquifers) -> fail-closed Passthrough, not cancelled.
-        let ev_ow: marrow.EventContext = marrow.event_context_empty()
-        ev_ow.dim = 0i32
-        ev_ow.cx = 0i32
-        ev_ow.cz = 0i32
-        ev_ow.flags = marrow.CHUNK_STAGE_NOISE.to_u32()
-        marrow.sim_set_event_cancelled(s, false)
-        marrow.sim_set_event_context(s, ev_ow)
-        on_chunk_noise()
-        assert !marrow.sim_event_cancelled(s)
+        provide { marrow.TerrainWorker = marrow.SimTerrainWorker } {
+            marrow.sim_set_terrain_worker_slot(s, 0u32)
 
-        // 2. Nether (carved biome source) -> fail-closed Passthrough, not cancelled.
-        let ev_ne: marrow.EventContext = marrow.event_context_empty()
-        ev_ne.dim = -1i32
-        ev_ne.cx = 0i32
-        ev_ne.cz = 0i32
-        ev_ne.flags = marrow.CHUNK_STAGE_NOISE.to_u32()
-        marrow.sim_set_event_cancelled(s, false)
-        marrow.sim_set_event_context(s, ev_ne)
-        on_chunk_noise()
-        assert !marrow.sim_event_cancelled(s)
+            // 1. Overworld (minimal stub JSON without full datapack) -> fail-closed Passthrough, not cancelled.
+            marrow.sim_set_event_cancelled(s, false)
+            on_chunk_noise_worker(make_worker_ctx(0u32, 0i32, 0i32, 0i32, 42u64, rev, false))
+            assert !marrow.sim_event_cancelled(s)
 
-        // 3. End main island (0, 0) -> intercepted, cancelled, 100% bit-exact vs Minecraft 26.4.1!
-        let ev_e0: marrow.EventContext = marrow.event_context_empty()
-        ev_e0.dim = 1i32
-        ev_e0.cx = 0i32
-        ev_e0.cz = 0i32
-        ev_e0.flags = marrow.CHUNK_STAGE_NOISE.to_u32()
-        marrow.sim_set_event_cancelled(s, false)
-        marrow.sim_set_event_context(s, ev_e0)
-        on_chunk_noise()
-        assert marrow.sim_event_cancelled(s)
+            // 2. Nether (multi_noise without full datapack) -> fail-closed Passthrough, not cancelled.
+            marrow.sim_set_event_cancelled(s, false)
+            on_chunk_noise_worker(make_worker_ctx(0u32, -1i32, 0i32, 0i32, 42u64, rev, false))
+            assert !marrow.sim_event_cancelled(s)
 
-        // Verify exact 12,417 end_stone (301) blocks and exact FNV-1a hash matching real MC 26.4.1!
-        let solid0: u64 = 0u64
-        let h0: u64 = 0xCBF29CE484222325u64
-        let y: i32 = 0i32
-        while y < 128i32 {
-            let z: i32 = 0i32
-            while z < 16i32 {
-                let x: i32 = 0i32
-                while x < 16i32 {
-                    let st: u32 = marrow.WorldRead.get_block(1i32, x, y, z)
-                    let norm: u32 = if st == 301u32 { 1u32 } else { assert st == 0u32; 0u32 }
-                    if norm != 0u32 { solid0 += 1u64 }
-                    h0 = test_fnv1a_block_step(h0, norm)
-                    x += 1i32
+            // 3. End main island (0, 0) on worker_slot 0 -> intercepted, cancelled, 100% bit-exact vs Minecraft 26.4.1!
+            marrow.sim_set_event_cancelled(s, false)
+            on_chunk_noise_worker(make_worker_ctx(0u32, 1i32, 0i32, 0i32, 42u64, rev, false))
+            assert marrow.sim_event_cancelled(s)
+
+            // Verify exact 12,417 end_stone (301) blocks and exact FNV-1a hash matching real MC 26.4.1!
+            let solid0: u64 = 0u64
+            let h0: u64 = 0xCBF29CE484222325u64
+            let y: i32 = 0i32
+            while y < 128i32 {
+                let z: i32 = 0i32
+                while z < 16i32 {
+                    let x: i32 = 0i32
+                    while x < 16i32 {
+                        let st: u32 = marrow.WorldRead.get_block(1i32, x, y, z)
+                        let norm: u32 = if st == 301u32 { 1u32 } else { assert st == 0u32; 0u32 }
+                        if norm != 0u32 { solid0 += 1u64 }
+                        h0 = test_fnv1a_block_step(h0, norm)
+                        x += 1i32
+                    }
+                    z += 1i32
                 }
-                z += 1i32
+                y += 1i32
             }
-            y += 1i32
-        }
-        assert solid0 == 12417u64
-        assert h0 == 0xB8FC41669DD1B30Au64
+            assert solid0 == 12417u64
+            assert h0 == 0xB8FC41669DD1B30Au64
 
-        // 4. End outer island (100, -88) -> intercepted, cancelled, bit-exact 8,811 end_stone!
-        let ev_e1: marrow.EventContext = marrow.event_context_empty()
-        ev_e1.dim = 1i32
-        ev_e1.cx = 100i32
-        ev_e1.cz = -88i32
-        ev_e1.flags = marrow.CHUNK_STAGE_NOISE.to_u32()
-        marrow.sim_set_event_cancelled(s, false)
-        marrow.sim_set_event_context(s, ev_e1)
-        on_chunk_noise()
-        assert marrow.sim_event_cancelled(s)
+            // 4. End outer island (100, -88) on worker_slot 2 -> intercepted, cancelled, bit-exact 8,811 end_stone!
+            marrow.sim_set_terrain_worker_slot(s, 2u32)
+            marrow.sim_set_event_cancelled(s, false)
+            on_chunk_noise_worker(make_worker_ctx(2u32, 1i32, 100i32, -88i32, 42u64, rev, false))
+            assert marrow.sim_event_cancelled(s)
 
-        let solid1: u64 = 0u64
-        let h1: u64 = 0xCBF29CE484222325u64
-        y = 0i32
-        while y < 128i32 {
-            let z: i32 = 0i32
-            while z < 16i32 {
-                let x: i32 = 0i32
-                while x < 16i32 {
-                    let st: u32 = marrow.WorldRead.get_block(1i32, 1600i32 + x, y, -1408i32 + z)
-                    let norm: u32 = if st == 301u32 { 1u32 } else { assert st == 0u32; 0u32 }
-                    if norm != 0u32 { solid1 += 1u64 }
-                    h1 = test_fnv1a_block_step(h1, norm)
-                    x += 1i32
+            let solid1: u64 = 0u64
+            let h1: u64 = 0xCBF29CE484222325u64
+            y = 0i32
+            while y < 128i32 {
+                let z: i32 = 0i32
+                while z < 16i32 {
+                    let x: i32 = 0i32
+                    while x < 16i32 {
+                        let st: u32 = marrow.WorldRead.get_block(1i32, 1600i32 + x, y, -1408i32 + z)
+                        let norm: u32 = if st == 301u32 { 1u32 } else { assert st == 0u32; 0u32 }
+                        if norm != 0u32 { solid1 += 1u64 }
+                        h1 = test_fnv1a_block_step(h1, norm)
+                        x += 1i32
+                    }
+                    z += 1i32
                 }
-                z += 1i32
+                y += 1i32
             }
-            y += 1i32
+            assert solid1 == 8811u64
+            assert h1 == 0x0D4CA914E184E250u64
+
+            // 5. End chunk (2, 2) with overlapping structure ref -> fail-closed fallback (NOT cancelled!).
+            marrow.sim_set_event_cancelled(s, false)
+            on_chunk_noise_worker(make_worker_ctx(2u32, 1i32, 2i32, 2i32, 42u64, rev, false))
+            assert !marrow.sim_event_cancelled(s)
+
+            // Clean up per-worker scratch boxes.
+            marrow.sim_set_terrain_worker_slot(s, 0u32)
+            marrow.terrain_scratch_drop<TerrainWorkerScratch>()
+            marrow.sim_set_terrain_worker_slot(s, 2u32)
+            marrow.terrain_scratch_drop<TerrainWorkerScratch>()
         }
-        assert solid1 == 8811u64
-        assert h1 == 0x0D4CA914E184E250u64
 
-        // 5. End chunk (2, 2) with overlapping structure ref -> fail-closed fallback (NOT cancelled!).
-        let ev_str: marrow.EventContext = marrow.event_context_empty()
-        ev_str.dim = 1i32
-        ev_str.cx = 2i32
-        ev_str.cz = 2i32
-        ev_str.flags = marrow.CHUNK_STAGE_NOISE.to_u32()
-        marrow.sim_set_event_cancelled(s, false)
-        marrow.sim_set_event_context(s, ev_str)
-        on_chunk_noise()
-        assert !marrow.sim_event_cancelled(s)
-
-        // Verify IPC_OP_WORLDGEN_STATS telemetry (2 intercepted, 1 beardifier fallback, 0 biome writes, 1 active plan).
+        // Verify IPC_OP_WORLDGEN_STATS telemetry (1 active published plan for End, live seed 42).
         let svc_h: u64 = std.hash.xxh64(SERVICE_ID, 0u64)
         let req_wg: [u8; 6] = [0u8; 6]
         wire.put_u32_le(mut req_wg, 0u64, IPC_MAGIC)
         wire.put_u16_le(mut req_wg, 4u64, IPC_VERSION)
         let resp_wg: Vec<u8> = on_service_call(0u32, 0u64, svc_h, IPC_OP_WORLDGEN_STATS, req_wg)
         assert wire.get_u16_le(resp_wg.view_of(), 6u64) == IPC_STATUS_OK
-        assert wire.get_u64_le(resp_wg.view_of(), 8u64) == 2u64   // chunks_intercepted
-        assert wire.get_u64_le(resp_wg.view_of(), 16u64) == 1u64  // chunks_fallback (structure ref)
-        assert wire.get_u64_le(resp_wg.view_of(), 24u64) == 0u64  // vanilla biomes preserved!
+        assert wire.get_u64_le(resp_wg.view_of(), 24u64) == 1u64  // published_dims.len()
         assert wire.get_u64_le(resp_wg.view_of(), 32u64) == 1u64  // active plans (End only)
         assert wire.get_u64_le(resp_wg.view_of(), 40u64) == 42u64 // live End seed
         assert wire.get_i64_le(resp_wg.view_of(), 48u64) == end_ns_json.len().to_i64()
