@@ -843,7 +843,43 @@ test "raw_sparse_uniform_and_void_sections_batch_and_noise_biomes_batch" {
                 quarts, bhashes, mut bio_palette, mut bio_indices, mut bio_batch,
             )
             assert bok && bn == 2u64
+
+            // Verify direct single-pass batch encoder produces byte-identical, Marrow-validated payloads
+            // with zero steady-state allocations.
+            let direct_buf: Vec<u8> = Vec.filled<u8>(65_536u64, 0u8)
+            let (dq, dlen, dok): (u64, u64, bool) = encode_direct_zero_alloc(
+                work, 7u32, 4u64, mut palette, mut indices, mut direct_buf,
+            )
+            assert dok && dq == 3u64
+            let .Some(valid_cnt) = marrow.validate_chunk_section_batch_payload(direct_buf.view_of()[0u64..dlen]) else {
+                assert false
+                return
+            }
+            assert valid_cnt == 3u32
+            let ref_bytes: [u8] = marrow.ChunkSectionBatch.bytes(sec_batch)
+            assert dlen == ref_bytes.len()
+            let bi: u64 = 0u64
+            while bi < dlen {
+                assert direct_buf[bi] == ref_bytes[bi]
+                bi += 1u64
+            }
+            let (dn, dstream_ok): (u64, bool) = stream_chunk_raw_to_worker_direct(
+                1i32, work, 7u32, 4u64, mut palette, mut indices, mut direct_buf,
+            )
+            assert dstream_ok && dn == 3u64
         }
     }
     marrow.sim_close(move s)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn encode_direct_zero_alloc(
+    work: worldgen.ChunkWork,
+    air_state: u32,
+    max_secs: u64,
+    mut palette: [u32],
+    mut indices: [u16],
+    mut out_buf: Vec<u8>,
+) -> (u64, u64, bool) {
+    encode_chunk_sections_batch_direct(work, air_state, max_secs, mut palette, mut indices, mut out_buf)
 }

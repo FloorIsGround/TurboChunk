@@ -143,6 +143,7 @@ pub fn McSmearedPerlin.new(mut rng: McRng, fudge_y_scale: f64, freq: f64, amp: f
     }
 }
 
+@overflow(wrap)
 pub fn McSmearedPerlin.get(p: McSmearedPerlin, x: f64, y: f64, z: f64) -> f32 {
     let sx: f64 = mc_noise_wrap(x) + p.offset_x
     let sy: f64 = mc_noise_wrap(y) + p.offset_y
@@ -161,22 +162,26 @@ pub fn McSmearedPerlin.get(p: McSmearedPerlin, x: f64, y: f64, z: f64) -> f32 {
     } else {
         dy_d.to_f32()
     }
-    // Index `p.perms` directly (zero `[u8; 256]` stack copies on hot path).
-    let p0: i32 = p.perms[(xi & 255i32).to_u64()].to_i32()
-    let p1: i32 = p.perms[((xi + 1i32) & 255i32).to_u64()].to_i32()
-    let p00: i32 = p.perms[((p0 + yi) & 255i32).to_u64()].to_i32()
-    let p01: i32 = p.perms[((p0 + yi + 1i32) & 255i32).to_u64()].to_i32()
-    let p10: i32 = p.perms[((p1 + yi) & 255i32).to_u64()].to_i32()
-    let p11: i32 = p.perms[((p1 + yi + 1i32) & 255i32).to_u64()].to_i32()
+    let dx1: f32 = dx - 1.0f32
+    let dy1: f32 = dy_grad - 1.0f32
+    let dz1: f32 = dz - 1.0f32
+    let perms: [u8] = p.perms
+    let p0: i32 = perms[(xi & 255i32).to_u64()].to_i32()
+    let p1: i32 = perms[((xi + 1i32) & 255i32).to_u64()].to_i32()
+    let p00: i32 = perms[((p0 + yi) & 255i32).to_u64()].to_i32()
+    let p01: i32 = perms[((p0 + yi + 1i32) & 255i32).to_u64()].to_i32()
+    let p10: i32 = perms[((p1 + yi) & 255i32).to_u64()].to_i32()
+    let p11: i32 = perms[((p1 + yi + 1i32) & 255i32).to_u64()].to_i32()
+    let zi1: i32 = zi + 1i32
 
-    let g000: f32 = mc_grad_dot_f32(p.perms[((p00 + zi) & 255i32).to_u64()].to_i32(), dx, dy_grad, dz)
-    let g100: f32 = mc_grad_dot_f32(p.perms[((p10 + zi) & 255i32).to_u64()].to_i32(), dx - 1.0f32, dy_grad, dz)
-    let g010: f32 = mc_grad_dot_f32(p.perms[((p01 + zi) & 255i32).to_u64()].to_i32(), dx, dy_grad - 1.0f32, dz)
-    let g110: f32 = mc_grad_dot_f32(p.perms[((p11 + zi) & 255i32).to_u64()].to_i32(), dx - 1.0f32, dy_grad - 1.0f32, dz)
-    let g001: f32 = mc_grad_dot_f32(p.perms[((p00 + zi + 1i32) & 255i32).to_u64()].to_i32(), dx, dy_grad, dz - 1.0f32)
-    let g101: f32 = mc_grad_dot_f32(p.perms[((p10 + zi + 1i32) & 255i32).to_u64()].to_i32(), dx - 1.0f32, dy_grad, dz - 1.0f32)
-    let g011: f32 = mc_grad_dot_f32(p.perms[((p01 + zi + 1i32) & 255i32).to_u64()].to_i32(), dx, dy_grad - 1.0f32, dz - 1.0f32)
-    let g111: f32 = mc_grad_dot_f32(p.perms[((p11 + zi + 1i32) & 255i32).to_u64()].to_i32(), dx - 1.0f32, dy_grad - 1.0f32, dz - 1.0f32)
+    let g000: f32 = mc_grad_dot_f32(perms[((p00 + zi) & 255i32).to_u64()].to_i32(), dx, dy_grad, dz)
+    let g100: f32 = mc_grad_dot_f32(perms[((p10 + zi) & 255i32).to_u64()].to_i32(), dx1, dy_grad, dz)
+    let g010: f32 = mc_grad_dot_f32(perms[((p01 + zi) & 255i32).to_u64()].to_i32(), dx, dy1, dz)
+    let g110: f32 = mc_grad_dot_f32(perms[((p11 + zi) & 255i32).to_u64()].to_i32(), dx1, dy1, dz)
+    let g001: f32 = mc_grad_dot_f32(perms[((p00 + zi1) & 255i32).to_u64()].to_i32(), dx, dy_grad, dz1)
+    let g101: f32 = mc_grad_dot_f32(perms[((p10 + zi1) & 255i32).to_u64()].to_i32(), dx1, dy_grad, dz1)
+    let g011: f32 = mc_grad_dot_f32(perms[((p01 + zi1) & 255i32).to_u64()].to_i32(), dx, dy1, dz1)
+    let g111: f32 = mc_grad_dot_f32(perms[((p11 + zi1) & 255i32).to_u64()].to_i32(), dx1, dy1, dz1)
 
     let fx: f32 = mc_smoothstep_f32(dx)
     let fy: f32 = mc_smoothstep_f32(dy_d.to_f32())
@@ -256,6 +261,7 @@ pub fn McBlendedNoise.new(
     }
 }
 
+@overflow(wrap)
 priv fn eval_smeared_stack(layers: [McSmearedPerlin], x: f64, y: f64, z: f64) -> f32 {
     let acc: f32 = 0.0f32
     let i: u64 = 0u64
@@ -463,6 +469,7 @@ priv fn eval_smeared_stack_col(
 /// Evaluates `McBlendedNoise` across a vertical column `gy in [gy_lo, gy_hi)` with hoisted
 /// X/Z octave state and compact active-Y index lists for `min_limit`/`max_limit`.
 /// 100% bit-identical to `sample`.
+@overflow(wrap)
 pub fn McBlendedNoise.sample_column(
     bn: McBlendedNoise,
     bx: i32,
@@ -924,6 +931,57 @@ priv fn mc_mth_sin_idx(idx: u64) -> f32 {
     std.f64.sin(idx.to_f64() / MC_SIN_SCALE).to_f32()
 }
 
+/// Builds the 16,385-entry quarter-wave `Mth.SIN` lookup table (`64 KB`, bit-identical
+/// across all 65,536 full-circle indices to `mc_mth_sin` / `mc_mth_cos`).
+pub fn mc_build_sin_lut_quarter() -> Vec<f32> {
+    let lut: Vec<f32> = Vec.filled<f32>(16385u64, 0.0f32)
+    let lm: [f32] = lut.view_of_mut()
+    lm[0u64] = 0.0f32
+    lm[16384u64] = 1.0f32
+    let i: u64 = 1u64
+    while i < 16384u64 {
+        lm[i] = std.f64.sin(i.to_f64() / MC_SIN_SCALE).to_f32()
+        i += 1u64
+    }
+    lut
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn mc_mth_sin_idx_lut(lut: [f32], idx: u64) -> f32 {
+    if idx <= 16384u64 {
+        lut[idx]
+    } else if idx <= 32768u64 {
+        lut[32768u64 - idx]
+    } else if idx <= 49152u64 {
+        -lut[idx - 32768u64]
+    } else {
+        -lut[65536u64 - idx]
+    }
+}
+
+/// LUT-accelerated exact `Mth.sin(double)` matching `Mth.SIN[65536]` bit-for-bit.
+@inline(always)
+@overflow(wrap)
+pub fn mc_mth_sin_lut(lut: [f32], a: f64) -> f32 {
+    if a >= 0.0f64 {
+        let idx: u64 = (a * MC_SIN_SCALE + 0.5f64).to_i64().to_u64() & 65535u64
+        mc_mth_sin_idx_lut(lut, idx)
+    } else {
+        let idx: u64 = ((-a) * MC_SIN_SCALE + 0.5f64).to_i64().to_u64() & 65535u64
+        -mc_mth_sin_idx_lut(lut, idx)
+    }
+}
+
+/// LUT-accelerated exact `Mth.cos(double)` matching `Mth.SIN[65536]` bit-for-bit.
+@inline(always)
+@overflow(wrap)
+pub fn mc_mth_cos_lut(lut: [f32], a: f64) -> f32 {
+    let mag: f64 = if a >= 0.0f64 { a } else { -a }
+    let idx: u64 = (mag * MC_SIN_SCALE + 16384.0f64 + 0.5f64).to_i64().to_u64() & 65535u64
+    mc_mth_sin_idx_lut(lut, idx)
+}
+
 /// Parsed `NormalNoise$Parameters` (`data/<ns>/worldgen/noise/<id>.json`).
 pub struct McNormalNoiseParams {
     pub base_octave: i32
@@ -1207,10 +1265,51 @@ pub fn McNoiseStack.get(ns: McNoiseStack, x: f64, y: f64, z: f64) -> f32 {
     acc
 }
 
-/// Evaluates `NoiseStack.get(x, 0.0, z)` with exact 3D Perlin at `y = 0.0`.
-@inline(always)
+/// Evaluates `NoiseStack.get(x, 0.0, z)` with exact 3D Perlin at `y = 0.0` (skips
+/// `0.0 * freq` and `mc_noise_wrap(0.0)` on every octave; 100% bit-identical to `get`).
+@overflow(wrap)
 pub fn McNoiseStack.get_xz(ns: McNoiseStack, x: f64, z: f64) -> f32 {
-    ns.get(x, 0.0f64, z)
+    let acc: f32 = 0.0f32
+    let layers: [McSmearedPerlin] = ns.layers.view_of()
+    let n: u64 = layers.len()
+    let i: u64 = 0u64
+    while i < n {
+        let freq: f64 = layers[i].freq
+        let sx: f64 = mc_noise_wrap(x * freq) + layers[i].offset_x
+        let sy: f64 = layers[i].offset_y
+        let sz: f64 = mc_noise_wrap(z * freq) + layers[i].offset_z
+        let xi: i32 = mc_floor_f64(sx)
+        let yi: i32 = mc_floor_f64(sy)
+        let zi: i32 = mc_floor_f64(sz)
+        let dx: f32 = (sx - xi.to_f64()).to_f32()
+        let dy: f32 = (sy - yi.to_f64()).to_f32()
+        let dz: f32 = (sz - zi.to_f64()).to_f32()
+        let dx1: f32 = dx - 1.0f32
+        let dy1: f32 = dy - 1.0f32
+        let dz1: f32 = dz - 1.0f32
+        let perms: [u8] = layers[i].perms
+        let p0: i32 = perms[(xi & 255i32).to_u64()].to_i32()
+        let p1: i32 = perms[((xi + 1i32) & 255i32).to_u64()].to_i32()
+        let p00: i32 = perms[((p0 + yi) & 255i32).to_u64()].to_i32()
+        let p01: i32 = perms[((p0 + yi + 1i32) & 255i32).to_u64()].to_i32()
+        let p10: i32 = perms[((p1 + yi) & 255i32).to_u64()].to_i32()
+        let p11: i32 = perms[((p1 + yi + 1i32) & 255i32).to_u64()].to_i32()
+        let zi1: i32 = zi + 1i32
+        let g000: f32 = mc_grad_dot_f32(perms[((p00 + zi) & 255i32).to_u64()].to_i32(), dx, dy, dz)
+        let g100: f32 = mc_grad_dot_f32(perms[((p10 + zi) & 255i32).to_u64()].to_i32(), dx1, dy, dz)
+        let g010: f32 = mc_grad_dot_f32(perms[((p01 + zi) & 255i32).to_u64()].to_i32(), dx, dy1, dz)
+        let g110: f32 = mc_grad_dot_f32(perms[((p11 + zi) & 255i32).to_u64()].to_i32(), dx1, dy1, dz)
+        let g001: f32 = mc_grad_dot_f32(perms[((p00 + zi1) & 255i32).to_u64()].to_i32(), dx, dy, dz1)
+        let g101: f32 = mc_grad_dot_f32(perms[((p10 + zi1) & 255i32).to_u64()].to_i32(), dx1, dy, dz1)
+        let g011: f32 = mc_grad_dot_f32(perms[((p01 + zi1) & 255i32).to_u64()].to_i32(), dx, dy1, dz1)
+        let g111: f32 = mc_grad_dot_f32(perms[((p11 + zi1) & 255i32).to_u64()].to_i32(), dx1, dy1, dz1)
+        let fx: f32 = mc_smoothstep_f32(dx)
+        let fy: f32 = mc_smoothstep_f32(dy)
+        let fz: f32 = mc_smoothstep_f32(dz)
+        acc += layers[i].amp * mc_lerp3_f32(fx, fy, fz, g000, g100, g010, g110, g001, g101, g011, g111)
+        i += 1u64
+    }
+    acc
 }
 
 /// Per-column `(nx, nz)` X/Z cache for 3D `McNoiseStack` evaluation along consecutive `y`

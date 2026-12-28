@@ -270,6 +270,9 @@ pub struct Mc264CompiledDim {
     pub carvers: Vec<Mc264Carver>
     pub biome_carver_ranges: Vec<Mc264BiomeCarverRange>
     pub biome_carver_indices: Vec<u32>
+    /// Quarter-wave `Mth.SIN` LUT (`16,385` entries = 64 KB) shared across all workers
+    /// when `has_carvers == true`; empty for carver-free dimensions.
+    pub sin_lut: Vec<f32>
     /// World positional RNG (`RandomState.random`).
     pub world_pos_rng: McPositionalRng
     pub legacy_pos_rng: LegacyPositionalRng
@@ -287,7 +290,7 @@ pub struct Mc264ChunkScratch {
     pub noise_2d_val: Vec<f64>
     pub noise_3d_stamp: Vec<u32>
     pub noise_3d_val: Vec<f64>
-    pub n3d_col: McNoiseCol3d
+    pub n3d_pool: Vec<McNoiseCol3d>
     // Per-chunk DF evaluation bounds + epoch-stamped 2D/3D DF caches
     pub cur_bx0: i32
     pub cur_bz0: i32
@@ -393,7 +396,7 @@ pub fn Mc264ChunkScratch.new() -> Mc264ChunkScratch {
         noise_2d_val: Vec.new<f64>(),
         noise_3d_stamp: Vec.new<u32>(),
         noise_3d_val: Vec.new<f64>(),
-        n3d_col: McNoiseCol3d.new(),
+        n3d_pool: Vec.new<McNoiseCol3d>(),
         cur_bx0: 0i32,
         cur_bz0: 0i32,
         cur_min_y: 0i32,
@@ -2702,6 +2705,7 @@ pub fn compile_mc264_dimension_full(
         carvers: move carvers,
         biome_carver_ranges: move b_carver_ranges,
         biome_carver_indices: move b_carver_indices,
+        sin_lut: if has_carvers { mc_build_sin_lut_quarter() } else { Vec.new<f32>() },
         world_pos_rng: world_pos,
         legacy_pos_rng: LegacyPositionalRng.from_world_seed(seed),
         xoro_pos_rng: XoroshiroPositionalRng.from_world_seed(seed),
@@ -3306,6 +3310,7 @@ priv fn df_may_call_blended_at_y(nodes: [Mc264DfNode], idx: u32, wy: i32, depth:
 /// Evaluates & caches ONE coarse corner `(gx, gy, gz)` of upscale `slot` lazily!
 /// Avoids computing all 1,225 corners of sparse grids (`noodle_thickness`, `noodle_ridge_a/b`, `ore_vein/a/b`)!
 @inline(always)
+@overflow(wrap)
 priv fn mc264_up_corner(
     dim: Mc264CompiledDim,
     sp: Mc264UpscaleSpec,
@@ -3328,6 +3333,7 @@ priv fn mc264_up_corner(
     v
 }
 
+@overflow(wrap)
 priv fn mc264_ensure_upscale_grid(
     dim: Mc264CompiledDim,
     slot: u64,
@@ -3457,6 +3463,7 @@ priv fn mc264_ensure_upscale_grid(
 
 /// Evaluates compiled DF node `idx` at `(bx, by, bz)` with 2D/3D `MC264_DF_CACHE` and
 /// per-chunk `MC264_DF_UPSCALE` coarse-grid caching.
+@overflow(wrap)
 pub fn mc264_eval_df_cached(
     dim: Mc264CompiledDim,
     idx: u32,
@@ -3562,7 +3569,7 @@ pub fn mc264_eval_df_cached(
     }
     if op == MC264_DF_SHIFT_A {
         return dim.normal_noises[nd.a.to_u64()]
-            .get(bx.to_f64() * 0.25f64, 0.0f64, bz.to_f64() * 0.25f64) * 4.0f32
+            .get_xz(bx.to_f64() * 0.25f64, bz.to_f64() * 0.25f64) * 4.0f32
     }
     if op == MC264_DF_SHIFT_B {
         return dim.normal_noises[nd.a.to_u64()]
@@ -4127,6 +4134,7 @@ pub fn mc264_sample_noise_biome(dim: Mc264CompiledDim, qx: i32, qy: i32, qz: i32
 /// Shares `scratch.df_c2_*` and `scratch.qb_col_*` with `mc264_generate_chunk_with_scratch` so
 /// `HOOK_CHUNK_NOISE_BIOMES` pre-warms the worker's quart-biome and 2D climate caches for `TERRAIN`
 /// with zero steady-state heap allocations.
+@overflow(wrap)
 pub fn mc264_generate_noise_biomes_with_scratch(
     dim: Mc264CompiledDim,
     cx: i32,
@@ -4418,6 +4426,7 @@ priv struct MatEvalCtx {
     pub y_stamp: u32
 }
 
+@overflow(wrap)
 priv fn mc264_lookup_zoom_biome(
     dim: Mc264CompiledDim,
     bx: i32,
@@ -4484,6 +4493,7 @@ priv fn mat_ctx_get_biome(dim: Mc264CompiledDim, mut ctx: MatEvalCtx, mut scratc
     bidx
 }
 
+@overflow(wrap)
 priv fn mc264_eval_mat_cond_ctx(
     dim: Mc264CompiledDim,
     cidx: u32,
@@ -4522,7 +4532,7 @@ priv fn mc264_eval_mat_cond_ctx(
         } else {
             if !ctx.has_secondary {
                 ctx.surface_secondary = dim.normal_noises[dim.surface_secondary_idx.to_u64()]
-                    .get(ctx.bx.to_f64(), 0.0f64, ctx.bz.to_f64()).to_f64()
+                    .get_xz(ctx.bx.to_f64(), ctx.bz.to_f64()).to_f64()
                 ctx.has_secondary = true
             }
             // Mth.map(sec, -1.0, 1.0, 0.0, secondaryDepthRange)
@@ -4555,10 +4565,11 @@ priv fn mc264_eval_mat_cond_ctx(
         let nval: f64 = if c.flag != 0u8 {
             if scratch.noise_3d_stamp[ni] != ctx.y_stamp {
                 if dim.normal_noises[ni].layers.len() <= 16u64 {
-                    if scratch.n3d_col.stamp != ctx.xz_stamp || scratch.n3d_col.noise_idx != ni {
-                        scratch.n3d_col.prepare(dim.normal_noises[ni], ctx.bx, ctx.bz, ctx.xz_stamp, ni)
+                    let ps: u64 = ni & 3u64
+                    if scratch.n3d_pool[ps].stamp != ctx.xz_stamp || scratch.n3d_pool[ps].noise_idx != ni {
+                        scratch.n3d_pool[ps].prepare(dim.normal_noises[ni], ctx.bx, ctx.bz, ctx.xz_stamp, ni)
                     }
-                    scratch.noise_3d_val[ni] = scratch.n3d_col.eval_y(dim.normal_noises[ni], ctx.by).to_f64()
+                    scratch.noise_3d_val[ni] = scratch.n3d_pool[ps].eval_y(dim.normal_noises[ni], ctx.by).to_f64()
                 } else {
                     scratch.noise_3d_val[ni] = dim.normal_noises[ni]
                         .get(ctx.bx.to_f64(), ctx.by.to_f64(), ctx.bz.to_f64()).to_f64()
@@ -4569,7 +4580,7 @@ priv fn mc264_eval_mat_cond_ctx(
         } else {
             if scratch.noise_2d_stamp[ni] != ctx.xz_stamp {
                 scratch.noise_2d_val[ni] = dim.normal_noises[ni]
-                    .get(ctx.bx.to_f64(), 0.0f64, ctx.bz.to_f64()).to_f64()
+                    .get_xz(ctx.bx.to_f64(), ctx.bz.to_f64()).to_f64()
                 scratch.noise_2d_stamp[ni] = ctx.xz_stamp
             }
             scratch.noise_2d_val[ni]
@@ -4590,6 +4601,7 @@ priv fn mc264_eval_mat_cond_ctx(
     false
 }
 
+@overflow(wrap)
 priv fn mc264_eval_mat_rule_ctx(
     dim: Mc264CompiledDim,
     ridx: u32,
@@ -4620,7 +4632,7 @@ priv fn mc264_eval_mat_rule_ctx(
     if r.op == MC264_MR_BANDLANDS {
         let ni: u64 = dim.clay_bands_offset_idx.to_u64()
         let off_f: f64 = if scratch.noise_2d_stamp[ni] != ctx.xz_stamp {
-            let v: f64 = dim.normal_noises[ni].get(ctx.bx.to_f64(), 0.0f64, ctx.bz.to_f64()).to_f64()
+            let v: f64 = dim.normal_noises[ni].get_xz(ctx.bx.to_f64(), ctx.bz.to_f64()).to_f64()
             scratch.noise_2d_val[ni] = v
             scratch.noise_2d_stamp[ni] = ctx.xz_stamp
             v
@@ -4756,13 +4768,31 @@ pub fn mc264_generate_chunk_with_scratch(
     mut work: worldgen.ChunkWork,
     mut scratch: Mc264ChunkScratch,
 ) {
+    let num_secs: u64 = dim.height.to_u64() / 16u64
+    let _ = mc264_generate_chunk_with_scratch_dirty(dim, cx, cz, mut work, mut scratch, num_secs)
+}
+
+/// Zero-steady-state-allocation generator with dirty sky-section tracking: clears only
+/// `work.voxels[0 .. min(prev_dirty_secs, num_secs) * 4096]` and returns `cur_top_secs`
+/// (in `[1, num_secs]`) so callers can pass `cur_top_secs` both to the section batch
+/// encoder and as `prev_dirty_secs` on the next chunk.
+@overflow(wrap)
+pub fn mc264_generate_chunk_with_scratch_dirty(
+    dim: Mc264CompiledDim,
+    cx: i32,
+    cz: i32,
+    mut work: worldgen.ChunkWork,
+    mut scratch: Mc264ChunkScratch,
+    prev_dirty_secs: u64,
+) -> u64 {
+    let num_secs: u64 = dim.height.to_u64() / 16u64
     let single_block: bool = dim.mat_rules[dim.mat_root.to_u64()].op == MC264_MR_BLOCK
     if single_block && !dim.has_carvers && !dim.aquifer_cfg.enabled
         && !dim.has_eroded_badlands && !dim.has_frozen_ocean
         && df_all_supported_by_simple_col(dim.df_nodes.view_of())
     {
         mc264_generate_simple_fast(dim, cx, cz, mut work, mut scratch.coarse)
-        return
+        return if num_secs > 0u64 { num_secs } else { 1u64 }
     }
 
     let bx0: i32 = cx * 16i32
@@ -4778,7 +4808,13 @@ pub fn mc264_generate_chunk_with_scratch(
 
     work.cx = cx
     work.cz = cz
-    std.slice.fill(mut work.voxels.view_of_mut(), air)
+    let clear_secs: u64 = if prev_dirty_secs > num_secs { num_secs } else { prev_dirty_secs }
+    let clear_vox: u64 = clear_secs * 4096u64
+    if clear_vox >= work.voxels.len() {
+        std.slice.fill(mut work.voxels.view_of_mut(), air)
+    } else if clear_vox > 0u64 {
+        std.slice.fill(mut work.voxels.slice_mut(0u64, clear_vox), air)
+    }
 
     // Prepare per-chunk DF caches, upscale grids, and NoiseBasedAquifer (zero steady-state allocs).
     mc264_scratch_prepare_df(dim, bx0, bz0, true, mut scratch)
@@ -4846,37 +4882,7 @@ pub fn mc264_generate_chunk_with_scratch(
     // 2. Run `generateCarvingMask` (exact MC 26.4.1 `NoiseBasedChunkGenerator.generateCarvingMask`)
     //    when any biome in the dimension has carvers.
     if dim.has_carvers {
-        let mask_min_y: i32 = min_y + 1i32
-        let mask_max_y: i32 = min_y + height - 1i32 - 7i32
-        scratch.carve_mask.reset(mask_min_y, mask_max_y)
-        if mask_max_y >= mask_min_y {
-            let ox: i32 = -8i32
-            while ox <= 8i32 {
-                let scx: i32 = cx + ox
-                let oz: i32 = -8i32
-                while oz <= 8i32 {
-                    let scz: i32 = cz + oz
-                    let bidx: u16 = if dim.uniform_carvers {
-                        0u16
-                    } else {
-                        mc264_sample_noise_biome_cached(dim, scx << 2i32, 0i32, scz << 2i32, mut scratch)
-                    }
-                    let rng_c: Mc264BiomeCarverRange = dim.biome_carver_ranges[bidx.to_u64()]
-                    let k: u32 = 0u32
-                    while k < rng_c.count {
-                        let carver_id: u32 = dim.biome_carver_indices[(rng_c.start + k).to_u64()]
-                        let carver: Mc264Carver = dim.carvers[carver_id.to_u64()]
-                        let crng: LegacyRng = mc_set_large_feature_seed(dim.seed + k.to_u64(), scx, scz)
-                        if crng.next_float() <= carver.probability {
-                            mc264_carver_run(carver, min_y, height, mut crng, cx, cz, scx, scz, mut scratch.carve_mask)
-                        }
-                        k += 1u32
-                    }
-                    oz += 1i32
-                }
-                ox += 1i32
-            }
-        }
+        mc264_run_chunk_carvers(dim, cx, cz, min_y, height, mut scratch)
     }
 
     // 3. Precompute `6 x 6 x qny` quart biome grid (for exact chunk-border BiomeManager Voronoi zoom)
@@ -5215,7 +5221,14 @@ pub fn mc264_generate_chunk_with_scratch(
         scratch.noise_3d_stamp[ni] = 0u32
         ni += 1u64
     }
-    scratch.n3d_col.stamp = 0u32
+    while scratch.n3d_pool.len() < 4u64 {
+        scratch.n3d_pool.push(McNoiseCol3d.new())
+    }
+    let p_i: u64 = 0u64
+    while p_i < 4u64 {
+        scratch.n3d_pool[p_i].stamp = 0u32
+        p_i += 1u64
+    }
 
     // Compute per-chunk interior fast-path (including optional lower band, ore-vein fast checks,
     // and per-column quart-Y exclusion mask for active underground biome rules like ice/sulfur caves!).
@@ -5267,6 +5280,102 @@ pub fn mc264_generate_chunk_with_scratch(
             min_y + height - 1i32,
         )
     }
+    // 4. Exact `ChunkTerrainBuilder.fillChunk` + `fillColumn` top-to-bottom pass over all 256 columns.
+    let max_written_iy: i32 = mc264_fill_surface_columns(
+        dim, bx0, bz0, air, fluid, lava, sea, deep_lava_y,
+        qx0, qy0, qz0, qny, need_biomes, chunk_has_eb, chunk_has_fo,
+        ig, int_blk_idx, mut work, mut scratch,
+    )
+    if max_written_iy < 0i32 {
+        return 1u64
+    }
+    let top_secs: u64 = (max_written_iy.to_u64() >> 4u64) + 1u64
+    if top_secs > num_secs { num_secs } else { top_secs }
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn mc264_run_chunk_carvers(
+    dim: Mc264CompiledDim,
+    cx: i32,
+    cz: i32,
+    min_y: i32,
+    height: i32,
+    mut scratch: Mc264ChunkScratch,
+) {
+    let mask_min_y: i32 = min_y + 1i32
+    let mask_max_y: i32 = min_y + height - 1i32 - 7i32
+    scratch.carve_mask.reset(mask_min_y, mask_max_y)
+    if mask_max_y < mask_min_y {
+        return
+    }
+    let sin_lut: [f32] = dim.sin_lut.view_of()
+    let ox: i32 = -8i32
+    while ox <= 8i32 {
+        let scx: i32 = cx + ox
+        let oz: i32 = -8i32
+        while oz <= 8i32 {
+            let scz: i32 = cz + oz
+            let bidx: u16 = if dim.uniform_carvers {
+                0u16
+            } else {
+                mc264_sample_noise_biome_cached(dim, scx << 2i32, 0i32, scz << 2i32, mut scratch)
+            }
+            let rng_c: Mc264BiomeCarverRange = dim.biome_carver_ranges[bidx.to_u64()]
+            let k: u32 = 0u32
+            while k < rng_c.count {
+                let carver_id: u32 = dim.biome_carver_indices[(rng_c.start + k).to_u64()]
+                let carver: Mc264Carver = dim.carvers[carver_id.to_u64()]
+                let crng: LegacyRng = mc_set_large_feature_seed(dim.seed + k.to_u64(), scx, scz)
+                if crng.next_float() <= carver.probability {
+                    mc264_carver_run(sin_lut, carver, min_y, height, mut crng, cx, cz, scx, scz, mut scratch.carve_mask)
+                }
+                k += 1u32
+            }
+            oz += 1i32
+        }
+        ox += 1i32
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fill_col_run(mut vox: [u32], vidx_start: u64, count: i32, state: u32) {
+    let vidx: u64 = vidx_start
+    let rem: i32 = count
+    while rem > 0i32 {
+        vox[vidx] = state
+        vidx -= 256u64
+        rem -= 1i32
+    }
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn mc264_fill_surface_columns(
+    dim: Mc264CompiledDim,
+    bx0: i32,
+    bz0: i32,
+    air: u32,
+    fluid: u32,
+    lava: u32,
+    sea: i32,
+    deep_lava_y: i32,
+    qx0: i32,
+    qy0: i32,
+    qz0: i32,
+    qny: i32,
+    need_biomes: bool,
+    chunk_has_eb: bool,
+    chunk_has_fo: bool,
+    ig: InteriorGuard,
+    int_blk_idx: u32,
+    mut work: worldgen.ChunkWork,
+    mut scratch: Mc264ChunkScratch,
+) -> i32 {
+    let min_y: i32 = dim.min_y
+    let height: i32 = dim.height
+    let h_u: u64 = height.to_u64()
     let int_fast: bool = ig.ok
     let int_min_y: i32 = ig.min_y
     let int_max_y: i32 = ig.max_y
@@ -5365,25 +5474,31 @@ pub fn mc264_generate_chunk_with_scratch(
     let has_ext: bool = chunk_has_eb || chunk_has_fo
     let aq_en: bool = dim.aquifer_cfg.enabled
     let max_by: i32 = min_y + height - 1i32
+    let max_written_iy: i32 = -1i32
     let xz_stamp: u32 = 0u32
     let y_stamp: u32 = 0u32
-    let lx: i32 = 0i32
-    while lx < 16i32 {
-        let wx: i32 = bx0 + lx
-        let lx_p: i32 = if lx + 1i32 < 15i32 { lx + 1i32 } else { 15i32 }
-        let lx_m: i32 = if lx - 1i32 > 0i32 { lx - 1i32 } else { 0i32 }
-        let bqx: i32 = ((wx - 2i32) >> 2i32) - qx0
-        let lz: i32 = 0i32
-        while lz < 16i32 {
-            let wz: i32 = bz0 + lz
+    let int_min_iy: i32 = int_min_y - min_y
+    let int_low_min_iy: i32 = int_low_min_y - min_y
+    // Iterate `lz` outer, `lx` inner so all 16 columns of a Z-row share the same
+    // 64-byte cache lines in section-major `work.voxels[(iy << 8) | (lz << 4) | lx]`.
+    let lz: i32 = 0i32
+    while lz < 16i32 {
+        let wz: i32 = bz0 + lz
+        let lz_p: i32 = if lz + 1i32 < 15i32 { lz + 1i32 } else { 15i32 }
+        let lz_m: i32 = if lz - 1i32 > 0i32 { lz - 1i32 } else { 0i32 }
+        let bqz: i32 = ((wz - 2i32) >> 2i32) - qz0
+        let lx: i32 = 0i32
+        while lx < 16i32 {
+            let wx: i32 = bx0 + lx
             let col_idx: u64 = (lx * 16i32 + lz).to_u64()
             let orig_top_iy: i32 = scratch.col_max_y[col_idx]
             if orig_top_iy < 0i32 && !has_ext {
-                lz += 1i32
+                lx += 1i32
                 continue
             }
-            let lz_p: i32 = if lz + 1i32 < 15i32 { lz + 1i32 } else { 15i32 }
-            let lz_m: i32 = if lz - 1i32 > 0i32 { lz - 1i32 } else { 0i32 }
+            let lx_p: i32 = if lx + 1i32 < 15i32 { lx + 1i32 } else { 15i32 }
+            let lx_m: i32 = if lx - 1i32 > 0i32 { lx - 1i32 } else { 0i32 }
+            let bqx: i32 = ((wx - 2i32) >> 2i32) - qx0
             let grad_x: i32 = scratch.col_max_y[(lx_p * 16i32 + lz).to_u64()] - scratch.col_max_y[(lx_m * 16i32 + lz).to_u64()]
             let grad_z: i32 = scratch.col_max_y[(lx * 16i32 + lz_p).to_u64()] - scratch.col_max_y[(lx * 16i32 + lz_m).to_u64()]
 
@@ -5407,12 +5522,15 @@ pub fn mc264_generate_chunk_with_scratch(
             let is_fo: bool = dim.has_frozen_ocean
                 && (surf_biome == dim.frozen_ocean_biome_idx || surf_biome == dim.deep_frozen_ocean_biome_idx)
             if top_iy < 0i32 && !is_fo {
-                lz += 1i32
+                lx += 1i32
                 continue
+            }
+            if top_iy > max_written_iy {
+                max_written_iy = top_iy
             }
 
             let surf_noise_val: f64 = dim.normal_noises[dim.surface_noise_idx.to_u64()]
-                .get(wx.to_f64(), 0.0f64, wz.to_f64()).to_f64()
+                .get_xz(wx.to_f64(), wz.to_f64()).to_f64()
             let pr_xz: McRng = dim.world_pos_rng.at(wx, 0i32, wz)
             let surface_depth: i32 = (surf_noise_val * 2.75f64 + 3.0f64 + pr_xz.next_double() * 0.25f64).to_i32()
 
@@ -5432,7 +5550,6 @@ pub fn mc264_generate_chunk_with_scratch(
 
             let col_uniform_biome: bool = false
             let col_biome_val: u16 = 0u16
-            let bqz: i32 = ((wz - 2i32) >> 2i32) - qz0
             if use_2d_uni_biome {
                 if bqx >= 0i32 && bqx + 1i32 < 6i32 && bqz >= 0i32 && bqz + 1i32 < 6i32 {
                     let b00: u16 = scratch.quart_biomes[(bqx * 6i32 + bqz).to_u64()]
@@ -5514,6 +5631,7 @@ pub fn mc264_generate_chunk_with_scratch(
             }
 
             let base: u64 = col_idx * h_u
+            let col_carved: bool = dim.has_carvers && scratch.carve_mask.col_has_any(col_idx)
             let stone_depth_above: i32 = 0i32
             let water_height: i32 = MC264_I32_MIN
             let ceiling_below: i32 = MC264_I32_MAX
@@ -5526,25 +5644,29 @@ pub fn mc264_generate_chunk_with_scratch(
             let c01_qb: u64 = ((bqx * 6i32 + (bqz + 1i32)) * qny).to_u64()
             let c11_qb: u64 = (((bqx + 1i32) * 6i32 + (bqz + 1i32)) * qny).to_u64()
             let iy: i32 = top_iy
+            let vidx: u64 = (top_iy.to_u64() << 8u64) | (lz.to_u64() << 4u64) | lx.to_u64()
             while iy >= 0i32 {
                 let wy: i32 = min_y + iy
-                let carved: bool = dim.has_carvers && scratch.carve_mask.is_carved(lx, wy, lz)
                 let kind: u8 = scratch.col_kinds[base + iy.to_u64()]
                 if kind == MC264_COL_AIR {
                     stone_depth_above = 0i32
                     water_height = MC264_I32_MIN
-                    carved_surface = carved_surface && carved
+                    if carved_surface {
+                        carved_surface = col_carved && scratch.carve_mask.is_carved(lx, wy, lz)
+                    }
                 } else if kind != MC264_COL_SOLID {
                     if water_height == MC264_I32_MIN {
                         water_height = wy + 1i32
                     }
                     let fstate: u32 = if kind == MC264_COL_DEEP_LAVA { lava } else { fluid }
                     if fstate != air {
-                        let vidx: u64 = (iy.to_u64() << 8u64) | (lz.to_u64() << 4u64) | lx.to_u64()
                         work.voxels[vidx] = fstate
                     }
-                    carved_surface = carved_surface && carved
+                    if carved_surface {
+                        carved_surface = col_carved && scratch.carve_mask.is_carved(lx, wy, lz)
+                    }
                 } else {
+                    let carved: bool = col_carved && scratch.carve_mask.is_carved(lx, wy, lz)
                     if iy <= ceiling_below {
                         let cy: i32 = iy - 1i32
                         let found_c: i32 = MC264_WAY_BELOW_MIN_Y
@@ -5583,6 +5705,42 @@ pub fn mc264_generate_chunk_with_scratch(
                         && stone_depth_below > col_sdb_lim
                         && !carved_surface
                     {
+                        // Bulk contiguous interior run fill when this column has no carvers,
+                        // no ore veins, and no underground/excluded biome overrides.
+                        if !col_carved && col_ore_mask == 0u64 && !col_has_excl && !col_has_ug {
+                            let sdb_stop: i32 = if ceiling_below < 0i32 {
+                                0i32
+                            } else {
+                                ceiling_below + col_sdb_lim
+                            }
+                            if wy >= int_min_y {
+                                let stop_iy: i32 = if int_min_iy > sdb_stop { int_min_iy } else { sdb_stop }
+                                if stop_iy < 0i32 { stop_iy = 0i32 }
+                                if stop_iy <= iy {
+                                    let run_len: i32 = iy - stop_iy + 1i32
+                                    if int_block != air {
+                                        fill_col_run(mut work.voxels.view_of_mut(), vidx, run_len, int_block)
+                                    }
+                                    stone_depth_above += run_len - 1i32
+                                    vidx -= run_len.to_u64() << 8u64
+                                    iy = stop_iy - 1i32
+                                    continue
+                                }
+                            } else if wy <= int_low_max_y {
+                                let stop_iy: i32 = if int_low_min_iy > sdb_stop { int_low_min_iy } else { sdb_stop }
+                                if stop_iy < 0i32 { stop_iy = 0i32 }
+                                if stop_iy <= iy {
+                                    let run_len: i32 = iy - stop_iy + 1i32
+                                    if int_low_block != air {
+                                        fill_col_run(mut work.voxels.view_of_mut(), vidx, run_len, int_low_block)
+                                    }
+                                    stone_depth_above += run_len - 1i32
+                                    vidx -= run_len.to_u64() << 8u64
+                                    iy = stop_iy - 1i32
+                                    continue
+                                }
+                            }
+                        }
                         let chosen_blk: u32 = if wy >= int_min_y {
                             int_block
                         } else if wy <= int_low_max_y {
@@ -5715,10 +5873,11 @@ pub fn mc264_generate_chunk_with_scratch(
                                     if cur_b == ig.ug_biome_idx[ugi] {
                                         let ni_ug: u64 = ig.ug_noise_idx[ugi].to_u64()
                                         let nv_ug: f64 = if dim.normal_noises[ni_ug].layers.len() <= 16u64 {
-                                            if scratch.n3d_col.stamp != xz_stamp || scratch.n3d_col.noise_idx != ni_ug {
-                                                scratch.n3d_col.prepare(dim.normal_noises[ni_ug], wx, wz, xz_stamp, ni_ug)
+                                            let ps_ug: u64 = ni_ug & 3u64
+                                            if scratch.n3d_pool[ps_ug].stamp != xz_stamp || scratch.n3d_pool[ps_ug].noise_idx != ni_ug {
+                                                scratch.n3d_pool[ps_ug].prepare(dim.normal_noises[ni_ug], wx, wz, xz_stamp, ni_ug)
                                             }
-                                            scratch.n3d_col.eval_y(dim.normal_noises[ni_ug], wy).to_f64()
+                                            scratch.n3d_pool[ps_ug].eval_y(dim.normal_noises[ni_ug], wy).to_f64()
                                         } else {
                                             dim.normal_noises[ni_ug].get(wx.to_f64(), wy.to_f64(), wz.to_f64()).to_f64()
                                         }
@@ -5762,14 +5921,13 @@ pub fn mc264_generate_chunk_with_scratch(
                                 }
                             }
                             if c_st != air {
-                                let vidx: u64 = (iy.to_u64() << 8u64) | (lz.to_u64() << 4u64) | lx.to_u64()
                                 work.voxels[vidx] = c_st
                             }
                         } else if chosen_blk != air {
-                            let vidx: u64 = (iy.to_u64() << 8u64) | (lz.to_u64() << 4u64) | lx.to_u64()
                             work.voxels[vidx] = chosen_blk
                         }
                         iy -= 1i32
+                        vidx -= 256u64
                         continue
                     }
 
@@ -5810,7 +5968,6 @@ pub fn mc264_generate_chunk_with_scratch(
                                 air
                             }
                             if c_st != air {
-                                let vidx: u64 = (iy.to_u64() << 8u64) | (lz.to_u64() << 4u64) | lx.to_u64()
                                 work.voxels[vidx] = c_st
                             }
                         }
@@ -5833,13 +5990,13 @@ pub fn mc264_generate_chunk_with_scratch(
                         }
                         if final_opt is .Some(st) {
                             if st != air {
-                                let vidx: u64 = (iy.to_u64() << 8u64) | (lz.to_u64() << 4u64) | lx.to_u64()
                                 work.voxels[vidx] = st
                             }
                         }
                     }
                 }
                 iy -= 1i32
+                vidx -= 256u64
             }
 
             if is_fo {
@@ -5852,17 +6009,20 @@ pub fn mc264_generate_chunk_with_scratch(
                 mc264_extend_frozen_ocean(
                     dim, ctx.min_surface_level, is_deep, wx, wz, lx, lz, orig_top_by_plus_1, mut work, scratch,
                 )
+                max_written_iy = height - 1i32
             }
-            lz += 1i32
+            lx += 1i32
         }
-        lx += 1i32
+        lz += 1i32
     }
+    max_written_iy
 }
 
 /// Fast Overworld composite density fill:
 /// `add(min(squeeze(upscale(main)), range_choice(upscale(toggle), [min, max)->const>=1, rhs)), beardifier)`.
 /// Evaluates `main` and `toggle` coarse grids once per chunk, interval-skips solid & high-air cells,
 /// and evaluates noodle ridges ONLY on cells where `toggle` enters the noodle branch.
+@overflow(wrap)
 priv fn mc264_fill_col_kinds_ow_noodle(
     dim: Mc264CompiledDim,
     bx0: i32,
@@ -6153,10 +6313,10 @@ priv fn mc264_fill_col_kinds_ow_noodle(
                             }
                             let kind: u8 = if d > 0.0f32 {
                                 MC264_COL_SOLID
-                            } else if aq_en && wy <= scratch.aq_skip_above_y {
-                                mc264_aquifer_compute_substance(dim, wx, wy, wz, d.to_f64(), mut scratch)
                             } else if wy < deep_lava_y {
                                 MC264_COL_DEEP_LAVA
+                            } else if aq_en && wy <= scratch.aq_skip_above_y {
+                                mc264_aquifer_compute_substance(dim, wx, wy, wz, d.to_f64(), mut scratch)
                             } else if wy < sea && has_fluid {
                                 MC264_COL_FLUID
                             } else {
@@ -6183,6 +6343,7 @@ priv fn mc264_fill_col_kinds_ow_noodle(
 
 /// Fills `scratch.col_kinds` and `scratch.col_max_y` using exact trilinear upscaling + column-batched
 /// `BlendedNoise` (for Nether, Overworld, and general upscaled dimensions).
+@overflow(wrap)
 priv fn mc264_fill_col_kinds_upscaled(
     dim: Mc264CompiledDim,
     bx0: i32,
@@ -6380,10 +6541,10 @@ priv fn mc264_fill_col_kinds_upscaled(
                             let wy: i32 = min_y + ly
                             let kind: u8 = if d > 0.0f32 {
                                 MC264_COL_SOLID
-                            } else if aq_en && wy <= scratch.aq_skip_above_y {
-                                mc264_aquifer_compute_substance(dim, wx, wy, wz, d.to_f64(), mut scratch)
                             } else if wy < deep_lava_y {
                                 MC264_COL_DEEP_LAVA
+                            } else if aq_en && wy <= scratch.aq_skip_above_y {
+                                mc264_aquifer_compute_substance(dim, wx, wy, wz, d.to_f64(), mut scratch)
                             } else if wy < sea && has_fluid {
                                 MC264_COL_FLUID
                             } else {
@@ -6409,6 +6570,7 @@ priv fn mc264_fill_col_kinds_upscaled(
 }
 
 /// Ultra-fast direct voxel path for single-block, carver-free dimensions (The End!).
+@overflow(wrap)
 priv fn mc264_generate_simple_fast(
     dim: Mc264CompiledDim,
     cx: i32,

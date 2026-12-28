@@ -332,12 +332,15 @@ pub fn parse_mc264_carver_json(raw: [u8], min_y: i32, height: i32) -> Option<Mc2
     .None
 }
 
-/// Reusable `16 x mask_h x 16` bitset matching `net.minecraft.world.level.chunk.CarvingMask`.
+/// Reusable `16 x mask_h x 16` bitset matching `net.minecraft.world.level.chunk.CarvingMask`,
+/// with a 256-bit per-column occupancy mask (`col_mask`) so uncarved columns skip all
+/// per-voxel bitset queries.
 pub struct Mc264CarvingMask {
     pub min_y: i32
     pub max_y: i32
     pub height: i32
     pub any_carved: bool
+    pub col_mask: [u64; 4]
     pub bits: Vec<u64>
 }
 
@@ -347,35 +350,56 @@ pub fn Mc264CarvingMask.new() -> Mc264CarvingMask {
         max_y: -1i32,
         height: 0i32,
         any_carved: false,
+        col_mask: [0u64; 4],
         bits: Vec.new<u64>(),
     }
 }
 
+@overflow(wrap)
 pub fn Mc264CarvingMask.reset(mut m: Mc264CarvingMask, min_y: i32, max_y: i32) {
+    let was_carved: bool = m.any_carved
     m.min_y = min_y
     m.max_y = max_y
     m.height = if max_y >= min_y { max_y - min_y + 1i32 } else { 0i32 }
     m.any_carved = false
     let total_bits: u64 = 256u64 * m.height.to_u64()
     let words: u64 = (total_bits + 63u64) / 64u64
+    let grew: bool = false
     while m.bits.len() < words {
         m.bits.push(0u64)
+        grew = true
     }
-    let i: u64 = 0u64
-    while i < words {
-        m.bits[i] = 0u64
-        i += 1u64
+    if was_carved {
+        m.col_mask[0u64] = 0u64
+        m.col_mask[1u64] = 0u64
+        m.col_mask[2u64] = 0u64
+        m.col_mask[3u64] = 0u64
+        if words > 0u64 {
+            std.slice.fill(mut m.bits.slice_mut(0u64, words), 0u64)
+        }
+    } else if grew && words > 0u64 {
+        std.slice.fill(mut m.bits.slice_mut(0u64, words), 0u64)
     }
 }
 
 @inline(always)
+@overflow(wrap)
+pub fn Mc264CarvingMask.col_has_any(m: Mc264CarvingMask, col_idx: u64) -> bool {
+    m.any_carved && ((m.col_mask[col_idx >> 6u64] & (1u64 << (col_idx & 63u64))) != 0u64)
+}
+
+@inline(always)
+@overflow(wrap)
 pub fn Mc264CarvingMask.set(mut m: Mc264CarvingMask, lx: i32, y: i32, lz: i32) {
-    let bit: u64 = ((lx << 4i32) + lz).to_u64() * m.height.to_u64() + (y - m.min_y).to_u64()
+    let col: u64 = ((lx << 4i32) + lz).to_u64()
+    let bit: u64 = col * m.height.to_u64() + (y - m.min_y).to_u64()
     m.bits[bit >> 6u64] = m.bits[bit >> 6u64] | (1u64 << (bit & 63u64))
+    m.col_mask[col >> 6u64] = m.col_mask[col >> 6u64] | (1u64 << (col & 63u64))
     m.any_carved = true
 }
 
 @inline(always)
+@overflow(wrap)
 pub fn Mc264CarvingMask.is_carved(m: Mc264CarvingMask, lx: i32, y: i32, lz: i32) -> bool {
     if !m.any_carved || y < m.min_y || y > m.max_y {
         return false
@@ -387,6 +411,7 @@ pub fn Mc264CarvingMask.is_carved(m: Mc264CarvingMask, lx: i32, y: i32, lz: i32)
 // --- Exact `WorldCarver.canReach` & `WorldCarver.carveEllipsoid` ---
 
 @inline(always)
+@overflow(wrap)
 priv fn carver_can_reach(target_cx: i32, target_cz: i32, x: f64, z: f64, step: i32, dist: i32, width: f32) -> bool {
     let mid_x: f64 = (target_cx * 16i32 + 8i32).to_f64()
     let mid_z: f64 = (target_cz * 16i32 + 8i32).to_f64()
@@ -397,6 +422,7 @@ priv fn carver_can_reach(target_cx: i32, target_cz: i32, x: f64, z: f64, step: i
     dx * dx + dz * dz - rem * rem <= max_d * max_d
 }
 
+@overflow(wrap)
 priv fn carver_carve_ellipsoid(
     target_cx: i32,
     target_cz: i32,
@@ -456,7 +482,9 @@ priv fn carver_carve_ellipsoid(
     }
 }
 
+@overflow(wrap)
 priv fn cave_create_tunnel(
+    sin_lut: [f32],
     target_cx: i32,
     target_cz: i32,
     seed: u64,
@@ -487,12 +515,12 @@ priv fn cave_create_tunnel(
 
     let step: i32 = first_step
     while step < dist {
-        let h_rad: f64 = 1.5f64 + (mc_mth_sin((3.1415927f32 * step.to_f32() / dist.to_f32()).to_f64()) * thickness).to_f64()
+        let h_rad: f64 = 1.5f64 + (mc_mth_sin_lut(sin_lut, (3.1415927f32 * step.to_f32() / dist.to_f32()).to_f64()) * thickness).to_f64()
         let v_rad: f64 = h_rad * y_scale
-        let cos_p: f32 = mc_mth_cos(pitch.to_f64())
-        x += (mc_mth_cos(yaw.to_f64()) * cos_p).to_f64()
-        y += mc_mth_sin(pitch.to_f64()).to_f64()
-        z += (mc_mth_sin(yaw.to_f64()) * cos_p).to_f64()
+        let cos_p: f32 = mc_mth_cos_lut(sin_lut, pitch.to_f64())
+        x += (mc_mth_cos_lut(sin_lut, yaw.to_f64()) * cos_p).to_f64()
+        y += mc_mth_sin_lut(sin_lut, pitch.to_f64()).to_f64()
+        z += (mc_mth_sin_lut(sin_lut, yaw.to_f64()) * cos_p).to_f64()
 
         pitch = pitch * (if steep { 0.92f32 } else { 0.7f32 })
         pitch = pitch + pitch_delta * 0.1f32
@@ -512,14 +540,14 @@ priv fn cave_create_tunnel(
             let s1: u64 = rng.next_long()
             let t1: f32 = rng.next_float() * 0.5f32 + 0.5f32
             cave_create_tunnel(
-                target_cx, target_cz, s1, x, y, z, h_mul, v_mul,
+                sin_lut, target_cx, target_cz, s1, x, y, z, h_mul, v_mul,
                 t1, yaw - 1.5707964f32, pitch / 3.0f32,
                 step, dist, 1.0f64, floor_lvl, mut mask,
             )
             let s2: u64 = rng.next_long()
             let t2: f32 = rng.next_float() * 0.5f32 + 0.5f32
             cave_create_tunnel(
-                target_cx, target_cz, s2, x, y, z, h_mul, v_mul,
+                sin_lut, target_cx, target_cz, s2, x, y, z, h_mul, v_mul,
                 t2, yaw + 1.5707964f32, pitch / 3.0f32,
                 step, dist, 1.0f64, floor_lvl, mut mask,
             )
@@ -536,6 +564,7 @@ priv fn cave_create_tunnel(
     }
 }
 
+@overflow(wrap)
 priv fn carver_carve_ellipsoid_canyon(
     target_cx: i32,
     target_cz: i32,
@@ -600,7 +629,9 @@ priv fn carver_carve_ellipsoid_canyon(
     }
 }
 
+@overflow(wrap)
 priv fn canyon_carve_run(
+    sin_lut: [f32],
     carver: Mc264Carver,
     dim_min_y: i32,
     dim_height: i32,
@@ -621,6 +652,20 @@ priv fn canyon_carve_run(
     let thickness: f32 = carver.thickness.sample(mut rng)
     let dist: i32 = (max_dist.to_f32() * carver.canyon_distance_factor.sample(mut rng)).to_i32()
     let c_seed: u64 = rng.next_long()
+
+    // Exact geometric bounding-circle reject after consuming all outer RNG draws:
+    // each step moves horizontally by <= 1.001 blocks, so if the start point is outside
+    // `dist * 1.002 + sqrt(2) * (16 + 2 * max_h_rad) + 2`, no step can ever intersect `mask`.
+    let mid_x: f64 = (target_cx * 16i32 + 8i32).to_f64()
+    let mid_z: f64 = (target_cz * 16i32 + 8i32).to_f64()
+    let dx0: f64 = sx - mid_x
+    let dz0: f64 = sz - mid_z
+    let max_hf: f64 = carver.canyon_horiz_radius_factor.max_v.to_f64()
+    let max_hr: f64 = (1.5f64 + thickness.to_f64()) * (if max_hf > 1.0f64 { max_hf } else { 1.0f64 })
+    let r_bound: f64 = dist.to_f64() * 1.002f64 + 1.42f64 * (16.0f64 + max_hr * 2.0f64) + 2.0f64
+    if dx0 * dx0 + dz0 * dz0 > r_bound * r_bound {
+        return
+    }
 
     let rng2: LegacyRng = LegacyRng.new(c_seed)
     let h_u: u64 = if dim_height.to_u64() <= 512u64 { dim_height.to_u64() } else { 512u64 }
@@ -644,7 +689,7 @@ priv fn canyon_carve_run(
     let pitch_delta: f32 = 0.0f32
     let step: i32 = 0i32
     while step < dist {
-        let h_rad: f64 = 1.5f64 + (mc_mth_sin((step.to_f32() * 3.1415927f32 / dist.to_f32()).to_f64()) * thickness).to_f64()
+        let h_rad: f64 = 1.5f64 + (mc_mth_sin_lut(sin_lut, (step.to_f32() * 3.1415927f32 / dist.to_f32()).to_f64()) * thickness).to_f64()
         let v_rad: f64 = h_rad * y_scale
         h_rad *= carver.canyon_horiz_radius_factor.sample(mut rng2).to_f64()
         let f_cent: f32 = 1.0f32 - std.f32.abs(0.5f32 - step.to_f32() / dist.to_f32()) * 2.0f32
@@ -652,11 +697,11 @@ priv fn canyon_carve_run(
         let r_bet: f32 = rng2.next_float() * (1.0f32 - 0.75f32) + 0.75f32
         v_rad = f_vmul.to_f64() * v_rad * r_bet.to_f64()
 
-        let cos_p: f32 = mc_mth_cos(pitch.to_f64())
-        let sin_p: f32 = mc_mth_sin(pitch.to_f64())
-        x += (mc_mth_cos(yaw.to_f64()) * cos_p).to_f64()
+        let cos_p: f32 = mc_mth_cos_lut(sin_lut, pitch.to_f64())
+        let sin_p: f32 = mc_mth_sin_lut(sin_lut, pitch.to_f64())
+        x += (mc_mth_cos_lut(sin_lut, yaw.to_f64()) * cos_p).to_f64()
         y += sin_p.to_f64()
-        z += (mc_mth_sin(yaw.to_f64()) * cos_p).to_f64()
+        z += (mc_mth_sin_lut(sin_lut, yaw.to_f64()) * cos_p).to_f64()
 
         pitch = pitch * 0.7f32
         pitch = pitch + pitch_delta * 0.05f32
@@ -683,7 +728,9 @@ priv fn canyon_carve_run(
 }
 
 /// Exact `WorldCarver.carve(...)` (`CaveWorldCarver` or `CanyonWorldCarver`) for a single start chunk.
+@overflow(wrap)
 pub fn mc264_carver_run(
+    sin_lut: [f32],
     carver: Mc264Carver,
     dim_min_y: i32,
     dim_height: i32,
@@ -695,13 +742,15 @@ pub fn mc264_carver_run(
     mut mask: Mc264CarvingMask,
 ) {
     if carver.kind == MC_CARVER_CANYON {
-        canyon_carve_run(carver, dim_min_y, dim_height, mut rng, target_cx, target_cz, start_cx, start_cz, mut mask)
+        canyon_carve_run(sin_lut, carver, dim_min_y, dim_height, mut rng, target_cx, target_cz, start_cx, start_cz, mut mask)
         return
     }
     let max_dist: i32 = (4i32 * 2i32 - 1i32) * 16i32 // SectionPos.sectionToBlockCoord(getRange()*2 - 1) = 112
     let cave_count: i32 = carver.count.sample(mut rng)
     let start_bx0: i32 = start_cx * 16i32
     let start_bz0: i32 = start_cz * 16i32
+    let mid_x: f64 = (target_cx * 16i32 + 8i32).to_f64()
+    let mid_z: f64 = (target_cz * 16i32 + 8i32).to_f64()
 
     let ci: i32 = 0i32
     while ci < cave_count {
@@ -717,12 +766,15 @@ pub fn mc264_carver_run(
         if rng.next_int_bound(4i32) == 0i32 {
             let room_ym: f64 = carver.room_y_scale.sample(mut rng).to_f64()
             let room_w: f32 = 1.0f32 + rng.next_float() * 6.0f32
-            let r_hr: f64 = 1.5f64 + (mc_mth_sin(1.5707963705062866f64) * room_w).to_f64()
+            let r_hr: f64 = 1.5f64 + (mc_mth_sin_lut(sin_lut, 1.5707963705062866f64) * room_w).to_f64()
             let r_vr: f64 = r_hr * room_ym
             carver_carve_ellipsoid(target_cx, target_cz, sx + 1.0f64, sy, sz, r_hr, r_vr, floor_lvl, mut mask)
             tunnels += rng.next_int_bound(4i32)
         }
 
+        let dx0: f64 = sx - mid_x
+        let dz0: f64 = sz - mid_z
+        let d2_0: f64 = dx0 * dx0 + dz0 * dz0
         let ti: i32 = 0i32
         while ti < tunnels {
             let yaw: f32 = rng.next_float() * 6.2831855f32
@@ -735,10 +787,18 @@ pub fn mc264_carver_run(
             }
             let dist: i32 = max_dist - rng.next_int_bound(max_dist / 4i32)
             let t_seed: u64 = rng.next_long()
-            cave_create_tunnel(
-                target_cx, target_cz, t_seed, sx, sy, sz, h_mul, v_mul,
-                thick, yaw, pitch, 0i32, dist, sv_mul, floor_lvl, mut mask,
-            )
+            // Exact geometric bounding-circle reject: `cave_create_tunnel` only reads `t_seed`
+            // (never `rng`) and each step moves <= 1.001 blocks horizontally, so out-of-reach
+            // tunnels and their split children can never touch `mask`.
+            let max_t: f64 = if thick > 1.0f32 { thick.to_f64() } else { 1.0f64 }
+            let max_hr: f64 = (1.5f64 + max_t) * (if h_mul > 1.0f64 { h_mul } else { 1.0f64 })
+            let r_bound: f64 = dist.to_f64() * 1.002f64 + 1.42f64 * (16.0f64 + max_hr * 2.0f64) + 2.0f64
+            if d2_0 <= r_bound * r_bound {
+                cave_create_tunnel(
+                    sin_lut, target_cx, target_cz, t_seed, sx, sy, sz, h_mul, v_mul,
+                    thick, yaw, pitch, 0i32, dist, sv_mul, floor_lvl, mut mask,
+                )
+            }
             ti += 1i32
         }
         ci += 1i32

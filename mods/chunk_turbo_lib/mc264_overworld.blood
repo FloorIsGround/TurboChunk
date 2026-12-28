@@ -167,6 +167,7 @@ priv fn eval_spline_point(
     mc264_eval_spline_cached(dim, pt.sub_spline, bx, by, bz, mut scratch)
 }
 
+@overflow(wrap)
 pub fn mc264_eval_spline_cached(
     dim: Mc264CompiledDim,
     sp_idx: u32,
@@ -226,16 +227,22 @@ priv const AQ_FLUID_DEFAULT: u8 = 1u8
 priv const AQ_FLUID_LAVA: u8 = 2u8
 
 @inline(always)
+@overflow(wrap)
 priv fn aq_grid_x(x: i32) -> i32 { x >> 4i32 }
 @inline(always)
+@overflow(wrap)
 priv fn aq_grid_z(z: i32) -> i32 { z >> 4i32 }
 @inline(always)
+@overflow(wrap)
 priv fn aq_grid_y(y: i32) -> i32 { mc264_floor_div(y, 12i32) }
 @inline(always)
+@overflow(wrap)
 priv fn aq_from_grid_x(gx: i32, off: i32) -> i32 { (gx << 4i32) + off }
 @inline(always)
+@overflow(wrap)
 priv fn aq_from_grid_y(gy: i32, off: i32) -> i32 { gy * 12i32 + off }
 @inline(always)
+@overflow(wrap)
 priv fn aq_from_grid_z(gz: i32, off: i32) -> i32 { (gz << 4i32) + off }
 
 @inline(always)
@@ -273,6 +280,7 @@ priv fn aq_is_water(dim: Mc264CompiledDim, fk: u8) -> bool {
     dim.water_state != 0u32 && dim.default_fluid_state == dim.water_state
 }
 
+@overflow(wrap)
 priv fn aq_surface_level(dim: Mc264CompiledDim, x: i32, z: i32, mut scratch: Mc264ChunkScratch) -> i32 {
     let qx: i32 = (x >> 2i32) << 2i32
     let qz: i32 = (z >> 2i32) << 2i32
@@ -294,6 +302,7 @@ priv fn aq_surface_level(dim: Mc264CompiledDim, x: i32, z: i32, mut scratch: Mc2
 }
 
 /// Initializes per-chunk `NoiseBasedAquifer` state (zero steady-state allocations).
+@overflow(wrap)
 pub fn mc264_aquifer_init_chunk(
     dim: Mc264CompiledDim,
     bx0: i32,
@@ -366,6 +375,7 @@ pub fn mc264_aquifer_init_chunk(
     scratch.aq_skip_above_y = aq_from_grid_y(skip_gy, 11i32) - 1i32
 }
 
+@overflow(wrap)
 priv fn aq_compute_fluid(
     dim: Mc264CompiledDim,
     x: i32,
@@ -459,6 +469,7 @@ priv fn aq_compute_fluid(
     (lvl, out_kind)
 }
 
+@overflow(wrap)
 priv fn aq_get_status(dim: Mc264CompiledDim, idx: u64, mut scratch: Mc264ChunkScratch) -> (i32, u8) {
     if scratch.aq_stat_valid[idx] != 0u8 {
         return (scratch.aq_stat_level[idx], scratch.aq_stat_kind[idx])
@@ -473,6 +484,7 @@ priv fn aq_get_status(dim: Mc264CompiledDim, idx: u64, mut scratch: Mc264ChunkSc
     (lvl, kind)
 }
 
+@overflow(wrap)
 priv fn aq_calc_pressure(
     dim: Mc264CompiledDim,
     bx: i32,
@@ -517,6 +529,7 @@ priv fn aq_calc_pressure(
 
 /// Exact `NoiseBasedAquifer.computeSubstance(bx, by, bz, density)`.
 /// Returns `MC264_COL_SOLID`, `MC264_COL_AIR`, `MC264_COL_FLUID`, or `MC264_COL_DEEP_LAVA`.
+@overflow(wrap)
 pub fn mc264_aquifer_compute_substance(
     dim: Mc264CompiledDim,
     bx: i32,
@@ -633,11 +646,12 @@ pub fn mc264_aquifer_compute_substance(
     }
 
     let (l1, k1): (i32, u8) = aq_get_status(dim, i1, mut scratch)
-    let sim12: f64 = 1.0f64 - (d2 - d1).to_f64() / 25.0f64
     let f1: u8 = aq_fluid_at(l1, k1, by)
-    if sim12 <= 0.0f64 {
+    let d12: i32 = d2 - d1
+    if d12 >= 25i32 {
         return aq_kind_to_col(dim, f1)
     }
+    let sim12: f64 = 1.0f64 - d12.to_f64() / 25.0f64
     if aq_is_water(dim, f1) {
         let (gb_lvl, gb_kind): (i32, u8) = aq_global_fluid(dim, by - 1i32)
         if aq_fluid_at(gb_lvl, gb_kind, by - 1i32) == AQ_FLUID_LAVA {
@@ -652,19 +666,23 @@ pub fn mc264_aquifer_compute_substance(
     if density + p12 > 0.0f64 {
         return MC264_COL_SOLID
     }
-    let (l3, k3): (i32, u8) = aq_get_status(dim, i3, mut scratch)
-    let sim13: f64 = 1.0f64 - (d3 - d1).to_f64() / 25.0f64
-    if sim13 > 0.0f64 {
-        let p13: f64 = sim12 * sim13 * aq_calc_pressure(dim, bx, by, bz, l1, k1, l3, k3, mut has_bar, mut bar_val, mut scratch)
-        if density + p13 > 0.0f64 {
-            return MC264_COL_SOLID
+    let d13: i32 = d3 - d1
+    let d23: i32 = d3 - d2
+    if d13 < 25i32 || d23 < 25i32 {
+        let (l3, k3): (i32, u8) = aq_get_status(dim, i3, mut scratch)
+        if d13 < 25i32 {
+            let sim13: f64 = 1.0f64 - d13.to_f64() / 25.0f64
+            let p13: f64 = sim12 * sim13 * aq_calc_pressure(dim, bx, by, bz, l1, k1, l3, k3, mut has_bar, mut bar_val, mut scratch)
+            if density + p13 > 0.0f64 {
+                return MC264_COL_SOLID
+            }
         }
-    }
-    let sim23: f64 = 1.0f64 - (d3 - d2).to_f64() / 25.0f64
-    if sim23 > 0.0f64 {
-        let p23: f64 = sim12 * sim23 * aq_calc_pressure(dim, bx, by, bz, l2, k2, l3, k3, mut has_bar, mut bar_val, mut scratch)
-        if density + p23 > 0.0f64 {
-            return MC264_COL_SOLID
+        if d23 < 25i32 {
+            let sim23: f64 = 1.0f64 - d23.to_f64() / 25.0f64
+            let p23: f64 = sim12 * sim23 * aq_calc_pressure(dim, bx, by, bz, l2, k2, l3, k3, mut has_bar, mut bar_val, mut scratch)
+            if density + p23 > 0.0f64 {
+                return MC264_COL_SOLID
+            }
         }
     }
     aq_kind_to_col(dim, f1)

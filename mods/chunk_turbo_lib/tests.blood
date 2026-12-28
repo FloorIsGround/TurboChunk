@@ -937,6 +937,19 @@ test "mc264_normal_noise_obfuscate_sin_and_registry_golden" {
     assert mc_mth_sin(1.23456f64).to_bits() == 0x3F71_AA57u32
     assert mc_mth_cos(-2.34567f64).to_bits() == 0xBF33_19AAu32
 
+    // Exhaustive 65,536-entry quarter-wave LUT bit-exact parity against mc_mth_sin / mc_mth_cos.
+    let lut: Vec<f32> = mc_build_sin_lut_quarter()
+    let lv: [f32] = lut.view_of()
+    let k: i32 = -32768i32
+    while k < 32768i32 {
+        let ang: f64 = k.to_f64() * 0.00009587379924285257f64
+        assert mc_mth_sin_lut(lv, ang).to_bits() == mc_mth_sin(ang).to_bits()
+        assert mc_mth_cos_lut(lv, ang).to_bits() == mc_mth_cos(ang).to_bits()
+        k += 1i32
+    }
+    assert surf_xoro.get_xz(17.0f64, -29.0f64).to_bits() == surf_xoro.get(17.0f64, 0.0f64, -29.0f64).to_bits()
+    assert nt_noise.get_xz(4.0f64, -8.0f64).to_bits() == nt_noise.get(4.0f64, 0.0f64, -8.0f64).to_bits()
+
     // 5. WorldgenRandom.setLargeFeatureSeed(42, -3, 5).
     let wr: LegacyRng = mc_set_large_feature_seed(42u64, -3i32, 5i32)
     assert wr.next_float().to_bits() == 0x3EB6_12DEu32
