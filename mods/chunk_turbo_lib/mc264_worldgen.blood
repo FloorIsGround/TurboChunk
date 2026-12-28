@@ -300,6 +300,8 @@ pub struct Mc264ChunkScratch {
     pub bound_root_df: u32
     pub bound_nodes_len: u64
     pub bound_biomes_len: u64
+    pub bound_min_y: i32
+    pub bound_height: i32
     pub df_c2_ep: Vec<u32>
     pub df_c2_x: Vec<i32>
     pub df_c2_z: Vec<i32>
@@ -335,7 +337,7 @@ pub struct Mc264ChunkScratch {
     pub up_col_wz: Vec<i32>
     pub up_col_ny: Vec<u16>
     pub up_col_vals: Vec<f32>
-    // Cross-chunk quart-biome column cache (32x32 quart window = 8x8 chunks, max 128 Y quarts)
+    // Cross-chunk quart-biome column cache (64x64 quart window = 16x16 chunks, max 128 Y quarts)
     pub qb_col_ep: Vec<u32>
     pub qb_col_qx: Vec<i32>
     pub qb_col_qz: Vec<i32>
@@ -403,6 +405,8 @@ pub fn Mc264ChunkScratch.new() -> Mc264ChunkScratch {
         bound_root_df: 0u32,
         bound_nodes_len: 0u64,
         bound_biomes_len: 0u64,
+        bound_min_y: 0i32,
+        bound_height: 0i32,
         df_c2_ep: Vec.new<u32>(),
         df_c2_x: Vec.new<i32>(),
         df_c2_z: Vec.new<i32>(),
@@ -3147,11 +3151,15 @@ priv fn mc264_scratch_prepare_df(
         || scratch.bound_root_df != dim.root_df
         || scratch.bound_nodes_len != dim.df_nodes.len()
         || scratch.bound_biomes_len != dim.biome_carver_ranges.len()
+        || scratch.bound_min_y != dim.min_y
+        || scratch.bound_height != dim.height
     if dim_changed {
         scratch.bound_seed = dim.seed
         scratch.bound_root_df = dim.root_df
         scratch.bound_nodes_len = dim.df_nodes.len()
         scratch.bound_biomes_len = dim.biome_carver_ranges.len()
+        scratch.bound_min_y = dim.min_y
+        scratch.bound_height = dim.height
         scratch.dim_cache_epoch += 1u32
         if scratch.dim_cache_epoch == 0u32 {
             scratch.dim_cache_epoch = 1u32
@@ -3188,11 +3196,12 @@ priv fn mc264_scratch_prepare_df(
     }
 
     let need2: u64 = dim.df_num_cache_2d.to_u64() * MC264_DF_CACHE2D_WAYS
-    while scratch.df_c2_ep.len() < need2 {
-        scratch.df_c2_ep.push(0u32)
-        scratch.df_c2_x.push(0i32)
-        scratch.df_c2_z.push(0i32)
-        scratch.df_c2_val.push(0.0f32)
+    // Allocate exact capacities on growth. Zero epochs invalidate all replaced entries.
+    if scratch.df_c2_ep.len() < need2 {
+        scratch.df_c2_ep = Vec.filled<u32>(need2, 0u32)
+        scratch.df_c2_x = Vec.filled<i32>(need2, 0i32)
+        scratch.df_c2_z = Vec.filled<i32>(need2, 0i32)
+        scratch.df_c2_val = Vec.filled<f32>(need2, 0.0f32)
     }
     let need3: u64 = dim.df_num_cache_3d.to_u64()
     while scratch.df_c3_ep.len() < need3 {
@@ -3225,12 +3234,15 @@ priv fn mc264_scratch_prepare_df(
             total_up += nx * ny * nz
             u += 1u64
         }
-        while scratch.up_buf.len() < total_up {
-            scratch.up_buf.push(0.0f32)
-            scratch.up_corner_ep.push(0u32)
+        if scratch.up_buf.len() < total_up {
+            scratch.up_buf = Vec.filled<f32>(total_up, 0.0f32)
+            scratch.up_corner_ep = Vec.filled<u32>(total_up, 0u32)
         }
     }
     let need_c3p: u64 = dim.df_noise_xz_scales.len()
+    if scratch.df_col3d_pool.cap() < need_c3p {
+        scratch.df_col3d_pool = Vec.with_capacity<McNoiseCol3d>(need_c3p)
+    }
     while scratch.df_col3d_pool.len() < need_c3p {
         scratch.df_col3d_pool.push(McNoiseCol3d.new())
     }
@@ -3241,22 +3253,21 @@ priv fn mc264_scratch_prepare_df(
             scratch.up_col_wz.push(0i32)
             scratch.up_col_ny.push(0u16)
         }
-        while scratch.up_col_vals.len() < 8192u64 * 64u64 {
-            scratch.up_col_vals.push(0.0f32)
+    }
+    // Each bank stores only its own grid height. Dimension changes invalidate both banks.
+    if dim.fast_ow_noodle {
+        let main_ny: u64 = scratch.up_ny[dim.fast_ow_main_slot.to_u64()]
+        let toggle_ny: u64 = scratch.up_ny[dim.fast_ow_toggle_slot.to_u64()]
+        let count: u64 = 4096u64 * (mc264_cached_height(main_ny) + mc264_cached_height(toggle_ny))
+        if scratch.up_col_vals.len() < count {
+            scratch.up_col_vals = Vec.filled<f32>(count, 0.0f32)
         }
     }
-    if dim.has_biome_source && scratch.qb_col_ep.len() < 4096u64 {
-        while scratch.qb_col_ep.len() < 4096u64 {
-            scratch.qb_col_ep.push(0u32)
-            scratch.qb_col_qx.push(0i32)
-            scratch.qb_col_qz.push(0i32)
-            scratch.qb_col_qy0.push(0i32)
-            scratch.qb_col_qny.push(0u16)
-        }
-        while scratch.qb_col_vals.len() < 4096u64 * 128u64 {
-            scratch.qb_col_vals.push(0u16)
-        }
-    }
+}
+
+@inline(always)
+priv fn mc264_cached_height(ny: u64) -> u64 {
+    if ny <= 64u64 { ny } else { 0u64 }
 }
 
 /// Conservative check: returns `false` only if `idx` at `wy` is guaranteed to short-circuit
@@ -3343,6 +3354,9 @@ priv fn mc264_ensure_upscale_grid(
         && (slot == dim.fast_ow_main_slot.to_u64() || slot == dim.fast_ow_toggle_slot.to_u64())
         && scratch.up_col_ep.len() >= 8192u64
     let cache_bank: u64 = if slot == dim.fast_ow_main_slot.to_u64() { 0u64 } else { 1u64 }
+    let bank_base: u64 = if use_col_cache && cache_bank == 1u64 {
+        4096u64 * mc264_cached_height(scratch.up_ny[dim.fast_ow_main_slot.to_u64()])
+    } else { 0u64 }
     let bn_gy_lo: u64 = 0u64
     let bn_gy_hi: u64 = ny
     if use_bn_col {
@@ -3376,7 +3390,7 @@ priv fn mc264_ensure_upscale_grid(
                         && scratch.up_col_wz[c_slot] == wz
                         && scratch.up_col_ny[c_slot] == ny.to_u16()
                     {
-                        let vbase: u64 = c_slot * 64u64
+                        let vbase: u64 = bank_base + (c_slot & 4095u64) * ny
                         let gy: u64 = 0u64
                         while gy < ny {
                             scratch.up_buf[col_base + gy] = scratch.up_col_vals[vbase + gy]
@@ -3422,7 +3436,7 @@ priv fn mc264_ensure_upscale_grid(
                     scratch.bn_col_active = false
                 }
                 if use_col_cache {
-                    let vbase: u64 = c_slot * 64u64
+                    let vbase: u64 = bank_base + (c_slot & 4095u64) * ny
                     gy = 0u64
                     while gy < ny {
                         scratch.up_col_vals[vbase + gy] = scratch.up_buf[col_base + gy]
@@ -4501,12 +4515,7 @@ pub fn mc264_generate_chunk_with_scratch(
 
     work.cx = cx
     work.cz = cz
-    let vi: u64 = 0u64
-    let vlen: u64 = work.voxels.len()
-    while vi < vlen {
-        work.voxels[vi] = air
-        vi += 1u64
-    }
+    std.slice.fill(mut work.voxels.view_of_mut(), air)
 
     // Prepare per-chunk DF caches, upscale grids, and NoiseBasedAquifer (zero steady-state allocs).
     mc264_scratch_prepare_df(dim, bx0, bz0, true, mut scratch)
@@ -4516,14 +4525,10 @@ pub fn mc264_generate_chunk_with_scratch(
 
     // Ensure scratch buffers have sufficient capacity (zero allocs after first chunk).
     let col_vol: u64 = 256u64 * h_u
-    while scratch.col_kinds.len() < col_vol {
-        scratch.col_kinds.push(MC264_COL_AIR)
+    if scratch.col_kinds.len() < col_vol {
+        scratch.col_kinds = Vec.filled<u8>(col_vol, MC264_COL_AIR)
     }
-    let ci: u64 = 0u64
-    while ci < col_vol {
-        scratch.col_kinds[ci] = MC264_COL_AIR
-        ci += 1u64
-    }
+    std.slice.fill(mut scratch.col_kinds.slice_mut(0u64, col_vol), MC264_COL_AIR)
     let cm: u64 = 0u64
     while cm < 256u64 {
         scratch.col_max_y[cm] = -1i32
@@ -4628,7 +4633,21 @@ pub fn mc264_generate_chunk_with_scratch(
         let last_leaf: u32 = 0xFFFF_FFFFu32
         let is_mn: bool = dim.biome_source.kind == MC264_BS_MULTI_NOISE
         let cur_dim_ep: u32 = scratch.dim_cache_epoch
-        let use_qb_cache: bool = qny <= 128i32 && scratch.qb_col_ep.len() >= 4096u64
+        // The dimension epoch guards the stride when a worker switches dimensions.
+        let use_qb_cache: bool = qny > 0i32 && qny <= 128i32
+        if use_qb_cache {
+            while scratch.qb_col_ep.len() < 4096u64 {
+                scratch.qb_col_ep.push(0u32)
+                scratch.qb_col_qx.push(0i32)
+                scratch.qb_col_qz.push(0i32)
+                scratch.qb_col_qy0.push(0i32)
+                scratch.qb_col_qny.push(0u16)
+            }
+            let count: u64 = 4096u64 * qny.to_u64()
+            if scratch.qb_col_vals.len() < count {
+                scratch.qb_col_vals = Vec.filled<u16>(count, 0u16)
+            }
+        }
         let ix: i32 = 0i32
         while ix < 6i32 {
             let qx: i32 = qx0 + ix
@@ -4647,7 +4666,7 @@ pub fn mc264_generate_chunk_with_scratch(
                         && scratch.qb_col_qy0[qb_slot] == qy0
                         && scratch.qb_col_qny[qb_slot] == qny.to_u16()
                     {
-                        let cv_base: u64 = qb_slot * 128u64
+                        let cv_base: u64 = qb_slot * qny.to_u64()
                         let iy: i32 = 0i32
                         while iy < qny {
                             let b: u16 = scratch.qb_col_vals[cv_base + iy.to_u64()]
@@ -4714,7 +4733,7 @@ pub fn mc264_generate_chunk_with_scratch(
                     scratch.qb_col_qz[qb_slot] = qz
                     scratch.qb_col_qy0[qb_slot] = qy0
                     scratch.qb_col_qny[qb_slot] = qny.to_u16()
-                    let cv_base: u64 = qb_slot * 128u64
+                    let cv_base: u64 = qb_slot * qny.to_u64()
                     let iy: i32 = 0i32
                     while iy < qny {
                         scratch.qb_col_vals[cv_base + iy.to_u64()] = scratch.quart_biomes[col_qbase + iy.to_u64()]
@@ -5920,8 +5939,8 @@ priv fn mc264_fill_col_kinds_upscaled(
     let ny: u64 = (height / csy + 1i32).to_u64()
     let nz: u64 = (16i32 / csz + 1i32).to_u64()
     let need: u64 = nx * ny * nz
-    while scratch.coarse.len() < need {
-        scratch.coarse.push(0.0f32)
+    if scratch.coarse.len() < need {
+        scratch.coarse = Vec.filled<f32>(need, 0.0f32)
     }
 
     // 1. Evaluate coarse corners (using column-batched BlendedNoise whenever 1 BlendedNoise is present
@@ -6145,12 +6164,7 @@ priv fn mc264_generate_simple_fast(
 
     work.cx = cx
     work.cz = cz
-    let vi: u64 = 0u64
-    let vlen: u64 = work.voxels.len()
-    while vi < vlen {
-        work.voxels[vi] = air
-        vi += 1u64
-    }
+    std.slice.fill(mut work.voxels.view_of_mut(), air)
 
     if dim.fast_upscale {
         let csx: i32 = dim.fast_cell_x.to_i32()
@@ -6160,15 +6174,12 @@ priv fn mc264_generate_simple_fast(
         let ny: u64 = (height / csy + 1i32).to_u64()
         let nz: u64 = (16i32 / csz + 1i32).to_u64()
         let need: u64 = nx * ny * nz
-        while coarse.len() < need {
-            coarse.push(0.0f32)
-        }
-
         let use_col_bn: bool = dim.blended_noises.len() == 1u64 && ny <= 132u64
+        let grid_len: u64 = if use_col_bn { need * 2u64 } else { need }
+        if coarse.len() < grid_len {
+            coarse = Vec.filled<f32>(grid_len, 0.0f32)
+        }
         if use_col_bn {
-            while coarse.len() < need * 2u64 {
-                coarse.push(0.0f32)
-            }
             let ei_grid: [f32; 25] = [0.0f32; 25]
             let col_lo: [u64; 25] = [ny; 25]
             let col_hi: [u64; 25] = [0u64; 25]

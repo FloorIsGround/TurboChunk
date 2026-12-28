@@ -169,6 +169,31 @@ pub struct DimEntry {
     pub noise_settings_json_bytes: i64
 }
 
+// Exact inputs retained only until the startup revision settles.
+pub enum StartupInput {
+    Directory { path: str, suffix: str, bytes: Vec<u8> },
+    Resource { id: str, layer: u32, bytes: Vec<u8> },
+    Dimension { dim: i32, info: marrow.DimensionWorldgenInfo },
+    Descriptor { dim: i32, kind: u8, bytes: Vec<u8> },
+    Block { name: str, id: u32 },
+}
+
+pub struct StartupSnapshot {
+    pub valid: bool
+    pub inputs: Vec<StartupInput>
+}
+
+priv fn startup_snapshot(enabled: bool) -> StartupSnapshot {
+    StartupSnapshot { valid: enabled, inputs: Vec.new<StartupInput>() }
+}
+
+priv fn invalidate_startup(mut snap: StartupSnapshot) {
+    snap.valid = false
+    if snap.inputs.len() > 0u64 {
+        snap.inputs = Vec.new<StartupInput>()
+    }
+}
+
 /// Resident server-side state anchored via `marrow.state_claim_server`.
 pub struct ChunkTurboState {
     /// Active fallback world seed recorded at `on_init`.
@@ -180,6 +205,7 @@ pub struct ChunkTurboState {
     /// Configured list of explicit dimension IDs opted into terrain acceleration.
     pub managed_dims: Vec<i32>
     /// Cached live server datapack worldgen registry (populated on WorldLoad, refreshed on data revision change).
+    pub startup: StartupSnapshot
     pub registry_loaded: bool
     pub registry: chunk_turbo_lib.Mc264DatapackRegistry
     /// Canonical `xxh64("ns:path", 0)` hashes of live datapack structures with `TerrainAdjustment.NONE`.
@@ -598,23 +624,61 @@ priv fn read_datapack_blob(id: str, stack_index: u32) -> Option<Vec<u8>> needs {
     .Some(move out)
 }
 
+priv fn copy_input(bytes: Vec<u8>) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(bytes.len())
+    push_bytes(mut out, bytes.view_of())
+    move out
+}
+
+priv fn read_directory(path: str, suffix: str) -> Option<Vec<u8>> needs { marrow.Data } {
+    let empty: [u8; 0] = []
+    let n: i64 = marrow.Data.list_data_resources(marrow.DATA_DOMAIN_SERVER, path, suffix, mut empty)
+    if n < 0i64 || n.to_u64() > MAX_WG_JSON_READ_BYTES { return .None }
+    let buf: Vec<u8> = Vec.filled<u8>(n.to_u64(), 0u8)
+    if n > 0i64 && marrow.Data.list_data_resources(marrow.DATA_DOMAIN_SERVER, path, suffix, mut buf.view_of_mut()) != n {
+        return .None
+    }
+    .Some(move buf)
+}
+
+priv fn tracked_directory(mut snap: StartupSnapshot, path: str, suffix: str) -> Vec<u8> needs { marrow.Data } {
+    let .Some(buf) = read_directory(path, suffix) else {
+        invalidate_startup(mut snap)
+        return Vec.new<u8>()
+    }
+    if snap.valid {
+        snap.inputs.push(.Directory { path: path.clone(), suffix: suffix.clone(), bytes: copy_input(buf) })
+    }
+    move buf
+}
+
+priv fn tracked_blob(mut snap: StartupSnapshot, id: str, layer: u32) -> Option<Vec<u8>> needs { marrow.Data } {
+    let .Some(buf) = read_datapack_blob(id, layer) else {
+        invalidate_startup(mut snap)
+        return .None
+    }
+    if snap.valid { snap.inputs.push(.Resource { id: id.clone(), layer: layer, bytes: copy_input(buf) }) }
+    .Some(move buf)
+}
+
+priv fn tracked_block(mut snap: StartupSnapshot, name: str) -> Option<u32> needs { marrow.WorldRead } {
+    let .Some(id) = marrow.WorldRead.block_state_id(name) else {
+        invalidate_startup(mut snap)
+        return .None
+    }
+    if snap.valid { snap.inputs.push(.Block { name: name.clone(), id: id }) }
+    .Some(id)
+}
+
 /// Lists `<ns>:<path>\t<stack_depth>\n` entries under `dir_prefix` ending in `suffix` from
 /// live server datapacks and populates `table` with each winning (top-of-stack) JSON blob.
 priv fn load_datapack_dir_into(
+    mut snap: StartupSnapshot,
     dir_prefix: str,
     suffix: str,
     mut table: chunk_turbo_lib.Mc264JsonTable,
 ) needs { marrow.Data } {
-    let empty: [u8; 0] = []
-    let list_len: i64 = marrow.Data.list_data_resources(marrow.DATA_DOMAIN_SERVER, dir_prefix, suffix, mut empty)
-    if list_len <= 0i64 || list_len.to_u64() > MAX_WG_JSON_READ_BYTES {
-        return
-    }
-    let list_buf: Vec<u8> = Vec.filled<u8>(list_len.to_u64(), 0u8)
-    let got: i64 = marrow.Data.list_data_resources(marrow.DATA_DOMAIN_SERVER, dir_prefix, suffix, mut list_buf.view_of_mut())
-    if got != list_len {
-        return
-    }
+    let list_buf: Vec<u8> = tracked_directory(mut snap, dir_prefix, suffix)
     let bytes: [u8] = list_buf.view_of()
     let n: u64 = bytes.len()
     let pos: u64 = 0u64
@@ -644,7 +708,7 @@ priv fn load_datapack_dir_into(
             }
             if depth_val > 0u32 {
                 if chunk_turbo_lib.mc264_registry_id_from_resource(res_id, dir_prefix, suffix) is .Some(reg_id) {
-                    if read_datapack_blob(res_id, depth_val - 1u32) is .Some(blob) {
+                    if tracked_blob(mut snap, res_id, depth_val - 1u32) is .Some(blob) {
                         table.put(reg_id, move blob)
                     }
                 }
@@ -654,19 +718,8 @@ priv fn load_datapack_dir_into(
 }
 
 /// Loads `minecraft:tags/block/uncarvable.json` across all datapack layers (respecting `replace`).
-priv fn load_uncarvable_tag(mut out: Vec<str>) needs { marrow.Data } {
-    let empty: [u8; 0] = []
-    let list_len: i64 = marrow.Data.list_data_resources(
-        marrow.DATA_DOMAIN_SERVER, "tags/block", ".json", mut empty,
-    )
-    if list_len <= 0i64 || list_len.to_u64() > MAX_WG_JSON_READ_BYTES {
-        return
-    }
-    let list_buf: Vec<u8> = Vec.filled<u8>(list_len.to_u64(), 0u8)
-    let got: i64 = marrow.Data.list_data_resources(
-        marrow.DATA_DOMAIN_SERVER, "tags/block", ".json", mut list_buf.view_of_mut(),
-    )
-    if got != list_len { return }
+priv fn load_uncarvable_tag(mut snap: StartupSnapshot, mut out: Vec<str>) needs { marrow.Data } {
+    let list_buf: Vec<u8> = tracked_directory(mut snap, "tags/block", ".json")
     let bytes: [u8] = list_buf.view_of()
     let n: u64 = bytes.len()
     let pos: u64 = 0u64
@@ -691,7 +744,7 @@ priv fn load_uncarvable_tag(mut out: Vec<str>) needs { marrow.Data } {
                 }
                 let layer: u32 = 0u32
                 while layer < depth_val {
-                    if read_datapack_blob(res_id, layer) is .Some(blob) {
+                    if tracked_blob(mut snap, res_id, layer) is .Some(blob) {
                         if chunk_turbo_lib.JsonDoc.parse(blob.view_of()) is .Some(doc) {
                             if doc.obj_get(doc.root, "replace") is .Some(rep_i) {
                                 if doc.as_bool(rep_i) ?? false {
@@ -733,20 +786,9 @@ priv fn load_uncarvable_tag(mut out: Vec<str>) needs { marrow.Data } {
 /// `xxh64("ns:path", 0)` hashes for structures whose `"terrain_adaptation"` is `"none"`
 /// or omitted (matching vanilla `Structure.StructureSettings.CODEC` -> `TerrainAdjustment.NONE`).
 /// Any structure with a non-`"none"` adaptation or unparseable JSON is omitted (fail-closed).
-priv fn load_non_beardifier_structure_hashes() -> Vec<u64> needs { marrow.Data } {
+priv fn load_non_beardifier_structure_hashes(mut snap: StartupSnapshot) -> Vec<u64> needs { marrow.Data } {
     let out: Vec<u64> = Vec.new<u64>()
-    let empty: [u8; 0] = []
-    let list_len: i64 = marrow.Data.list_data_resources(
-        marrow.DATA_DOMAIN_SERVER, "worldgen/structure", ".json", mut empty,
-    )
-    if list_len <= 0i64 || list_len.to_u64() > MAX_WG_JSON_READ_BYTES {
-        return out
-    }
-    let list_buf: Vec<u8> = Vec.filled<u8>(list_len.to_u64(), 0u8)
-    let got: i64 = marrow.Data.list_data_resources(
-        marrow.DATA_DOMAIN_SERVER, "worldgen/structure", ".json", mut list_buf.view_of_mut(),
-    )
-    if got != list_len { return out }
+    let list_buf: Vec<u8> = tracked_directory(mut snap, "worldgen/structure", ".json")
     let bytes: [u8] = list_buf.view_of()
     let n: u64 = bytes.len()
     let pos: u64 = 0u64
@@ -770,7 +812,7 @@ priv fn load_non_beardifier_structure_hashes() -> Vec<u64> needs { marrow.Data }
             }
             if depth_val > 0u32 {
                 if chunk_turbo_lib.mc264_registry_id_from_resource(res_id, "worldgen/structure", ".json") is .Some(reg_id) {
-                    if read_datapack_blob(res_id, depth_val - 1u32) is .Some(blob) {
+                    if tracked_blob(mut snap, res_id, depth_val - 1u32) is .Some(blob) {
                         if chunk_turbo_lib.JsonDoc.parse(blob.view_of()) is .Some(doc) {
                             let is_none: bool = match doc.obj_get(doc.root, "terrain_adaptation") {
                                 .None => true,
@@ -789,20 +831,21 @@ priv fn load_non_beardifier_structure_hashes() -> Vec<u64> needs { marrow.Data }
 }
 
 /// Loads all worldgen datapack JSON tables across vanilla + active mods/datapacks.
-priv fn load_datapack_registry() -> chunk_turbo_lib.Mc264DatapackRegistry needs { marrow.Data } {
+priv fn load_datapack_registry(mut snap: StartupSnapshot) -> chunk_turbo_lib.Mc264DatapackRegistry needs { marrow.Data } {
     let reg: chunk_turbo_lib.Mc264DatapackRegistry = chunk_turbo_lib.Mc264DatapackRegistry.empty()
     reg.data_revision = marrow.Data.data_revision()
-    load_datapack_dir_into("worldgen/noise", ".json", mut reg.noises)
-    load_datapack_dir_into("worldgen/density_function", ".json", mut reg.density_functions)
-    load_datapack_dir_into("worldgen/material_rule", ".json", mut reg.material_rules)
-    load_datapack_dir_into("worldgen/material_condition", ".json", mut reg.material_conditions)
-    load_datapack_dir_into("worldgen/biome", ".json", mut reg.biomes)
-    load_datapack_dir_into("worldgen/carver", ".json", mut reg.carvers)
-    load_uncarvable_tag(mut reg.uncarvable_blocks)
+    load_datapack_dir_into(mut snap, "worldgen/noise", ".json", mut reg.noises)
+    load_datapack_dir_into(mut snap, "worldgen/density_function", ".json", mut reg.density_functions)
+    load_datapack_dir_into(mut snap, "worldgen/material_rule", ".json", mut reg.material_rules)
+    load_datapack_dir_into(mut snap, "worldgen/material_condition", ".json", mut reg.material_conditions)
+    load_datapack_dir_into(mut snap, "worldgen/biome", ".json", mut reg.biomes)
+    load_datapack_dir_into(mut snap, "worldgen/carver", ".json", mut reg.carvers)
+    load_uncarvable_tag(mut snap, mut reg.uncarvable_blocks)
     reg
 }
 
 priv fn try_build_live_mc264_plan(
+    mut snap: StartupSnapshot,
     dim: i32,
     fallback_seed: u64,
     registry: chunk_turbo_lib.Mc264DatapackRegistry,
@@ -850,6 +893,17 @@ priv fn try_build_live_mc264_plan(
         .None => Vec.new<u8>(),
     }
 
+    if snap.valid {
+        if bs_bytes.len() == 0u64 || mr_bytes.len() == 0u64 {
+            invalidate_startup(mut snap)
+        } else {
+            snap.inputs.push(.Dimension { dim: dim, info: wg_info })
+            snap.inputs.push(.Descriptor { dim: dim, kind: marrow.DIM_WG_JSON_NOISE_SETTINGS, bytes: copy_input(ns_json) })
+            snap.inputs.push(.Descriptor { dim: dim, kind: marrow.DIM_WG_JSON_BIOME_SOURCE, bytes: copy_input(bs_bytes) })
+            snap.inputs.push(.Descriptor { dim: dim, kind: marrow.DIM_WG_JSON_MATERIAL_RULE, bytes: copy_input(mr_bytes) })
+        }
+    }
+
     let compiled: chunk_turbo_lib.Mc264CompiledDim = match chunk_turbo_lib.compile_mc264_dimension_full(
         wg_info.seed,
         ns_json.view_of(),
@@ -871,14 +925,14 @@ priv fn try_build_live_mc264_plan(
     }
 
     // Fail-closed runtime block-state resolution for air, default_fluid, lava, dirt, uncarvables, and all MaterialRule blocks.
-    let .Some(air_id) = marrow.WorldRead.block_state_id("minecraft:air") else {
+    let .Some(air_id) = tracked_block(mut snap, "minecraft:air") else {
         return (.None, wg_info.seed, ns_len, "unresolved minecraft:air")
     }
     compiled.air_state = air_id
 
     if compiled.default_fluid_name == "minecraft:air" {
         compiled.default_fluid_state = air_id
-    } else if marrow.WorldRead.block_state_id(compiled.default_fluid_name) is .Some(fl_id) {
+    } else if tracked_block(mut snap, compiled.default_fluid_name) is .Some(fl_id) {
         compiled.default_fluid_state = fl_id
     } else if wg_info.default_fluid_state != 0u32 {
         compiled.default_fluid_state = wg_info.default_fluid_state
@@ -886,13 +940,13 @@ priv fn try_build_live_mc264_plan(
         return (.None, wg_info.seed, ns_len, "unresolved default_fluid")
     }
 
-    compiled.water_state = marrow.WorldRead.block_state_id("minecraft:water") ?? 0u32
-    compiled.lava_state = marrow.WorldRead.block_state_id("minecraft:lava") ?? compiled.default_fluid_state
-    compiled.dirt_state = marrow.WorldRead.block_state_id("minecraft:dirt") ?? 0u32
+    compiled.water_state = tracked_block(mut snap, "minecraft:water") ?? 0u32
+    compiled.lava_state = tracked_block(mut snap, "minecraft:lava") ?? compiled.default_fluid_state
+    compiled.dirt_state = tracked_block(mut snap, "minecraft:dirt") ?? 0u32
 
     let bi: u64 = 0u64
     while bi < compiled.block_names.len() {
-        let .Some(bid) = marrow.WorldRead.block_state_id(compiled.block_names[bi]) else {
+        let .Some(bid) = tracked_block(mut snap, compiled.block_names[bi]) else {
             return (.None, wg_info.seed, ns_len, "unresolved block: ${compiled.block_names[bi]}")
         }
         compiled.block_ids[bi] = bid
@@ -901,7 +955,7 @@ priv fn try_build_live_mc264_plan(
 
     let ui: u64 = 0u64
     while ui < compiled.uncarvable_names.len() {
-        if marrow.WorldRead.block_state_id(compiled.uncarvable_names[ui]) is .Some(uid) {
+        if tracked_block(mut snap, compiled.uncarvable_names[ui]) is .Some(uid) {
             compiled.uncarvable_ids[ui] = uid
         } else {
             return (.None, wg_info.seed, ns_len, "unresolved uncarvable block: ${compiled.uncarvable_names[ui]}")
@@ -933,6 +987,7 @@ priv fn build_state(seed: u64, raw_dims: str) -> ChunkTurboState {
         auto_all_dims: auto_all,
         managed_dim: primary_dim,
         managed_dims: move managed_dims,
+        startup: startup_snapshot(false),
         registry_loaded: false,
         registry: chunk_turbo_lib.Mc264DatapackRegistry.empty(),
         non_beardifier_structure_hashes: Vec.new<u64>(),
@@ -974,13 +1029,21 @@ pub fn pack_chunk_section(
 
     let first_st: u32 = work.voxels[start]
     palette[0u64] = first_st
-    indices[0u64] = 0u16
+    // Even singleton palettes require CHUNK_SECTION_VOL indices in Marrow 0.3.20.
+    let prefix: u64 = 0u64
+    while prefix < worldgen.SECTION_VOXELS && work.voxels[start + prefix] == first_st {
+        indices[prefix] = 0u16
+        prefix += 1u64
+    }
+    if prefix == worldgen.SECTION_VOXELS {
+        return (first_st != air_state, 1u64, true)
+    }
     let pal_len: u64 = 1u64
     let non_air: bool = first_st != air_state
     let last_st: u32 = first_st
     let last_idx: u16 = 0u16
 
-    let i: u64 = 1u64
+    let i: u64 = prefix
     while i < worldgen.SECTION_VOXELS {
         let st: u32 = work.voxels[start + i]
         if st == last_st {
@@ -1130,9 +1193,18 @@ pub fn stream_chunk_to_worker(
     (written, all_ok && written == num_secs)
 }
 
-/// Streams ALL vertical `16x16x16` block sections of `work` directly into Marrow via
-/// `TerrainWorker.write_chunk_sections` without remapping (when `work.voxels` already contains
-/// live runtime `Block.getId` values, e.g. from `mc264_generate_chunk_with_scratch`).
+priv fn section_is_air(work: worldgen.ChunkWork, sec: u64, air: u32) -> bool {
+    let i: u64 = sec * worldgen.SECTION_VOXELS
+    let end: u64 = i + worldgen.SECTION_VOXELS
+    while i < end {
+        if work.voxels[i] != air { return false }
+        i += 1u64
+    }
+    true
+}
+
+/// Fresh TERRAIN sections already contain air. Keep one write for void chunks
+/// so heightmaps are primed before cancelling vanilla generation.
 pub fn stream_chunk_raw_to_worker(
     dim: i32,
     work: worldgen.ChunkWork,
@@ -1142,38 +1214,29 @@ pub fn stream_chunk_raw_to_worker(
 ) -> (u64, bool) needs { marrow.TerrainWorker } {
     let num_secs: u64 = work.height.to_u64() / worldgen.SECTION_HEIGHT
     let min_sec_y: i32 = work.min_y.to_i32() / 16i32
+    if num_secs == 0u64 || num_secs * worldgen.SECTION_VOXELS > work.voxels.len() {
+        return (0u64, false)
+    }
+    let top: u64 = num_secs - 1u64
+    while top > 0u64 && section_is_air(work, top, air_state) {
+        top -= 1u64
+    }
     let written: u64 = 0u64
-    let all_ok: bool = num_secs > 0u64
     let s: u64 = 0u64
-    while s < num_secs {
-        let (_has_blocks, pal_len, ok_pack): (bool, u64, bool) = pack_chunk_section(
-            work, s, air_state, mut palette, mut indices,
-        )
-        if !ok_pack || pal_len == 0u64 {
-            all_ok = false
-        } else {
-            let flags: u32 = if s + 1u64 == num_secs {
-                marrow.SEC_FLAG_PRIME_HEIGHTMAPS_NOW
-            } else {
-                0u32
-            }
-            if marrow.TerrainWorker.write_chunk_sections(
-                dim,
-                work.cx,
-                work.cz,
-                min_sec_y + s.to_i32(),
-                flags,
-                palette[0u64..pal_len],
-                indices[0u64..worldgen.SECTION_VOXELS],
-            ) {
-                written += 1u64
-            } else {
-                all_ok = false
-            }
+    while s <= top {
+        if s == top || !section_is_air(work, s, air_state) {
+            let (_has_blocks, pal_len, ok): (bool, u64, bool) = pack_chunk_section(work, s, air_state, mut palette, mut indices)
+            if !ok || pal_len == 0u64 { return (written, false) }
+            let flags: u32 = if s == top { marrow.SEC_FLAG_PRIME_HEIGHTMAPS_NOW } else { 0u32 }
+            if !marrow.TerrainWorker.write_chunk_sections(
+                dim, work.cx, work.cz, min_sec_y + s.to_i32(), flags,
+                palette[0u64..pal_len], indices[0u64..worldgen.SECTION_VOXELS],
+            ) { return (written, false) }
+            written += 1u64
         }
         s += 1u64
     }
-    (written, all_ok && written == num_secs)
+    (written, true)
 }
 
 /// Streams ALL vertical `4x4x4` quart-biome sections of `work` into Marrow via
@@ -1221,13 +1284,15 @@ priv fn clear_published_plans(mut st: ChunkTurboState) needs { marrow.Core } {
     }
     st.published_dims = Vec.new<i32>()
     st.dim_entries = Vec.new<DimEntry>()
+    st.startup = startup_snapshot(false)
     st.world_plans_published = false
 }
 
 priv fn ensure_registry_loaded(mut st: ChunkTurboState, cur_rev: u64) needs { marrow.Core, marrow.Data } {
     if !st.registry_loaded || st.registry.data_revision != cur_rev {
-        st.registry = load_datapack_registry()
-        st.non_beardifier_structure_hashes = load_non_beardifier_structure_hashes()
+        st.startup = startup_snapshot(cur_rev == 0u64)
+        st.registry = load_datapack_registry(mut st.startup)
+        st.non_beardifier_structure_hashes = load_non_beardifier_structure_hashes(mut st.startup)
         st.registry_loaded = true
         let nn: u64 = st.registry.noises.keys.len()
         let ndf: u64 = st.registry.density_functions.keys.len()
@@ -1282,7 +1347,7 @@ priv fn publish_dim_plan(
 
     ensure_registry_loaded(mut st, cur_rev)
     let (live_opt, eff_seed, ns_len, reason): (Option<chunk_turbo_lib.Mc264CompiledDim>, u64, i64, str) =
-        try_build_live_mc264_plan(dim, st.seed, st.registry)
+        try_build_live_mc264_plan(mut st.startup, dim, st.seed, st.registry)
 
     let new_entry: DimEntry = match live_opt {
         .Some(compiled) => {
@@ -1348,6 +1413,7 @@ priv fn publish_dim_plan(
             }
         },
     }
+    if new_entry.mode != DIM_MODE_MC264_LIVE { invalidate_startup(mut st.startup) }
     st.dim_entries.push(new_entry)
     true
 }
@@ -1429,6 +1495,75 @@ pub fn on_shutdown() needs { marrow.Core } {
     marrow.state_drop_server<ChunkTurboState>()
 }
 
+priv fn same_input(expected: Vec<u8>, move current: Option<Vec<u8>>) -> bool {
+    let .Some(buf) = current else { return false }
+    if expected.len() != buf.len() { return false }
+    let i: u64 = 0u64
+    while i < buf.len() {
+        if expected[i] != buf[i] { return false }
+        i += 1u64
+    }
+    true
+}
+
+priv fn input_unchanged(input: StartupInput) -> bool needs { marrow.Data, marrow.WorldRead } {
+    match input {
+        .Directory { path, suffix, bytes } => same_input(bytes, read_directory(path, suffix)),
+        .Resource { id, layer, bytes } => same_input(bytes, read_datapack_blob(id, layer)),
+        .Descriptor { dim, kind, bytes } => same_input(bytes, read_dimension_worldgen_json(dim, kind, MAX_WG_JSON_READ_BYTES)),
+        .Dimension { dim, info } => {
+            let .Some(now) = marrow.Data.dimension_worldgen_info(dim) else { return false }
+            now.seed == info.seed && now.min_y == info.min_y && now.height == info.height
+                && now.sea_level == info.sea_level && now.default_fluid_state == info.default_fluid_state
+                && now.flags == info.flags && now.settings_id_hash == info.settings_id_hash
+        },
+        .Block { name, id } => {
+            let .Some(now) = marrow.WorldRead.block_state_id(name) else { return false }
+            now == id
+        },
+    }
+}
+
+// Only serialized server hooks publish. Retag the same SDK-owned shared box
+// in place, leaving its ownership and any active worker references intact.
+// Any failure falls through to clear and rebuild the entire set.
+priv fn reuse_startup_plans(mut st: ChunkTurboState, rev: u64) -> bool needs { marrow.Core, marrow.Data, marrow.WorldRead } {
+    if rev != 1u64 || !st.world_plans_published || !st.registry_loaded
+        || st.registry.data_revision != 0u64 || !st.startup.valid
+        || st.published_dims.len() == 0u64 || st.published_dims.len() != st.dim_entries.len() {
+        return false
+    }
+    if st.auto_all_dims {
+        let d: i32 = -1i32
+        while d <= 1i32 {
+            if find_dim_entry_idx(st.dim_entries, d) is .None {
+                if marrow.Data.dimension_worldgen_info(d) is .Some(_) { return false }
+            }
+            d += 1i32
+        }
+    }
+    let i: u64 = 0u64
+    while i < st.startup.inputs.len() {
+        if !input_unchanged(st.startup.inputs[i]) { return false }
+        i += 1u64
+    }
+    if marrow.Data.data_revision() != rev { return false }
+    i = 0u64
+    while i < st.dim_entries.len() {
+        let dim: i32 = st.dim_entries[i].dim
+        let seed: u64 = st.dim_entries[i].seed
+        let h: u64 = marrow.Core.terrain_plan_get_raw(dim, seed, 0u64)
+        if h == 0u64 { return false }
+        let .Some(old) = marrow.Core.terrain_plan_publish_raw(dim, seed, rev, h) else { return false }
+        if old != h { return false }
+        i += 1u64
+    }
+    st.registry.data_revision = rev
+    st.startup = startup_snapshot(false)
+    marrow.Core.log(.Info, "data_revision 0->${rev} unchanged: reused ${st.dim_entries.len()} compiled terrain plans")
+    true
+}
+
 /// `.ServerTick` hook: increments live tick telemetry and republishes plans if world load
 /// did not yet run or a live datapack `/reload` bumped `Data.data_revision()`.
 pub fn on_server_tick() needs { marrow.Core, marrow.Data, marrow.WorldRead } {
@@ -1439,6 +1574,10 @@ pub fn on_server_tick() needs { marrow.Core, marrow.Data, marrow.WorldRead } {
             || !lease.value.registry_loaded
             || lease.value.registry.data_revision != cur_rev
         {
+            if reuse_startup_plans(mut lease.value, cur_rev) {
+                marrow.state_release<ChunkTurboState>(move lease)
+                return
+            }
             let prev_dims: Vec<i32> = Vec.new<i32>()
             let i: u64 = 0u64
             while i < lease.value.dim_entries.len() {
@@ -1448,6 +1587,8 @@ pub fn on_server_tick() needs { marrow.Core, marrow.Data, marrow.WorldRead } {
             clear_published_plans(mut lease.value)
             lease.value.registry_loaded = false
             publish_known_world_plans(mut lease.value, prev_dims)
+        } else if lease.value.startup.valid && lease.value.ticks_run > 20u64 {
+            invalidate_startup(mut lease.value.startup)
         }
         marrow.state_release<ChunkTurboState>(move lease)
     }
@@ -1656,7 +1797,11 @@ pub fn on_chunk_gen() needs { marrow.Core, marrow.Data, marrow.WorldRead } {
     if marrow.state_try_claim_server<ChunkTurboState>() is .Ready { lease } {
         if find_dim_entry_idx(lease.value.dim_entries, ev.dim) is .None {
             let cur_rev: u64 = marrow.Data.data_revision()
-            let _ = publish_dim_plan(mut lease.value, ev.dim, cur_rev, false)
+            // A newly seen dimension must not advance the registry revision
+            // ahead of the tick that refreshes every existing plan.
+            if !lease.value.registry_loaded || lease.value.registry.data_revision == cur_rev {
+                let _ = publish_dim_plan(mut lease.value, ev.dim, cur_rev, false)
+            }
         }
         if find_dim_entry_idx(lease.value.dim_entries, ev.dim) is .Some(eidx) {
             if lease.value.dim_entries[eidx].mode != DIM_MODE_PASSTHROUGH {

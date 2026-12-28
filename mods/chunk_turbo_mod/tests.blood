@@ -384,11 +384,7 @@ priv fn test_fnv1a_block_step(h: u64, st: u32) -> u64 {
     (h ^ st.to_u64()) * 0x100000001B3u64
 }
 
-test "simhost_auto_all_dims_compiles_live_mc264_end_and_fails_closed_on_aquifers_and_beardifier" {
-    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
-    register_test_biomes(s)
-    register_test_blocks(s)
-
+priv fn install_end_fixture(s: std.sync.Shared<std.sync.Mutex<marrow.SimState>>) -> (str, str) {
     // Exact Minecraft 26.4.1 `end.json`, `BiomeSource`, and `material_rule/end.json`.
     let end_ns_json: str = "{\"default_fluid\":\"minecraft:air\",\"disable_mob_generation\":true,\"legacy_random_source\":true,\"material_rule\":\"minecraft:end\",\"noise\":{\"height\":128,\"min_y\":0},\"noise_router\":{\"final_density\":{\"type\":\"minecraft:add\",\"left\":{\"type\":\"minecraft:squeeze\",\"input\":{\"type\":\"minecraft:upscale\",\"input\":{\"type\":\"minecraft:mul\",\"left\":{\"type\":\"minecraft:blend_density\",\"input\":{\"type\":\"minecraft:lerp\",\"alpha\":{\"type\":\"minecraft:gradient\",\"axis\":\"y\",\"from_coordinate\":4,\"from_value\":0.0,\"to_coordinate\":32,\"to_value\":1.0},\"first\":-0.234375,\"second\":{\"type\":\"minecraft:lerp\",\"alpha\":{\"type\":\"minecraft:gradient\",\"axis\":\"y\",\"from_coordinate\":56,\"from_value\":1.0,\"to_coordinate\":312,\"to_value\":0.0},\"first\":-23.4375,\"second\":\"minecraft:end/sloped_cheese\"}}},\"right\":0.64},\"x\":{\"cell_size\":8,\"mode\":\"interpolate_linear\"},\"y\":{\"cell_size\":4,\"mode\":\"interpolate_linear\"},\"z\":{\"cell_size\":8,\"mode\":\"interpolate_linear\"}}},\"right\":{\"type\":\"minecraft:beardifier\"}}},\"sea_level\":0}"
     let end_bs_json: str = "{\"type\":\"minecraft:the_end\"}"
@@ -407,6 +403,60 @@ test "simhost_auto_all_dims_compiles_live_mc264_end_and_fails_closed_on_aquifers
     assert marrow.sim_set_dimension_worldgen_json(s, 1i32, marrow.DIM_WG_JSON_NOISE_SETTINGS, end_ns_json)
     assert marrow.sim_set_dimension_worldgen_json(s, 1i32, marrow.DIM_WG_JSON_BIOME_SOURCE, end_bs_json)
     assert marrow.sim_set_dimension_worldgen_json(s, 1i32, marrow.DIM_WG_JSON_MATERIAL_RULE, end_mr_json)
+
+    (move end_ns_json, move end_mr_json)
+}
+
+test "startup_retags_only_identical_live_inputs" {
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    register_test_blocks(s)
+    let _ = install_end_fixture(s)
+    let id: str = "test:worldgen/structure/example.json"
+    marrow.sim_push_data_resource(s, marrow.DATA_DOMAIN_SERVER, id, "{}")
+    provide { marrow.SimHost(s) } {
+        on_init()
+        marrow.sim_set_data_revision(s, 0u64)
+        on_world_load()
+        let h: u64 = marrow.Core.terrain_plan_get_raw(1i32, 42u64, 0u64)
+        assert h != 0u64
+        marrow.sim_set_data_revision(s, 1u64)
+        on_server_tick()
+        assert marrow.Core.terrain_plan_get_raw(1i32, 42u64, 1u64) == h
+        assert marrow.Core.terrain_plan_get_raw(1i32, 42u64, 0u64) == 0u64
+
+        marrow.sim_set_data_revision(s, 0u64)
+        on_world_load()
+        let before: u64 = marrow.Core.terrain_plan_get_raw(1i32, 42u64, 0u64)
+        marrow.sim_push_data_resource(s, marrow.DATA_DOMAIN_SERVER, id, "{\"terrain_adaptation\":\"beard_thin\"}")
+        marrow.sim_set_data_revision(s, 1u64)
+        on_server_tick()
+        let after: u64 = marrow.Core.terrain_plan_get_raw(1i32, 42u64, 1u64)
+        assert after != 0u64 && after != before
+        let .Ready { lease } = marrow.state_try_claim_server<ChunkTurboState>() else { assert false }
+        assert lease.value.non_beardifier_structure_hashes.len() == 0u64
+        marrow.state_release<ChunkTurboState>(move lease)
+
+        marrow.sim_set_data_revision(s, 0u64)
+        on_world_load()
+        assert marrow.sim_set_dimension_worldgen_json(s, 1i32, marrow.DIM_WG_JSON_NOISE_SETTINGS, "{}")
+        marrow.sim_set_data_revision(s, 1u64)
+        on_server_tick()
+        assert marrow.Core.terrain_plan_get_raw(1i32, 42u64, 1u64) == 0u64
+        let _ = install_end_fixture(s)
+        marrow.sim_set_data_revision(s, 2u64)
+        on_server_tick()
+        assert marrow.Core.terrain_plan_get_raw(1i32, 42u64, 2u64) != 0u64
+        on_shutdown()
+    }
+    marrow.sim_close(move s)
+}
+
+test "simhost_auto_all_dims_compiles_live_mc264_end_and_fails_closed_on_aquifers_and_beardifier" {
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    register_test_biomes(s)
+    register_test_blocks(s)
+
+    let (end_ns_json, end_mr_json): (str, str) = install_end_fixture(s)
 
     // Dim 0: Overworld (has aquifers -> MUST fail closed to Passthrough).
     marrow.sim_set_dimension_worldgen_info(s, 0i32, marrow.DimensionWorldgenInfo {
@@ -692,4 +742,57 @@ test "terrain_preview_mts1_and_mcs1_full_sections_and_biomes" {
         }
         s += 1u64
     }
+}
+
+// SimHost counts primes but does not record their Y coordinate.
+priv layer CheckSectionFlags: marrow.TerrainWorker needs { marrow.WorldWrite } {
+    fn write_chunk_sections(dim: i32, cx: i32, cz: i32, sec_y: i32, flags: u32, palette: [u32], indices: [u16]) -> bool {
+        if cx == 0i32 {
+            assert sec_y == -1i32 || sec_y == 1i32
+            if sec_y == -1i32 { assert flags == 0u32 }
+            if sec_y == 1i32 { assert flags == marrow.SEC_FLAG_PRIME_HEIGHTMAPS_NOW }
+        } else {
+            assert sec_y == -2i32 && flags == marrow.SEC_FLAG_PRIME_HEIGHTMAPS_NOW
+            assert palette.len() == 1u64 && palette[0u64] == 7u32
+        }
+        marrow.WorldWrite.write_chunk_sections(dim, cx, cz, sec_y, flags, palette, indices)
+    }
+    fn write_chunk_biomes(dim: i32, cx: i32, cz: i32, sec_y: i32, palette: [u64], indices: [u8]) -> bool { false }
+    fn chunk_structure_refs(dim: i32, cx: i32, cz: i32, mut out_hashes: [u64]) -> u32 { 0u32 }
+    fn cancel_event() {}
+    fn plan_get_raw(dim: i32, seed: u64, data_revision: u64) -> u64 { 0u64 }
+    fn scratch_take_raw() -> Option<u64> { .None }
+    fn scratch_put_raw(handle: u64) -> bool { false }
+}
+
+test "raw_sparse_uniform_and_void_sections_prime_once_at_top" {
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    let work: worldgen.ChunkWork = worldgen.ChunkWork.new(-32i16, 80u16)
+    let palette: [u32; 2] = [0u32; 2]
+    let indices: [u16; 4096] = [99u16; 4096]
+    let i: u64 = 0u64
+    while i < work.voxels.len() {
+        work.voxels[i] = 7u32
+        i += 1u64
+    }
+    let (solid, count, ok): (bool, u64, bool) = pack_chunk_section(work, 1u64, 0u32, mut palette, mut indices)
+    assert solid && ok && count == 1u64 && palette[0u64] == 7u32
+    i = 0u64
+    while i < indices.len() {
+        assert indices[i] == 0u16
+        i += 1u64
+    }
+    provide { marrow.SimHost(s) } {
+        provide { marrow.TerrainWorker = CheckSectionFlags } {
+            work.cx = 1i32
+            let (void_n, void_ok): (u64, bool) = stream_chunk_raw_to_worker(1i32, work, 7u32, mut palette, mut indices)
+            assert void_ok && void_n == 1u64
+            work.cx = 0i32
+            work.voxels[4096u64] = 301u32
+            work.voxels[16383u64] = 301u32
+            let (n, success): (u64, bool) = stream_chunk_raw_to_worker(1i32, work, 7u32, mut palette, mut indices)
+            assert success && n == 2u64
+        }
+    }
+    marrow.sim_close(move s)
 }

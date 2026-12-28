@@ -842,6 +842,12 @@ test "mc264_overworld_primitives_mth_get_seed_col3d_and_modded_datapack_dimensio
     // Warmup chunk allocates scratch buffers; second chunk runs with ZERO heap allocations!
     mc264_generate_chunk_with_scratch(mdim, 0i32, 0i32, mut mwork1, mut mscratch)
     budget_checked_mc264_gen_full(mdim, 1i32, -1i32, mut mwork1, mut mscratch)
+    // A 2D climate needs a single biome per cached X/Z column.
+    assert mdim.climate_is_2d
+    assert mscratch.qb_col_vals.cap() == 4096u64
+    assert mscratch.up_col_vals.cap() == 0u64
+    assert mscratch.col_kinds.cap() == 256u64 * 192u64
+    assert mscratch.df_col3d_pool.cap() == mdim.df_noise_xz_scales.len()
     // Determinism check: regenerating (1, -1) on a fresh scratch produces bit-identical digest!
     let mscratch_fresh: Mc264ChunkScratch = Mc264ChunkScratch.new()
     mc264_generate_chunk_with_scratch(mdim, 1i32, -1i32, mut mwork2, mut mscratch_fresh)
