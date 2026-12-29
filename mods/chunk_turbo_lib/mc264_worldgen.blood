@@ -6887,3 +6887,333 @@ priv fn mc264_generate_simple_fast(
         ly += 1i32
     }
 }
+
+/// Coarse column sample returned by `mc264_sample_fast_column` for `MTS1` v1 terrain previews.
+@derive(Copy, Eq)
+pub struct Mc264FastSample {
+    pub surface_y: i16
+    pub floor_y: i16
+    pub top_state: u32
+    pub fluid_state: u32
+    pub biome_idx: u16
+}
+
+priv fn mc264_clamp_i16(v: i32) -> i16 {
+    if v < -32768i32 {
+        -32768i16
+    } else if v > 32767i32 {
+        32767i16
+    } else {
+        v.to_i16()
+    }
+}
+
+/// Prepares `scratch` once for a grid of `mc264_sample_fast_column` calls (zero per-sample heap allocs).
+pub fn mc264_prepare_fast_grid_scratch(
+    dim: Mc264CompiledDim,
+    mut scratch: Mc264ChunkScratch,
+) {
+    mc264_scratch_prepare_df(dim, 0i32, 0i32, false, mut scratch)
+    scratch.bn_col_active = false
+    scratch.mgrid_col_active = false
+    let n_noises: u64 = dim.normal_noises.len()
+    while scratch.noise_2d_stamp.len() < n_noises {
+        scratch.noise_2d_stamp.push(0u32)
+        scratch.noise_2d_val.push(0.0f64)
+        scratch.noise_3d_stamp.push(0u32)
+        scratch.noise_3d_val.push(0.0f64)
+    }
+    let ni: u64 = 0u64
+    while ni < n_noises {
+        scratch.noise_2d_stamp[ni] = 0u32
+        scratch.noise_3d_stamp[ni] = 0u32
+        ni += 1u64
+    }
+    while scratch.n3d_pool.len() < 4u64 {
+        scratch.n3d_pool.push(McNoiseCol3d.new())
+    }
+    let pi: u64 = 0u64
+    while pi < 4u64 {
+        scratch.n3d_pool[pi].stamp = 0u32
+        pi += 1u64
+    }
+    let ci: u64 = 0u64
+    while ci < scratch.df_col3d_pool.len() {
+        scratch.df_col3d_pool[ci].stamp = 0u32
+        ci += 1u64
+    }
+    scratch.cond_dead.clear()
+    scratch.ore_vein_dead.clear()
+}
+
+@overflow(wrap)
+priv fn mc264_eval_fast_col_at_y(
+    dim: Mc264CompiledDim,
+    eval_df: u32,
+    aligned: bool,
+    wx: i32,
+    wz: i32,
+    cx0: i32,
+    cz0: i32,
+    cw: i32,
+    cz_step: i32,
+    fx: f32,
+    fz: f32,
+    wy: i32,
+    mut scratch: Mc264ChunkScratch,
+) -> f32 {
+    if aligned {
+        return mc264_eval_df_cached(dim, eval_df, wx, wy, wz, mut scratch)
+    }
+    let d00: f32 = mc264_eval_df_cached(dim, eval_df, cx0, wy, cz0, mut scratch)
+    let d10: f32 = mc264_eval_df_cached(dim, eval_df, cx0 + cw, wy, cz0, mut scratch)
+    let d01: f32 = mc264_eval_df_cached(dim, eval_df, cx0, wy, cz0 + cz_step, mut scratch)
+    let d11: f32 = mc264_eval_df_cached(dim, eval_df, cx0 + cw, wy, cz0 + cz_step, mut scratch)
+    let x0: f32 = d00 + (d10 - d00) * fx
+    let x1: f32 = d01 + (d11 - d01) * fx
+    x0 + (x1 - x0) * fz
+}
+
+/// Evaluates one coarse `(wx, wz)` column against `dim` matching `Mc264WorldQuery.runFastGrid`
+/// (`surface_y`, `floor_y`, live `MaterialRule` `top_state`, `fluid_state`, and noise `biome_idx`).
+/// Call `mc264_prepare_fast_grid_scratch(dim, mut scratch)` once before a grid of calls.
+@overflow(wrap)
+pub fn mc264_sample_fast_column(
+    dim: Mc264CompiledDim,
+    wx: i32,
+    wz: i32,
+    dim_min_y: i32,
+    col_stamp: u32,
+    mut scratch: Mc264ChunkScratch,
+    mut last_leaf: u32,
+) -> Mc264FastSample {
+    let min_y: i32 = dim.min_y
+    let height: i32 = dim.height
+    let empty_y: i32 = dim_min_y - 1i32
+    let sea: i32 = dim.sea_level
+    let fluid_ok: bool = dim.default_fluid_state != 0u32 && dim.default_fluid_state != dim.air_state
+
+    let stamp: u32 = if col_stamp == 0u32 { 1u32 } else { col_stamp }
+    let has_solid: bool = false
+    let floor_y: i32 = empty_y
+    let stone_depth_below: i32 = 1i32
+
+    let use_cells: bool = false
+    let eval_df: u32 = dim.root_df
+    let cw: i32 = 4i32
+    let ch: i32 = 8i32
+    let cz_step: i32 = 4i32
+    if dim.fast_ow_noodle && dim.fast_ow_main_slot.to_u64() < dim.df_upscales.len() {
+        let sp: Mc264UpscaleSpec = dim.df_upscales[dim.fast_ow_main_slot.to_u64()]
+        if sp.cx > 0u32 && sp.cy > 0u32 && sp.cz > 0u32 && (height % sp.cy.to_i32()) == 0i32 {
+            use_cells = true
+            eval_df = sp.inner_df
+            cw = sp.cx.to_i32()
+            ch = sp.cy.to_i32()
+            cz_step = sp.cz.to_i32()
+        }
+    } else if dim.fast_upscale && dim.fast_cell_x > 0u32 && dim.fast_cell_y > 0u32 && dim.fast_cell_z > 0u32
+        && (height % dim.fast_cell_y.to_i32()) == 0i32
+    {
+        use_cells = true
+        eval_df = dim.fast_upscale_inner
+        cw = dim.fast_cell_x.to_i32()
+        ch = dim.fast_cell_y.to_i32()
+        cz_step = dim.fast_cell_z.to_i32()
+    }
+
+    if use_cells {
+        let cx0: i32 = mc264_floor_div(wx, cw) * cw
+        let cz0: i32 = mc264_floor_div(wz, cz_step) * cz_step
+        let aligned: bool = wx == cx0 && wz == cz0
+        let fx: f32 = (wx - cx0).to_f32() / cw.to_f32()
+        let fz: f32 = (wz - cz0).to_f32() / cz_step.to_f32()
+        let inv_ch: f32 = 1.0f32 / ch.to_f32()
+        let ncy: i32 = height / ch
+
+        if aligned {
+            scratch.mgrid_col_active = true
+            scratch.mgrid_col_wx = wx
+            scratch.mgrid_col_wz = wz
+            scratch.mgrid_col_stamp = stamp
+        } else {
+            scratch.mgrid_col_active = false
+        }
+
+        let d_hi: f32 = mc264_eval_fast_col_at_y(
+            dim, eval_df, aligned, wx, wz, cx0, cz0, cw, cz_step, fx, fz, min_y + height, mut scratch,
+        )
+        let cy: i32 = ncy - 1i32
+        while cy >= 0i32 {
+            let y_lo: i32 = min_y + cy * ch
+            let d_lo: f32 = mc264_eval_fast_col_at_y(
+                dim, eval_df, aligned, wx, wz, cx0, cz0, cw, cz_step, fx, fz, y_lo, mut scratch,
+            )
+            if d_hi > 0.0f32 || d_lo > 0.0f32 {
+                let ly: i32 = ch - 1i32
+                while ly >= 0i32 {
+                    let t: f32 = ly.to_f32() * inv_ch
+                    let d: f32 = d_lo + (d_hi - d_lo) * t
+                    if d > 0.0f32 {
+                        has_solid = true
+                        floor_y = y_lo + ly
+                        // Measure downward solid depth (for ceiling/under-surface MaterialConditions).
+                        let sdb: i32 = 1i32
+                        let rem_ly: i32 = ly - 1i32
+                        let hit_air: bool = false
+                        while rem_ly >= 0i32 {
+                            let d2: f32 = d_lo + (d_hi - d_lo) * (rem_ly.to_f32() * inv_ch)
+                            if d2 <= 0.0f32 {
+                                hit_air = true
+                                break
+                            }
+                            sdb += 1i32
+                            rem_ly -= 1i32
+                        }
+                        if !hit_air {
+                            let d_prev: f32 = d_lo
+                            let sub_cy: i32 = cy - 1i32
+                            let max_scan: i32 = 4i32
+                            while sub_cy >= 0i32 && max_scan > 0i32 && !hit_air {
+                                let sy_lo: i32 = min_y + sub_cy * ch
+                                let d_cur: f32 = mc264_eval_fast_col_at_y(
+                                    dim, eval_df, aligned, wx, wz, cx0, cz0, cw, cz_step, fx, fz, sy_lo, mut scratch,
+                                )
+                                if d_cur > 0.0f32 {
+                                    sdb += ch
+                                } else {
+                                    let sly: i32 = ch - 1i32
+                                    while sly >= 0i32 {
+                                        let d3: f32 = d_cur + (d_prev - d_cur) * (sly.to_f32() * inv_ch)
+                                        if d3 <= 0.0f32 {
+                                            hit_air = true
+                                            break
+                                        }
+                                        sdb += 1i32
+                                        sly -= 1i32
+                                    }
+                                }
+                                d_prev = d_cur
+                                sub_cy -= 1i32
+                                max_scan -= 1i32
+                            }
+                            if !hit_air {
+                                sdb = floor_y - min_y + 1i32
+                            }
+                        }
+                        stone_depth_below = sdb
+                        break
+                    }
+                    ly -= 1i32
+                }
+                if has_solid { break }
+            }
+            d_hi = d_lo
+            cy -= 1i32
+        }
+        scratch.mgrid_col_active = false
+    } else {
+        scratch.mgrid_col_active = true
+        scratch.mgrid_col_wx = wx
+        scratch.mgrid_col_wz = wz
+        scratch.mgrid_col_stamp = stamp
+        let wy: i32 = min_y + height - 1i32
+        while wy >= min_y {
+            let d: f32 = mc264_eval_df_cached(dim, dim.root_df, wx, wy, wz, mut scratch)
+            if d > 0.0f32 {
+                has_solid = true
+                floor_y = wy
+                let sdb: i32 = 1i32
+                let sy: i32 = wy - 1i32
+                let lim: i32 = wy - 32i32
+                if lim < min_y { lim = min_y }
+                let hit_air: bool = false
+                while sy >= lim {
+                    if mc264_eval_df_cached(dim, dim.root_df, wx, sy, wz, mut scratch) <= 0.0f32 {
+                        hit_air = true
+                        break
+                    }
+                    sdb += 1i32
+                    sy -= 1i32
+                }
+                if !hit_air {
+                    sdb = floor_y - min_y + 1i32
+                }
+                stone_depth_below = sdb
+                break
+            }
+            wy -= 1i32
+        }
+        scratch.mgrid_col_active = false
+    }
+
+    let has_fluid: bool = fluid_ok && sea > dim_min_y && (!has_solid || floor_y < sea - 1i32)
+    let surface_y: i32 = if has_fluid {
+        sea - 1i32
+    } else if has_solid {
+        floor_y
+    } else {
+        empty_y
+    }
+    let fluid_state: u32 = if has_fluid { dim.default_fluid_state } else { 0u32 }
+    let water_height: i32 = if has_fluid { sea } else { MC264_I32_MIN }
+
+    let sample_y: i32 = if has_solid || has_fluid {
+        if surface_y < dim_min_y { dim_min_y } else { surface_y }
+    } else {
+        dim_min_y
+    }
+    let biome_idx: u16 = if dim.has_biome_source {
+        mc264_sample_noise_biome_hinted(dim, wx >> 2i32, sample_y >> 2i32, wz >> 2i32, mut last_leaf, mut scratch)
+    } else {
+        0u16
+    }
+
+    let top_state: u32 = 0u32
+    if has_solid {
+        let surface_depth: i32 = if dim.surface_noise_idx.to_u64() < dim.normal_noises.len() {
+            let surf_noise_val: f64 = dim.normal_noises[dim.surface_noise_idx.to_u64()]
+                .get_xz(wx.to_f64(), wz.to_f64()).to_f64()
+            let pr_xz: McRng = dim.world_pos_rng.at(wx, 0i32, wz)
+            (surf_noise_val * 2.75f64 + 3.0f64 + pr_xz.next_double() * 0.25f64).to_i32()
+        } else {
+            3i32
+        }
+        let ctx: MatEvalCtx = MatEvalCtx {
+            bx: wx,
+            by: floor_y,
+            bz: wz,
+            surface_depth: surface_depth,
+            grad_x: 0i32,
+            grad_z: 0i32,
+            stone_depth_above: 1i32,
+            stone_depth_below: stone_depth_below,
+            water_height: water_height,
+            has_secondary: false,
+            surface_secondary: 0.0f64,
+            has_min_surf: false,
+            min_surface_level: 0i32,
+            has_biome: true,
+            biome_idx: biome_idx,
+            qx0: 0i32,
+            qy0: 0i32,
+            qz0: 0i32,
+            qny: 1i32,
+            xz_stamp: stamp,
+            y_stamp: stamp,
+        }
+        if mc264_eval_mat_rule_ctx(dim, dim.mat_root, mut ctx, mut scratch) is .Some(st) {
+            if st != dim.air_state {
+                top_state = st
+            }
+        }
+    }
+
+    Mc264FastSample {
+        surface_y: mc264_clamp_i16(surface_y),
+        floor_y: mc264_clamp_i16(floor_y),
+        top_state: top_state,
+        fluid_state: fluid_state,
+        biome_idx: biome_idx,
+    }
+}

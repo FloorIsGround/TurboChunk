@@ -905,3 +905,137 @@ priv fn pack_batch_zero_alloc(
 ) -> (u64, bool) {
     pack_chunk_sections_into_batch(work, air_state, max_secs, mut palette, mut indices, mut sec_batch)
 }
+
+test "simhost_live_mc264_ctb2_terrain_preview_mts1_and_mcs1" {
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    register_test_biomes(s)
+    register_test_blocks(s)
+    let _ = install_end_fixture(s)
+
+    // Register a non-trivial minecraft:worldgen/biome ID ordering so we verify exact
+    // MappedRegistry.byId mapping (`minecraft:the_end` -> 7, `minecraft:end_highlands` -> 9).
+    let bio_reg_hash: u64 = std.hash.xxh64("minecraft:worldgen/biome", 0u64)
+    let bio_ids: [str; 10] = [
+        "minecraft:plains",
+        "minecraft:desert",
+        "minecraft:forest",
+        "minecraft:taiga",
+        "minecraft:ocean",
+        "minecraft:nether_wastes",
+        "minecraft:soul_sand_valley",
+        "minecraft:the_end",
+        "minecraft:small_end_islands",
+        "minecraft:end_highlands",
+    ]
+    marrow.sim_set_registry_ids(s, bio_reg_hash, bio_ids)
+
+    let cfg_bytes: Vec<u8> = Vec.new<u8>()
+    provide { marrow.SimHost(s) } {
+        on_init()
+        marrow.sim_set_data_revision(s, 0u64)
+        on_world_load()
+
+        let info: marrow.TerrainPreviewInfo = marrow.WorldRead.terrain_preview_info(1i32)
+        assert (info.flags & marrow.PREVIEW_INFO_FLAG_REPLACES_DIM) != 0u32
+        let .Some((flags, rdims, cbytes)) = marrow.sim_terrain_preview_cfg(s) else { assert false; return }
+        assert flags == marrow.PREVIEW_CFG_FLAG_REPLACE_DIM
+        assert rdims.len() == 1u64 && rdims[0u64] == 1i32
+        assert cbytes.len() == 24u64 && cbytes[0u64] == 0x43u8 && cbytes[3u64] == 0x32u8
+        cfg_bytes = move cbytes
+    }
+
+    // 1. Live Mc264CompiledDim MTS1 coarse grid on The End (main island solid + outer void).
+    let empty: [u8; 0] = []
+    let req_mts: marrow.TerrainPreviewReq = marrow.TerrainPreviewReq {
+        seed: 42u64,
+        dim_key_hash: 0u64,
+        dim: 1i32,
+        origin_x: 0i32,
+        origin_z: 0i32,
+        detail: marrow.TERRAIN_DETAIL_FAST_GRID,
+        step: 4u8,
+        count_x: 8u8,
+        count_z: 8u8,
+        sea_level: 0i16,
+        min_y: 0i16,
+    }
+    let mts_out: Vec<u8> = provide { NoCancelJob } {
+        on_terrain_preview(req_mts, cfg_bytes.view_of(), empty)
+    }
+    assert marrow.terrain_preview_validate_output(req_mts, mts_out.view_of())
+    let .Ok(mts_r) = marrow.Mts1Reader.open(mts_out.view_of()) else { assert false; return }
+    assert mts_r.sample_count == 64u32
+    let solid_cols: u64 = 0u64
+    let iz: u16 = 0u16
+    while iz < 8u16 {
+        let ix: u16 = 0u16
+        while ix < 8u16 {
+            let .Some(smp) = mts_r.sample(mts_out.view_of(), ix, iz) else { assert false; return }
+            assert smp.fluid_state == 0u32
+            assert smp.biome_id == 7u32
+            if smp.top_state != 0u32 {
+                solid_cols += 1u64
+                assert smp.top_state == 301u32
+                assert smp.surface_y == smp.floor_y && smp.floor_y >= 0i16
+            } else {
+                assert smp.surface_y == -1i16 && smp.floor_y == -1i16
+            }
+            ix += 1u16
+        }
+        iz += 1u16
+    }
+    assert solid_cols > 0u64
+
+    // Outer void check (x=256, z=256): should be empty void (-1, -1, 0, 0).
+    let req_void: marrow.TerrainPreviewReq = marrow.TerrainPreviewReq {
+        seed: 42u64,
+        dim_key_hash: 0u64,
+        dim: 1i32,
+        origin_x: 256i32,
+        origin_z: 256i32,
+        detail: marrow.TERRAIN_DETAIL_FAST_GRID,
+        step: 8u8,
+        count_x: 4u8,
+        count_z: 4u8,
+        sea_level: 0i16,
+        min_y: 0i16,
+    }
+    let void_out: Vec<u8> = provide { NoCancelJob } {
+        on_terrain_preview(req_void, cfg_bytes.view_of(), empty)
+    }
+    assert marrow.terrain_preview_validate_output(req_void, void_out.view_of())
+    let .Ok(void_r) = marrow.Mts1Reader.open(void_out.view_of()) else { assert false; return }
+    let .Some(vsmp) = void_r.sample(void_out.view_of(), 0u16, 0u16) else { assert false; return }
+    assert vsmp.surface_y == -1i16 && vsmp.floor_y == -1i16 && vsmp.top_state == 0u32 && vsmp.fluid_state == 0u32
+
+    // 2. Live Mc264CompiledDim MCS1 chunk preview (TERRAIN_DETAIL_TERRAIN).
+    let req_mcs: marrow.TerrainPreviewReq = marrow.TerrainPreviewReq {
+        seed: 42u64,
+        dim_key_hash: 0u64,
+        dim: 1i32,
+        origin_x: 0i32,
+        origin_z: 0i32,
+        detail: marrow.TERRAIN_DETAIL_TERRAIN,
+        step: 1u8,
+        count_x: 16u8,
+        count_z: 16u8,
+        sea_level: 0i16,
+        min_y: 0i16,
+    }
+    let mcs_out: Vec<u8> = provide { NoCancelJob } {
+        on_terrain_preview(req_mcs, cfg_bytes.view_of(), empty)
+    }
+    assert marrow.terrain_preview_validate_output(req_mcs, mcs_out.view_of())
+    let .Ok(mcs_r) = marrow.Mcs1Reader.open(mcs_out.view_of()) else { assert false; return }
+    assert mcs_r.header.section_count == 16u16
+
+    // 3. Shutdown clears preview config and invalidates the generational preview handle cleanly.
+    provide { marrow.SimHost(s) } {
+        on_shutdown()
+    }
+    let stale_out: Vec<u8> = provide { NoCancelJob } {
+        on_terrain_preview(req_mts, cfg_bytes.view_of(), empty)
+    }
+    assert stale_out.len() == 0u64
+    marrow.sim_close(move s)
+}

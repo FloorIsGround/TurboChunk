@@ -904,6 +904,32 @@ test "mc264_overworld_primitives_mth_get_seed_col3d_and_modded_datapack_dimensio
         vi += 1u64
     }
     assert distinct >= 5u64
+
+    // Verify coarse MTS1 column sampler (mc264_sample_fast_column) runs with zero steady-state
+    // heap allocations and matches biome + solid/fluid invariants on the modded dimension.
+    let fscratch: Mc264ChunkScratch = Mc264ChunkScratch.new()
+    mc264_prepare_fast_grid_scratch(mdim, mut fscratch)
+    let f_leaf: u32 = 0xFFFF_FFFFu32
+    let s0: Mc264FastSample = budget_checked_mc264_fast_col(mdim, 16i32, -16i32, -64i32, 1u32, mut fscratch, mut f_leaf)
+    let s1: Mc264FastSample = budget_checked_mc264_fast_col(mdim, 20i32, -12i32, -64i32, 2u32, mut fscratch, mut f_leaf)
+    let s2: Mc264FastSample = budget_checked_mc264_fast_col(mdim, 17i32, -15i32, -64i32, 3u32, mut fscratch, mut f_leaf)
+    assert s0.surface_y >= s0.floor_y && s1.surface_y >= s1.floor_y && s2.surface_y >= s2.floor_y
+    assert s0.floor_y >= -64i16 && s0.top_state != 0u32
+    let sy0: i32 = if s0.surface_y.to_i32() < -64i32 { -64i32 } else { s0.surface_y.to_i32() }
+    assert s0.biome_idx == mc264_sample_noise_biome(mdim, 16i32 >> 2i32, sy0 >> 2i32, -16i32 >> 2i32)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn budget_checked_mc264_fast_col(
+    dim: Mc264CompiledDim,
+    wx: i32,
+    wz: i32,
+    dim_min_y: i32,
+    col_stamp: u32,
+    mut scratch: Mc264ChunkScratch,
+    mut last_leaf: u32,
+) -> Mc264FastSample {
+    mc264_sample_fast_column(dim, wx, wz, dim_min_y, col_stamp, mut scratch, mut last_leaf)
 }
 
 test "mc264_normal_noise_obfuscate_sin_and_registry_golden" {
