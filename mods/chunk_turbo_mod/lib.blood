@@ -1900,10 +1900,12 @@ priv fn sync_terrain_preview_config(st: ChunkTurboState) needs { marrow.Core } {
     }
 }
 
-priv fn clear_published_plans(mut st: ChunkTurboState) needs { marrow.Core } {
-    let empty_dims: [i32; 0] = []
-    let empty_cfg: [u8; 0] = []
-    let _ = marrow.Core.terrain_preview_config(0u32, empty_dims, empty_cfg)
+priv fn clear_published_plans(mut st: ChunkTurboState, reset_preview_cfg: bool) needs { marrow.Core } {
+    if reset_preview_cfg {
+        let empty_dims: [i32; 0] = []
+        let empty_cfg: [u8; 0] = []
+        let _ = marrow.Core.terrain_preview_config(0u32, empty_dims, empty_cfg)
+    }
     let i: u64 = 0u64
     while i < st.published_dims.len() {
         let _ = marrow.terrain_plan_clear<PublishedTerrainPlan>(st.published_dims[i])
@@ -2139,7 +2141,7 @@ pub fn on_init() needs { marrow.Core, marrow.Data, marrow.Save } {
 /// worldgen registry, and publishes immutable `PublishedTerrainPlan`s for parallel workers.
 pub fn on_world_load() needs { marrow.Core, marrow.Data, marrow.WorldRead } {
     if marrow.state_try_claim_server<ChunkTurboState>() is .Ready { lease } {
-        clear_published_plans(mut lease.value)
+        clear_published_plans(mut lease.value, true)
         lease.value.registry_loaded = false
         let empty_extra: Vec<i32> = Vec.new<i32>()
         publish_known_world_plans(mut lease.value, empty_extra)
@@ -2148,13 +2150,14 @@ pub fn on_world_load() needs { marrow.Core, marrow.Data, marrow.WorldRead } {
 }
 
 /// `.Shutdown` hook: unpublishes all immutable terrain plans, logs summary telemetry, and
-/// releases resident server state cleanly.
+/// releases resident server state cleanly. Marrow auto-clears `terrain_preview_config` on
+/// shutdown and denies `OP_CORE_TERRAIN_PREVIEW_CONFIG` in `.Shutdown`, so skip resetting it here.
 pub fn on_shutdown() needs { marrow.Core } {
     if marrow.state_try_claim_server<ChunkTurboState>() is .Ready { lease } {
         let active_n: u64 = lease.value.published_dims.len()
         let obs: u64 = lease.value.chunks_post_gen_observed
         let gen: u64 = lease.value.chunks_generated
-        clear_published_plans(mut lease.value)
+        clear_published_plans(mut lease.value, false)
         marrow.state_release<ChunkTurboState>(move lease)
         marrow.Core.log(.Info, "shutdown summary: published_dims=${active_n} observed_chunks=${obs} total_generated=${gen}")
     }
@@ -2251,7 +2254,7 @@ pub fn on_server_tick() needs { marrow.Core, marrow.Data, marrow.WorldRead } {
                 push_unique_dim(mut prev_dims, lease.value.dim_entries[i].dim)
                 i += 1u64
             }
-            clear_published_plans(mut lease.value)
+            clear_published_plans(mut lease.value, true)
             lease.value.registry_loaded = false
             publish_known_world_plans(mut lease.value, prev_dims)
         } else if lease.value.startup.valid && lease.value.ticks_run > 20u64 {
