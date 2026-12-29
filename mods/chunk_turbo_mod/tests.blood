@@ -1039,3 +1039,59 @@ test "simhost_live_mc264_ctb2_terrain_preview_mts1_and_mcs1" {
     assert stale_out.len() == 0u64
     marrow.sim_close(move s)
 }
+
+test "simhost_edge_prefetch_tickets_moving_player_and_respects_disable" {
+    let s: std.sync.Shared<std.sync.Mutex<marrow.SimState>> = marrow.sim_new()
+    register_test_blocks(s)
+    let _ = install_end_fixture(s)
+    let _ent = marrow.sim_add_player(s, 7u32, 0i32, marrow.Vec3d { x: 0.0f64, y: 80.0f64, z: 0.0f64 })
+
+    provide { marrow.SimHost(s) } {
+        on_init()
+        on_world_load()
+
+        // Advance past join cooldown (20 ticks) while stationary -> 0 tickets.
+        let t: u64 = 0u64
+        while t < 24u64 {
+            on_server_tick()
+            t += 1u64
+        }
+        assert marrow.sim_chunk_ticket_count(s) == 0u64
+
+        // Move player +X consistently at 1.5 blocks/tick across 6 ticks (3 sample intervals).
+        let step: u64 = 1u64
+        while step <= 6u64 {
+            let nx: f64 = step.to_f64() * 1.5f64
+            std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| {
+                st.players[0u64].pos = marrow.Vec3d { x: nx, y: 80.0f64, z: 0.0f64 }
+            })
+            on_server_tick()
+            step += 1u64
+        }
+        assert marrow.sim_chunk_ticket_count(s) >= 5u64
+        // Never issues ticking tickets - strictly non-ticking chunk loading only.
+        assert marrow.sim_ticking_chunk_ticket_count(s) == 0u64
+        assert marrow.sim_is_chunk_ticketed(s, 0i32, 14i32, 0i32)
+
+        on_shutdown()
+
+        // Opt-out via `edge_prefetch = "false"` emits zero tickets.
+        marrow.Save.cfg_set(CFG_EDGE_PREFETCH, "false")
+        on_init()
+        on_world_load()
+        let t2: u64 = 0u64
+        while t2 < 30u64 {
+            let nx2: f64 = 100.0f64 + (t2.to_f64() * 2.0f64)
+            std.sync.Shared.with_mutex<marrow.SimState, ()>(s, |mut st: marrow.SimState| {
+                st.players[0u64].pos = marrow.Vec3d { x: nx2, y: 80.0f64, z: 0.0f64 }
+            })
+            on_server_tick()
+            t2 += 1u64
+        }
+        let .Ready { lease } = marrow.state_try_claim_server<ChunkTurboState>() else { assert false; return }
+        assert lease.value.edge_prefetch.tickets_issued_total == 0u64
+        marrow.state_release<ChunkTurboState>(move lease)
+        on_shutdown()
+    }
+    marrow.sim_close(move s)
+}

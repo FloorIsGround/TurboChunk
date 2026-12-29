@@ -1,0 +1,678 @@
+namespace chunk_turbo_lib
+
+// Velocity-adaptive leading-edge chunk prefetch planner (pure Blood, zero host-SDK imports).
+//
+// Designs expiring, non-ticking radius-2 (`5x5` footprint) chunk-ticket arcs placed
+// `rd + 2` (and `rd + 5..6` at fast flight/elytra speeds) ahead of moving players so
+// newly crossed render-distance border rows and their `5x5` `FEATURES` neighbor halo
+// are already `FULL` and lit in RAM when `ChunkMap.move()` activates them.
+//
+// All steady-state planning loops are zero-allocation (`@budget(max_heap_allocs: 0)`),
+// strictly bounded under Marrow's `CHUNK_TICKET_MAX_PER_SLOT = 64` cap, fair across
+// multiple moving players via round-robin rotation, and gated by a post-join/teleport
+// cooldown so initial stationary chunk bursts are never contended.
+
+/// Maximum concurrently tracked players in `EdgePrefetchState`.
+pub const EDGE_PREFETCH_MAX_PLAYERS: u64 = 32u64
+
+/// Hard ceiling on active non-ticking chunk tickets owned by TurboChunk
+/// (leaving 16 slots of headroom below Marrow's `CHUNK_TICKET_MAX_PER_SLOT = 64`).
+pub const EDGE_PREFETCH_MAX_TICKETS: u64 = 48u64
+
+/// Maximum ticket actions emitted in a single planning tick (releases + acquires).
+pub const EDGE_PREFETCH_MAX_OPS: u64 = 16u64
+
+/// Maximum chunk coordinate accepted by `WorldWrite.chunk_ticket`.
+pub const EDGE_PREFETCH_MAX_COORD: i32 = 1_875_000i32
+
+/// Chebyshev ticket radius (`2` => `5x5` chunks, covering the `FEATURES` halo).
+pub const EDGE_PREFETCH_RADIUS: u8 = 2u8
+
+/// Default configuration for `EdgePrefetchPlanner`.
+@derive(Copy, Eq)
+pub struct EdgePrefetchConfig {
+    pub enabled: bool
+    pub sample_interval_ticks: u64
+    pub required_samples: u32
+    pub join_cooldown_ticks: u64
+    pub default_rd: i32
+    pub max_active_tickets: u64
+    pub max_tickets_per_player: u64
+    pub max_new_per_tick: u32
+    pub ticket_ttl_ticks: u32
+    pub min_speed_bpt: f64
+    pub fast_speed_bpt: f64
+    pub elytra_speed_bpt: f64
+    pub teleport_speed_bpt: f64
+    pub min_heading_cos: f64
+}
+
+pub fn EdgePrefetchConfig.default_enabled(enabled: bool) -> EdgePrefetchConfig {
+    EdgePrefetchConfig {
+        enabled: enabled,
+        sample_interval_ticks: 2u64,
+        required_samples: 2u32,
+        join_cooldown_ticks: 20u64,
+        default_rd: 12i32,
+        max_active_tickets: 48u64,
+        max_tickets_per_player: 7u64,
+        max_new_per_tick: 8u32,
+        ticket_ttl_ticks: 50u32,
+        min_speed_bpt: 0.20f64,
+        fast_speed_bpt: 0.85f64,
+        elytra_speed_bpt: 1.80f64,
+        teleport_speed_bpt: 12.0f64,
+        min_heading_cos: 0.60f64,
+    }
+}
+
+/// Snapshot of one live online player passed into `edge_prefetch_step`.
+@derive(Copy)
+pub struct PlayerMotionSample {
+    pub player_id: u32
+    pub dim: i32
+    pub x: f64
+    pub z: f64
+    /// Live probed render distance in chunks (`<= 0` means use cached or `cfg.default_rd`).
+    pub probed_rd: i32
+}
+
+/// One ticket action to execute via `WorldWrite.chunk_ticket(dim, cx, cz, radius, ticks)`.
+/// `ticks == 0` releases an existing ticket; `ticks > 0` acquires or refreshes it.
+@derive(Copy, Eq)
+pub struct EdgeTicketOp {
+    pub dim: i32
+    pub cx: i32
+    pub cz: i32
+    pub radius: u8
+    pub ticks: u32
+}
+
+@derive(Copy)
+pub struct PlayerMotionTrack {
+    pub active: bool
+    pub player_id: u32
+    pub dim: i32
+    pub last_x: f64
+    pub last_z: f64
+    pub last_tick: u64
+    pub dir_x: f64
+    pub dir_z: f64
+    pub speed_bpt: f64
+    pub consistent: u32
+    pub cooldown_until: u64
+    pub cached_rd: i32
+    pub last_rd_cx: i32
+    pub last_rd_cz: i32
+    pub last_rd_tick: u64
+    pub moving_now: bool
+}
+
+priv fn empty_player_track() -> PlayerMotionTrack {
+    PlayerMotionTrack {
+        active: false,
+        player_id: 0u32,
+        dim: 0i32,
+        last_x: 0.0f64,
+        last_z: 0.0f64,
+        last_tick: 0u64,
+        dir_x: 0.0f64,
+        dir_z: 0.0f64,
+        speed_bpt: 0.0f64,
+        consistent: 0u32,
+        cooldown_until: 0u64,
+        cached_rd: 0i32,
+        last_rd_cx: 0i32,
+        last_rd_cz: 0i32,
+        last_rd_tick: 0u64,
+        moving_now: false,
+    }
+}
+
+@derive(Copy, Eq)
+pub struct ActivePrefetchTicket {
+    pub active: bool
+    pub dim: i32
+    pub cx: i32
+    pub cz: i32
+    pub radius: u8
+    pub expires_tick: u64
+    pub owner_player_id: u32
+}
+
+priv fn empty_active_ticket() -> ActivePrefetchTicket {
+    ActivePrefetchTicket {
+        active: false,
+        dim: 0i32,
+        cx: 0i32,
+        cz: 0i32,
+        radius: 0u8,
+        expires_tick: 0u64,
+        owner_player_id: 0u32,
+    }
+}
+
+/// Pre-allocated fixed-capacity planner state (zero steady-state heap allocations).
+pub struct EdgePrefetchState {
+    pub cfg: EdgePrefetchConfig
+    pub players: Vec<PlayerMotionTrack>
+    pub tickets: Vec<ActivePrefetchTicket>
+    pub active_ticket_count: u64
+    pub rr_cursor: u64
+    pub last_sample_tick: u64
+    pub tickets_issued_total: u64
+    pub tickets_refreshed_total: u64
+    pub tickets_evicted_total: u64
+}
+
+pub fn EdgePrefetchState.new(cfg: EdgePrefetchConfig) -> EdgePrefetchState {
+    EdgePrefetchState {
+        cfg: cfg,
+        players: Vec.filled<PlayerMotionTrack>(EDGE_PREFETCH_MAX_PLAYERS, empty_player_track()),
+        tickets: Vec.filled<ActivePrefetchTicket>(EDGE_PREFETCH_MAX_TICKETS, empty_active_ticket()),
+        active_ticket_count: 0u64,
+        rr_cursor: 0u64,
+        last_sample_tick: 0u64,
+        tickets_issued_total: 0u64,
+        tickets_refreshed_total: 0u64,
+        tickets_evicted_total: 0u64,
+    }
+}
+
+/// Resets tracked players and active ticket table (e.g. on `.WorldLoad`), preserving config.
+@budget(max_heap_allocs: 0)
+pub fn edge_prefetch_reset(mut st: EdgePrefetchState) {
+    let i: u64 = 0u64
+    while i < st.players.len() {
+        st.players[i] = empty_player_track()
+        i += 1u64
+    }
+    i = 0u64
+    while i < st.tickets.len() {
+        st.tickets[i] = empty_active_ticket()
+        i += 1u64
+    }
+    st.active_ticket_count = 0u64
+    st.rr_cursor = 0u64
+    st.last_sample_tick = 0u64
+}
+
+/// Exact arithmetic `floor(x / 16.0)` clamped into `i32`.
+@budget(max_heap_allocs: 0)
+pub fn edge_floor_chunk(x: f64) -> i32 {
+    let xi: i64 = x.to_i64()
+    let fx: i64 = if x < xi.to_f64() { xi - 1i64 } else { xi }
+    let c: i64 = if fx >= 0i64 { fx / 16i64 } else { (fx - 15i64) / 16i64 }
+    if c < -EDGE_PREFETCH_MAX_COORD.to_i64() {
+        -EDGE_PREFETCH_MAX_COORD
+    } else if c > EDGE_PREFETCH_MAX_COORD.to_i64() {
+        EDGE_PREFETCH_MAX_COORD
+    } else {
+        c.to_i32()
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn round_to_i32(x: f64) -> i32 {
+    if x >= 0.0f64 {
+        (x + 0.5f64).to_i64().to_i32()
+    } else {
+        (x - 0.5f64).to_i64().to_i32()
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn clamp_rd(rd: i32) -> i32 {
+    if rd < 4i32 { 4i32 } else if rd > 32i32 { 32i32 } else { rd }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn coord_valid(cx: i32, cz: i32) -> bool {
+    cx >= -EDGE_PREFETCH_MAX_COORD && cx <= EDGE_PREFETCH_MAX_COORD
+        && cz >= -EDGE_PREFETCH_MAX_COORD && cz <= EDGE_PREFETCH_MAX_COORD
+}
+
+/// Returns whether player `player_id` needs a fresh live `player_tracks_chunk` RD probe
+/// on this sample tick (avoids FFI probing when stationary or cached recently).
+@budget(max_heap_allocs: 0)
+pub fn edge_prefetch_needs_rd_probe(
+    st: EdgePrefetchState,
+    player_id: u32,
+    dim: i32,
+    x: f64,
+    z: f64,
+    now_tick: u64,
+) -> bool {
+    if !st.cfg.enabled || !std.f64.is_finite(x) || !std.f64.is_finite(z) {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < st.players.len() {
+        let p: PlayerMotionTrack = st.players[i]
+        if p.active && p.player_id == player_id {
+            if p.dim != dim || p.consistent == 0u32 {
+                return false
+            }
+            if p.cached_rd <= 0i32 {
+                return true
+            }
+            let cx: i32 = edge_floor_chunk(x)
+            let cz: i32 = edge_floor_chunk(z)
+            let dcx: i32 = if cx >= p.last_rd_cx { cx - p.last_rd_cx } else { p.last_rd_cx - cx }
+            let dcz: i32 = if cz >= p.last_rd_cz { cz - p.last_rd_cz } else { p.last_rd_cz - cz }
+            return dcx >= 2i32 || dcz >= 2i32 || (now_tick >= p.last_rd_tick + 40u64)
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Returns the player's current unit horizontal heading `(dir_x, dir_z)` if initialized.
+@budget(max_heap_allocs: 0)
+pub fn edge_prefetch_player_heading(st: EdgePrefetchState, player_id: u32) -> (f64, f64) {
+    let i: u64 = 0u64
+    while i < st.players.len() {
+        let p: PlayerMotionTrack = st.players[i]
+        if p.active && p.player_id == player_id {
+            return (p.dir_x, p.dir_z)
+        }
+        i += 1u64
+    }
+    (1.0f64, 0.0f64)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn find_or_alloc_player_slot(mut st: EdgePrefetchState, player_id: u32) -> Option<u64> {
+    let free_slot: u64 = EDGE_PREFETCH_MAX_PLAYERS
+    let i: u64 = 0u64
+    while i < st.players.len() {
+        if st.players[i].active && st.players[i].player_id == player_id {
+            return .Some(i)
+        }
+        if !st.players[i].active && free_slot == EDGE_PREFETCH_MAX_PLAYERS {
+            free_slot = i
+        }
+        i += 1u64
+    }
+    if free_slot < st.players.len() {
+        return .Some(free_slot)
+    }
+    .None
+}
+
+@budget(max_heap_allocs: 0)
+priv fn purge_expired_tickets(mut st: EdgePrefetchState, now_tick: u64) {
+    let i: u64 = 0u64
+    while i < st.tickets.len() {
+        if st.tickets[i].active && st.tickets[i].expires_tick <= now_tick {
+            st.tickets[i].active = false
+            if st.active_ticket_count > 0u64 {
+                st.active_ticket_count -= 1u64
+            }
+        }
+        i += 1u64
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn find_ticket_slot(st: EdgePrefetchState, dim: i32, cx: i32, cz: i32) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < st.tickets.len() {
+        let t: ActivePrefetchTicket = st.tickets[i]
+        if t.active && t.dim == dim && t.cx == cx && t.cz == cz {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+@budget(max_heap_allocs: 0)
+priv fn find_free_ticket_slot(st: EdgePrefetchState) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < st.tickets.len() {
+        if !st.tickets[i].active {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+@budget(max_heap_allocs: 0)
+priv fn find_eviction_ticket_slot(st: EdgePrefetchState) -> Option<u64> {
+    let best_idx: u64 = EDGE_PREFETCH_MAX_TICKETS
+    let best_exp: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+    let i: u64 = 0u64
+    while i < st.tickets.len() {
+        let t: ActivePrefetchTicket = st.tickets[i]
+        if t.active && t.expires_tick < best_exp {
+            best_exp = t.expires_tick
+            best_idx = i
+        }
+        i += 1u64
+    }
+    if best_idx < st.tickets.len() { .Some(best_idx) } else { .None }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn try_emit_ticket(
+    mut st: EdgePrefetchState,
+    dim: i32,
+    cx: i32,
+    cz: i32,
+    owner_pid: u32,
+    now_tick: u64,
+    mut out_ops: [EdgeTicketOp],
+    op_count_in: u64,
+    new_count: u32,
+) -> (u64, u32) {
+    let op_count: u64 = op_count_in
+    if !coord_valid(cx, cz) || new_count >= st.cfg.max_new_per_tick || op_count >= out_ops.len() {
+        return (op_count, new_count)
+    }
+    let ttl: u32 = st.cfg.ticket_ttl_ticks
+    let ttl_u64: u64 = ttl.to_u64()
+    let half_ttl: u64 = ttl_u64 / 2u64
+
+    if find_ticket_slot(st, dim, cx, cz) is .Some(slot) {
+        let cur: ActivePrefetchTicket = st.tickets[slot]
+        if cur.expires_tick > now_tick + half_ttl {
+            // Still fresh; skip redundant FFI call.
+            return (op_count, new_count)
+        }
+        st.tickets[slot].expires_tick = now_tick + ttl_u64
+        st.tickets[slot].owner_player_id = owner_pid
+        out_ops[op_count] = EdgeTicketOp {
+            dim: dim,
+            cx: cx,
+            cz: cz,
+            radius: EDGE_PREFETCH_RADIUS,
+            ticks: ttl,
+        }
+        st.tickets_refreshed_total += 1u64
+        return (op_count + 1u64, new_count + 1u32)
+    }
+
+    let max_cap: u64 = if st.cfg.max_active_tickets < EDGE_PREFETCH_MAX_TICKETS {
+        st.cfg.max_active_tickets
+    } else {
+        EDGE_PREFETCH_MAX_TICKETS
+    }
+    let target_slot: u64 = EDGE_PREFETCH_MAX_TICKETS
+    if st.active_ticket_count >= max_cap {
+        // Need 2 output op slots (evict + acquire) to stay strictly bounded.
+        if op_count + 2u64 > out_ops.len() {
+            return (op_count, new_count)
+        }
+        let .Some(ev_slot) = find_eviction_ticket_slot(st) else {
+            return (op_count, new_count)
+        }
+        let old: ActivePrefetchTicket = st.tickets[ev_slot]
+        out_ops[op_count] = EdgeTicketOp {
+            dim: old.dim,
+            cx: old.cx,
+            cz: old.cz,
+            radius: 0u8,
+            ticks: 0u32,
+        }
+        op_count += 1u64
+        st.tickets[ev_slot].active = false
+        if st.active_ticket_count > 0u64 {
+            st.active_ticket_count -= 1u64
+        }
+        st.tickets_evicted_total += 1u64
+        target_slot = ev_slot
+    } else {
+        let .Some(free_s) = find_free_ticket_slot(st) else {
+            return (op_count, new_count)
+        }
+        target_slot = free_s
+    }
+
+    st.tickets[target_slot] = ActivePrefetchTicket {
+        active: true,
+        dim: dim,
+        cx: cx,
+        cz: cz,
+        radius: EDGE_PREFETCH_RADIUS,
+        expires_tick: now_tick + ttl_u64,
+        owner_player_id: owner_pid,
+    }
+    st.active_ticket_count += 1u64
+    out_ops[op_count] = EdgeTicketOp {
+        dim: dim,
+        cx: cx,
+        cz: cz,
+        radius: EDGE_PREFETCH_RADIUS,
+        ticks: ttl,
+    }
+    st.tickets_issued_total += 1u64
+    (op_count + 1u64, new_count + 1u32)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn emit_arc_point(
+    mut st: EdgePrefetchState,
+    p: PlayerMotionTrack,
+    pcx: f64,
+    pcz: f64,
+    dist_chunks: f64,
+    cos_a: f64,
+    sin_a: f64,
+    now_tick: u64,
+    mut out_ops: [EdgeTicketOp],
+    op_count: u64,
+    new_count: u32,
+) -> (u64, u32) {
+    let rx: f64 = p.dir_x * cos_a - p.dir_z * sin_a
+    let rz: f64 = p.dir_z * cos_a + p.dir_x * sin_a
+    let cx: i32 = round_to_i32(pcx + rx * dist_chunks)
+    let cz: i32 = round_to_i32(pcz + rz * dist_chunks)
+    try_emit_ticket(mut st, p.dim, cx, cz, p.player_id, now_tick, mut out_ops, op_count, new_count)
+}
+
+/// Runs one zero-allocation leading-edge prefetch step across `samples[0..sample_count]`.
+/// Writes up to `out_ops.len()` ticket actions (`ticks > 0` acquire/refresh, `ticks == 0` evict)
+/// and returns the number of ops written.
+@budget(max_heap_allocs: 0)
+pub fn edge_prefetch_step(
+    mut st: EdgePrefetchState,
+    now_tick: u64,
+    samples: [PlayerMotionSample],
+    sample_count: u64,
+    mut out_ops: [EdgeTicketOp],
+) -> u64 {
+    if !st.cfg.enabled {
+        return 0u64
+    }
+    if st.last_sample_tick > 0u64 && now_tick < st.last_sample_tick + st.cfg.sample_interval_ticks {
+        return 0u64
+    }
+    st.last_sample_tick = now_tick
+    purge_expired_tickets(mut st, now_tick)
+
+    // Mark all currently tracked players as unseen before ingesting this tick's live list.
+    let seen: [bool; 32] = [false; 32]
+    let i: u64 = 0u64
+    while i < st.players.len() {
+        st.players[i].moving_now = false
+        i += 1u64
+    }
+
+    let n_in: u64 = if sample_count < samples.len() { sample_count } else { samples.len() }
+    let moving_players: u64 = 0u64
+    i = 0u64
+    while i < n_in {
+        let smp: PlayerMotionSample = samples[i]
+        if smp.player_id == 0u32 || !std.f64.is_finite(smp.x) || !std.f64.is_finite(smp.z) {
+            i += 1u64
+            continue
+        }
+        let .Some(slot) = find_or_alloc_player_slot(mut st, smp.player_id) else {
+            i += 1u64
+            continue
+        }
+        seen[slot] = true
+        let cur: PlayerMotionTrack = st.players[slot]
+        if !cur.active || cur.dim != smp.dim {
+            let rd_init: i32 = if smp.probed_rd > 0i32 { clamp_rd(smp.probed_rd) } else { 0i32 }
+            st.players[slot] = PlayerMotionTrack {
+                active: true,
+                player_id: smp.player_id,
+                dim: smp.dim,
+                last_x: smp.x,
+                last_z: smp.z,
+                last_tick: now_tick,
+                dir_x: 0.0f64,
+                dir_z: 0.0f64,
+                speed_bpt: 0.0f64,
+                consistent: 0u32,
+                cooldown_until: now_tick + st.cfg.join_cooldown_ticks,
+                cached_rd: rd_init,
+                last_rd_cx: edge_floor_chunk(smp.x),
+                last_rd_cz: edge_floor_chunk(smp.z),
+                last_rd_tick: now_tick,
+                moving_now: false,
+            }
+            i += 1u64
+            continue
+        }
+
+        let dt: u64 = if now_tick > cur.last_tick { now_tick - cur.last_tick } else { 1u64 }
+        let dx: f64 = smp.x - cur.last_x
+        let dz: f64 = smp.z - cur.last_z
+        let dist: f64 = std.f64.sqrt(dx * dx + dz * dz)
+        let speed_bpt: f64 = dist / dt.to_f64()
+
+        st.players[slot].last_x = smp.x
+        st.players[slot].last_z = smp.z
+        st.players[slot].last_tick = now_tick
+        st.players[slot].speed_bpt = speed_bpt
+
+        if smp.probed_rd > 0i32 {
+            st.players[slot].cached_rd = clamp_rd(smp.probed_rd)
+            st.players[slot].last_rd_cx = edge_floor_chunk(smp.x)
+            st.players[slot].last_rd_cz = edge_floor_chunk(smp.z)
+            st.players[slot].last_rd_tick = now_tick
+        }
+
+        if speed_bpt > st.cfg.teleport_speed_bpt {
+            // Sudden teleport: pause prefetching briefly so initial burst isn't contended.
+            st.players[slot].consistent = 0u32
+            st.players[slot].cooldown_until = now_tick + st.cfg.join_cooldown_ticks
+        } else if speed_bpt < st.cfg.min_speed_bpt || dist < 1.0e-6f64 {
+            st.players[slot].consistent = 0u32
+        } else {
+            let ux: f64 = dx / dist
+            let uz: f64 = dz / dist
+            if cur.consistent == 0u32 {
+                st.players[slot].dir_x = ux
+                st.players[slot].dir_z = uz
+                st.players[slot].consistent = 1u32
+            } else {
+                let dot: f64 = cur.dir_x * ux + cur.dir_z * uz
+                if dot >= st.cfg.min_heading_cos {
+                    let bx: f64 = cur.dir_x * 0.35f64 + ux * 0.65f64
+                    let bz: f64 = cur.dir_z * 0.35f64 + uz * 0.65f64
+                    let blen: f64 = std.f64.sqrt(bx * bx + bz * bz)
+                    if blen > 1.0e-6f64 {
+                        st.players[slot].dir_x = bx / blen
+                        st.players[slot].dir_z = bz / blen
+                    } else {
+                        st.players[slot].dir_x = ux
+                        st.players[slot].dir_z = uz
+                    }
+                    if cur.consistent < 100u32 {
+                        st.players[slot].consistent = cur.consistent + 1u32
+                    }
+                } else {
+                    st.players[slot].dir_x = ux
+                    st.players[slot].dir_z = uz
+                    st.players[slot].consistent = 1u32
+                }
+            }
+            if st.players[slot].consistent >= st.cfg.required_samples
+                && now_tick >= st.players[slot].cooldown_until
+            {
+                st.players[slot].moving_now = true
+                moving_players += 1u64
+            }
+        }
+        i += 1u64
+    }
+
+    // Evict disconnected players from the tracking table (their tickets auto-expire).
+    i = 0u64
+    while i < st.players.len() {
+        if st.players[i].active && !seen[i] {
+            st.players[i] = empty_player_track()
+        }
+        i += 1u64
+    }
+
+    if moving_players == 0u64 {
+        return 0u64
+    }
+
+    // Fair per-player ticket budget across all concurrently moving players.
+    let raw_budget: u64 = st.cfg.max_active_tickets / moving_players
+    let per_player: u64 = if raw_budget < 2u64 {
+        2u64
+    } else if raw_budget > st.cfg.max_tickets_per_player {
+        st.cfg.max_tickets_per_player
+    } else {
+        raw_budget
+    }
+
+    let op_count: u64 = 0u64
+    let new_count: u32 = 0u32
+    let n_slots: u64 = st.players.len()
+    let start: u64 = st.rr_cursor % n_slots
+    let step: u64 = 0u64
+    while step < n_slots && new_count < st.cfg.max_new_per_tick && op_count < out_ops.len() {
+        let slot: u64 = (start + step) % n_slots
+        let p: PlayerMotionTrack = st.players[slot]
+        if p.active && p.moving_now {
+            let rd: i32 = if p.cached_rd > 0i32 { p.cached_rd } else { clamp_rd(st.cfg.default_rd) }
+            let pcx: f64 = edge_floor_chunk(p.last_x).to_f64()
+            let pcz: f64 = edge_floor_chunk(p.last_z).to_f64()
+            let r_edge: f64 = (rd + 2i32).to_f64()
+
+            if p.speed_bpt >= st.cfg.fast_speed_bpt && per_player >= 5u64 {
+                // Fast creative flight / elytra: 5-point ~100-degree leading-edge arc at rd+2
+                // plus 2 deep forward points at rd+5 (or rd+6 at elytra speeds).
+                let (o0, n0): (u64, u32) = emit_arc_point(mut st, p, pcx, pcz, r_edge, 1.0f64, 0.0f64, now_tick, mut out_ops, op_count, new_count)
+                let (o1, n1): (u64, u32) = emit_arc_point(mut st, p, pcx, pcz, r_edge, 0.9135454576426009f64, 0.40673664307580015f64, now_tick, mut out_ops, o0, n0)
+                let (o2, n2): (u64, u32) = emit_arc_point(mut st, p, pcx, pcz, r_edge, 0.9135454576426009f64, -0.40673664307580015f64, now_tick, mut out_ops, o1, n1)
+                let (o3, n3): (u64, u32) = emit_arc_point(mut st, p, pcx, pcz, r_edge, 0.6691306063588582f64, 0.7431448254773942f64, now_tick, mut out_ops, o2, n2)
+                let (o4, n4): (u64, u32) = emit_arc_point(mut st, p, pcx, pcz, r_edge, 0.6691306063588582f64, -0.7431448254773942f64, now_tick, mut out_ops, o3, n3)
+                op_count = o4
+                new_count = n4
+                if per_player >= 7u64 {
+                    let deep_lead: i32 = if p.speed_bpt >= st.cfg.elytra_speed_bpt { rd + 6i32 } else { rd + 5i32 }
+                    let r_deep: f64 = deep_lead.to_f64()
+                    let (o5, n5): (u64, u32) = emit_arc_point(mut st, p, pcx, pcz, r_deep, 0.9612616959383189f64, 0.27563735581699916f64, now_tick, mut out_ops, op_count, new_count)
+                    let (o6, n6): (u64, u32) = emit_arc_point(mut st, p, pcx, pcz, r_deep, 0.9612616959383189f64, -0.27563735581699916f64, now_tick, mut out_ops, o5, n5)
+                    op_count = o6
+                    new_count = n6
+                }
+            } else {
+                // Sprint / boat / horse / moderate flight (or crowded multi-player):
+                // 3-point leading-edge arc at rd+2 (0 deg, +/-30 deg) - or 2-point under heavy load.
+                let (o0, n0): (u64, u32) = emit_arc_point(mut st, p, pcx, pcz, r_edge, 1.0f64, 0.0f64, now_tick, mut out_ops, op_count, new_count)
+                let (o1, n1): (u64, u32) = emit_arc_point(mut st, p, pcx, pcz, r_edge, 0.8660254037844386f64, 0.5f64, now_tick, mut out_ops, o0, n0)
+                op_count = o1
+                new_count = n1
+                if per_player >= 3u64 {
+                    let (o2, n2): (u64, u32) = emit_arc_point(mut st, p, pcx, pcz, r_edge, 0.8660254037844386f64, -0.5f64, now_tick, mut out_ops, op_count, new_count)
+                    op_count = o2
+                    new_count = n2
+                }
+            }
+        }
+        step += 1u64
+    }
+    st.rr_cursor = (start + 1u64) % n_slots
+    op_count
+}

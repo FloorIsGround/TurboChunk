@@ -991,3 +991,65 @@ test "mc264_normal_noise_obfuscate_sin_and_registry_golden" {
     assert mc264_canonical_id("surface") == "minecraft:surface"
     assert mc264_canonical_id("mymod:surface") == "mymod:surface"
 }
+
+@budget(max_heap_allocs: 0)
+priv fn run_edge_prefetch_zero_alloc_step(
+    mut st: EdgePrefetchState,
+    tick: u64,
+    samples: [PlayerMotionSample],
+    n: u64,
+    mut ops: [EdgeTicketOp],
+) -> u64 {
+    edge_prefetch_step(mut st, tick, samples, n, mut ops)
+}
+
+test "edge_prefetch_arc_cooldown_dedup_and_zero_alloc" {
+    let st: EdgePrefetchState = EdgePrefetchState.new(EdgePrefetchConfig.default_enabled(true))
+    let empty_op: EdgeTicketOp = EdgeTicketOp { dim: 0i32, cx: 0i32, cz: 0i32, radius: 0u8, ticks: 0u32 }
+    let ops: [EdgeTicketOp; 16] = [empty_op; 16]
+    let empty_s: PlayerMotionSample = PlayerMotionSample { player_id: 0u32, dim: 0i32, x: 0.0f64, z: 0.0f64, probed_rd: 0i32 }
+    let smps: [PlayerMotionSample; 4] = [empty_s; 4]
+
+    // 1. Initial join + cooldown (ticks 1..20): emits zero tickets so spawn burst is untouched.
+    smps[0u64] = PlayerMotionSample { player_id: 1u32, dim: 0i32, x: 0.0f64, z: 0.0f64, probed_rd: 12i32 }
+    assert run_edge_prefetch_zero_alloc_step(mut st, 2u64, smps, 1u64, mut ops) == 0u64
+    smps[0u64].x = 4.0f64
+    assert run_edge_prefetch_zero_alloc_step(mut st, 4u64, smps, 1u64, mut ops) == 0u64
+    smps[0u64].x = 8.0f64
+    assert run_edge_prefetch_zero_alloc_step(mut st, 6u64, smps, 1u64, mut ops) == 0u64
+
+    // 2. Clean post-cooldown sprint -> fast flight -> dedup -> teleport reset.
+    edge_prefetch_reset(mut st)
+    smps[0u64] = PlayerMotionSample { player_id: 1u32, dim: 0i32, x: 0.0f64, z: 0.0f64, probed_rd: 12i32 }
+    assert run_edge_prefetch_zero_alloc_step(mut st, 1u64, smps, 1u64, mut ops) == 0u64
+    // Stay stationary until cooldown ends (tick 21).
+    assert run_edge_prefetch_zero_alloc_step(mut st, 21u64, smps, 1u64, mut ops) == 0u64
+    // Sprint +X at 0.30 b/t (0.60 blocks per 2 ticks): sample 1 -> consistent=1 (no tickets yet).
+    smps[0u64].x = 0.6f64
+    assert run_edge_prefetch_zero_alloc_step(mut st, 23u64, smps, 1u64, mut ops) == 0u64
+    // Sample 2 -> consistent=2 -> emits 3 moderate arc tickets at cx ~ 14 (rd=12 + 2), radius=2.
+    smps[0u64].x = 1.2f64
+    let n_mod: u64 = run_edge_prefetch_zero_alloc_step(mut st, 25u64, smps, 1u64, mut ops)
+    assert n_mod == 3u64
+    assert ops[0u64].cx == 14i32 && ops[0u64].cz == 0i32 && ops[0u64].radius == EDGE_PREFETCH_RADIUS && ops[0u64].ticks == 50u32
+
+    // Same chunk next sample tick -> dedup skips all 3 redundant FFI calls!
+    smps[0u64].x = 1.8f64
+    assert run_edge_prefetch_zero_alloc_step(mut st, 27u64, smps, 1u64, mut ops) == 0u64
+
+    // 3. Accelerate to fast flight (2.0 b/t = 4.0 blocks per 2 ticks) -> expands to full 7-ticket arc + deep points
+    //    (1 nose ticket dedups against existing (14, 0); 6 new wing/deep tickets bring total active to 9).
+    smps[0u64].x = 5.8f64
+    let n_fast: u64 = run_edge_prefetch_zero_alloc_step(mut st, 29u64, smps, 1u64, mut ops)
+    assert n_fast == 6u64
+    assert st.active_ticket_count == 9u64
+
+    // 4. Sudden teleport (> 12 b/t) resets consistency and suppresses tickets during cooldown.
+    smps[0u64].x = 500.0f64
+    assert run_edge_prefetch_zero_alloc_step(mut st, 31u64, smps, 1u64, mut ops) == 0u64
+    smps[0u64].x = 504.0f64
+    assert run_edge_prefetch_zero_alloc_step(mut st, 33u64, smps, 1u64, mut ops) == 0u64
+    assert edge_floor_chunk(-0.1f64) == -1i32
+    assert edge_floor_chunk(-16.0f64) == -1i32
+    assert edge_floor_chunk(-16.1f64) == -2i32
+}
