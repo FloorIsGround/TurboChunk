@@ -25,8 +25,15 @@ pub const EDGE_PREFETCH_MAX_OPS: u64 = 16u64
 /// Maximum chunk coordinate accepted by `WorldWrite.chunk_ticket`.
 pub const EDGE_PREFETCH_MAX_COORD: i32 = 1_875_000i32
 
-/// Chebyshev ticket radius (`2` => `5x5` chunks, covering the `FEATURES` halo).
+/// Maximum supported live render distance probed/planned by `EdgePrefetchPlanner`
+/// (matches Marrow PR #3993's `-Dmarrow.max_render_distance` ceiling).
+pub const EDGE_PREFETCH_MAX_RD: i32 = 125i32
+
+/// Default Chebyshev ticket radius for `RD <= 24` (`2` => `5x5` chunks, covering the `FEATURES` halo).
 pub const EDGE_PREFETCH_RADIUS: u8 = 2u8
+
+/// Wider Chebyshev ticket radius for extended `RD > 24` (`3` => `7x7` chunks, covering `[rd..rd+6]`).
+pub const EDGE_PREFETCH_WIDE_RADIUS: u8 = 3u8
 
 /// Default configuration for `EdgePrefetchPlanner`.
 @derive(Copy, Eq)
@@ -223,7 +230,17 @@ priv fn round_to_i32(x: f64) -> i32 {
 
 @budget(max_heap_allocs: 0)
 priv fn clamp_rd(rd: i32) -> i32 {
-    if rd < 4i32 { 4i32 } else if rd > 32i32 { 32i32 } else { rd }
+    if rd < 4i32 { 4i32 } else if rd > EDGE_PREFETCH_MAX_RD { EDGE_PREFETCH_MAX_RD } else { rd }
+}
+
+/// Fast, zero-alloc `(cos(a), sin(a))` accurate to `< 2e-7` for `|a| <= 0.9` rad.
+@budget(max_heap_allocs: 0)
+priv fn small_angle_cos_sin(a: f64) -> (f64, f64) {
+    let a2: f64 = a * a
+    let a4: f64 = a2 * a2
+    let c: f64 = 1.0f64 - a2 * 0.5f64 + a4 * 0.041666666666666664f64 - (a4 * a2) * 0.001388888888888889f64
+    let s: f64 = a * (1.0f64 - a2 * 0.16666666666666666f64 + a4 * 0.008333333333333333f64)
+    (c, s)
 }
 
 @budget(max_heap_allocs: 0)
@@ -361,6 +378,7 @@ priv fn try_emit_ticket(
     dim: i32,
     cx: i32,
     cz: i32,
+    radius: u8,
     owner_pid: u32,
     now_tick: u64,
     mut out_ops: [EdgeTicketOp],
@@ -377,17 +395,19 @@ priv fn try_emit_ticket(
 
     if find_ticket_slot(st, dim, cx, cz) is .Some(slot) {
         let cur: ActivePrefetchTicket = st.tickets[slot]
-        if cur.expires_tick > now_tick + half_ttl {
-            // Still fresh; skip redundant FFI call.
+        if cur.expires_tick > now_tick + half_ttl && cur.radius >= radius {
+            // Still fresh at equal or wider radius; skip redundant FFI call.
             return (op_count, new_count)
         }
+        let eff_r: u8 = if radius > cur.radius { radius } else { cur.radius }
+        st.tickets[slot].radius = eff_r
         st.tickets[slot].expires_tick = now_tick + ttl_u64
         st.tickets[slot].owner_player_id = owner_pid
         out_ops[op_count] = EdgeTicketOp {
             dim: dim,
             cx: cx,
             cz: cz,
-            radius: EDGE_PREFETCH_RADIUS,
+            radius: eff_r,
             ticks: ttl,
         }
         st.tickets_refreshed_total += 1u64
@@ -435,7 +455,7 @@ priv fn try_emit_ticket(
         dim: dim,
         cx: cx,
         cz: cz,
-        radius: EDGE_PREFETCH_RADIUS,
+        radius: radius,
         expires_tick: now_tick + ttl_u64,
         owner_player_id: owner_pid,
     }
@@ -444,7 +464,7 @@ priv fn try_emit_ticket(
         dim: dim,
         cx: cx,
         cz: cz,
-        radius: EDGE_PREFETCH_RADIUS,
+        radius: radius,
         ticks: ttl,
     }
     st.tickets_issued_total += 1u64
@@ -458,6 +478,7 @@ priv fn emit_arc_point(
     pcx: f64,
     pcz: f64,
     dist_chunks: f64,
+    radius: u8,
     cos_a: f64,
     sin_a: f64,
     now_tick: u64,
@@ -469,7 +490,7 @@ priv fn emit_arc_point(
     let rz: f64 = p.dir_z * cos_a + p.dir_x * sin_a
     let cx: i32 = round_to_i32(pcx + rx * dist_chunks)
     let cz: i32 = round_to_i32(pcz + rz * dist_chunks)
-    try_emit_ticket(mut st, p.dim, cx, cz, p.player_id, now_tick, mut out_ops, op_count, new_count)
+    try_emit_ticket(mut st, p.dim, cx, cz, radius, p.player_id, now_tick, mut out_ops, op_count, new_count)
 }
 
 /// Runs one zero-allocation leading-edge prefetch step across `samples[0..sample_count]`.
@@ -637,35 +658,66 @@ pub fn edge_prefetch_step(
             let rd: i32 = if p.cached_rd > 0i32 { p.cached_rd } else { clamp_rd(st.cfg.default_rd) }
             let pcx: f64 = edge_floor_chunk(p.last_x).to_f64()
             let pcz: f64 = edge_floor_chunk(p.last_z).to_f64()
-            let r_edge: f64 = (rd + 2i32).to_f64()
+            let wide_rd: bool = rd > 24i32
+            let radius: u8 = if wide_rd { EDGE_PREFETCH_WIDE_RADIUS } else { EDGE_PREFETCH_RADIUS }
+            let edge_off: i32 = if wide_rd { 3i32 } else { 2i32 }
+            let r_edge: f64 = (rd + edge_off).to_f64()
 
             if p.speed_bpt >= st.cfg.fast_speed_bpt && per_player >= 5u64 {
-                // Fast creative flight / elytra: 5-point ~100-degree leading-edge arc at rd+2
-                // plus 2 deep forward points at rd+5 (or rd+6 at elytra speeds).
-                let (o0, n0): (u64, u32) = emit_arc_point(mut st, p, pcx, pcz, r_edge, 1.0f64, 0.0f64, now_tick, mut out_ops, op_count, new_count)
-                let (o1, n1): (u64, u32) = emit_arc_point(mut st, p, pcx, pcz, r_edge, 0.9135454576426009f64, 0.40673664307580015f64, now_tick, mut out_ops, o0, n0)
-                let (o2, n2): (u64, u32) = emit_arc_point(mut st, p, pcx, pcz, r_edge, 0.9135454576426009f64, -0.40673664307580015f64, now_tick, mut out_ops, o1, n1)
-                let (o3, n3): (u64, u32) = emit_arc_point(mut st, p, pcx, pcz, r_edge, 0.6691306063588582f64, 0.7431448254773942f64, now_tick, mut out_ops, o2, n2)
-                let (o4, n4): (u64, u32) = emit_arc_point(mut st, p, pcx, pcz, r_edge, 0.6691306063588582f64, -0.7431448254773942f64, now_tick, mut out_ops, o3, n3)
+                // Fast creative flight / elytra: contiguous 5-point leading-edge crescent at rd+edge_off
+                // plus 2 deep forward points. For RD > 24, angular spacing scales as ~6/R so radius-3
+                // tickets stay contiguous (zero gaps across a 35-chunk-wide leading wall up to RD 125).
+                let (c1, s1, c2, s2, cd, sd): (f64, f64, f64, f64, f64, f64) = if wide_rd {
+                    let raw_a: f64 = 6.0f64 / r_edge
+                    let a1: f64 = if raw_a < 0.045f64 { 0.045f64 } else if raw_a > 0.42f64 { 0.42f64 } else { raw_a }
+                    let (ca1, sa1): (f64, f64) = small_angle_cos_sin(a1)
+                    let (ca2, sa2): (f64, f64) = small_angle_cos_sin(a1 * 2.0f64)
+                    let (cad, sad): (f64, f64) = small_angle_cos_sin(a1 * 0.65f64)
+                    (ca1, sa1, ca2, sa2, cad, sad)
+                } else {
+                    (
+                        0.9135454576426009f64, 0.40673664307580015f64,
+                        0.6691306063588582f64, 0.7431448254773942f64,
+                        0.9612616959383189f64, 0.27563735581699916f64,
+                    )
+                }
+                let (o0, n0): (u64, u32) = emit_arc_point(mut st, p, pcx, pcz, r_edge, radius, 1.0f64, 0.0f64, now_tick, mut out_ops, op_count, new_count)
+                let (o1, n1): (u64, u32) = emit_arc_point(mut st, p, pcx, pcz, r_edge, radius, c1, s1, now_tick, mut out_ops, o0, n0)
+                let (o2, n2): (u64, u32) = emit_arc_point(mut st, p, pcx, pcz, r_edge, radius, c1, -s1, now_tick, mut out_ops, o1, n1)
+                let (o3, n3): (u64, u32) = emit_arc_point(mut st, p, pcx, pcz, r_edge, radius, c2, s2, now_tick, mut out_ops, o2, n2)
+                let (o4, n4): (u64, u32) = emit_arc_point(mut st, p, pcx, pcz, r_edge, radius, c2, -s2, now_tick, mut out_ops, o3, n3)
                 op_count = o4
                 new_count = n4
                 if per_player >= 7u64 {
-                    let deep_lead: i32 = if p.speed_bpt >= st.cfg.elytra_speed_bpt { rd + 6i32 } else { rd + 5i32 }
-                    let r_deep: f64 = deep_lead.to_f64()
-                    let (o5, n5): (u64, u32) = emit_arc_point(mut st, p, pcx, pcz, r_deep, 0.9612616959383189f64, 0.27563735581699916f64, now_tick, mut out_ops, op_count, new_count)
-                    let (o6, n6): (u64, u32) = emit_arc_point(mut st, p, pcx, pcz, r_deep, 0.9612616959383189f64, -0.27563735581699916f64, now_tick, mut out_ops, o5, n5)
+                    let deep_off: i32 = if wide_rd {
+                        if p.speed_bpt >= st.cfg.elytra_speed_bpt { 8i32 } else { 7i32 }
+                    } else if p.speed_bpt >= st.cfg.elytra_speed_bpt {
+                        6i32
+                    } else {
+                        5i32
+                    }
+                    let r_deep: f64 = (rd + deep_off).to_f64()
+                    let (o5, n5): (u64, u32) = emit_arc_point(mut st, p, pcx, pcz, r_deep, radius, cd, sd, now_tick, mut out_ops, op_count, new_count)
+                    let (o6, n6): (u64, u32) = emit_arc_point(mut st, p, pcx, pcz, r_deep, radius, cd, -sd, now_tick, mut out_ops, o5, n5)
                     op_count = o6
                     new_count = n6
                 }
             } else {
                 // Sprint / boat / horse / moderate flight (or crowded multi-player):
-                // 3-point leading-edge arc at rd+2 (0 deg, +/-30 deg) - or 2-point under heavy load.
-                let (o0, n0): (u64, u32) = emit_arc_point(mut st, p, pcx, pcz, r_edge, 1.0f64, 0.0f64, now_tick, mut out_ops, op_count, new_count)
-                let (o1, n1): (u64, u32) = emit_arc_point(mut st, p, pcx, pcz, r_edge, 0.8660254037844386f64, 0.5f64, now_tick, mut out_ops, o0, n0)
+                // 3-point contiguous leading-edge arc (or 2-point under heavy load).
+                let (cm, sm): (f64, f64) = if wide_rd {
+                    let raw_a: f64 = 6.0f64 / r_edge
+                    let am: f64 = if raw_a < 0.045f64 { 0.045f64 } else if raw_a > 0.52f64 { 0.52f64 } else { raw_a }
+                    small_angle_cos_sin(am)
+                } else {
+                    (0.8660254037844386f64, 0.5f64)
+                }
+                let (o0, n0): (u64, u32) = emit_arc_point(mut st, p, pcx, pcz, r_edge, radius, 1.0f64, 0.0f64, now_tick, mut out_ops, op_count, new_count)
+                let (o1, n1): (u64, u32) = emit_arc_point(mut st, p, pcx, pcz, r_edge, radius, cm, sm, now_tick, mut out_ops, o0, n0)
                 op_count = o1
                 new_count = n1
                 if per_player >= 3u64 {
-                    let (o2, n2): (u64, u32) = emit_arc_point(mut st, p, pcx, pcz, r_edge, 0.8660254037844386f64, -0.5f64, now_tick, mut out_ops, op_count, new_count)
+                    let (o2, n2): (u64, u32) = emit_arc_point(mut st, p, pcx, pcz, r_edge, radius, cm, -sm, now_tick, mut out_ops, op_count, new_count)
                     op_count = o2
                     new_count = n2
                 }

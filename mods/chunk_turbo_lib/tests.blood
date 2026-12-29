@@ -1049,6 +1049,19 @@ test "edge_prefetch_arc_cooldown_dedup_and_zero_alloc" {
     assert run_edge_prefetch_zero_alloc_step(mut st, 31u64, smps, 1u64, mut ops) == 0u64
     smps[0u64].x = 504.0f64
     assert run_edge_prefetch_zero_alloc_step(mut st, 33u64, smps, 1u64, mut ops) == 0u64
+
+    // 5. Extended RD 64 & RD 125 (Marrow #3993): uses contiguous radius-3 wall at rd+3 without gaps.
+    edge_prefetch_reset(mut st)
+    smps[0u64] = PlayerMotionSample { player_id: 2u32, dim: 0i32, x: 0.0f64, z: 0.0f64, probed_rd: 64i32 }
+    assert run_edge_prefetch_zero_alloc_step(mut st, 1u64, smps, 1u64, mut ops) == 0u64
+    assert run_edge_prefetch_zero_alloc_step(mut st, 21u64, smps, 1u64, mut ops) == 0u64
+    smps[0u64].x = 4.0f64
+    assert run_edge_prefetch_zero_alloc_step(mut st, 23u64, smps, 1u64, mut ops) == 0u64
+    smps[0u64].x = 8.0f64
+    let n_rd64: u64 = run_edge_prefetch_zero_alloc_step(mut st, 25u64, smps, 1u64, mut ops)
+    assert n_rd64 == 7u64
+    assert ops[0u64].cx == 67i32 && ops[0u64].cz == 0i32 && ops[0u64].radius == EDGE_PREFETCH_WIDE_RADIUS
+    assert ops[1u64].cz == 6i32 && ops[2u64].cz == -6i32 // contiguous 6-chunk spacing for radius-3 (7x7) wall!
     assert edge_floor_chunk(-0.1f64) == -1i32
     assert edge_floor_chunk(-16.0f64) == -1i32
     assert edge_floor_chunk(-16.1f64) == -2i32

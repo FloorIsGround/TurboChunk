@@ -2316,7 +2316,7 @@ priv fn probe_player_live_rd(
         1i32
     }
     let lo: i32 = 2i32
-    let hi: i32 = 32i32
+    let hi: i32 = chunk_turbo_lib.EDGE_PREFETCH_MAX_RD
     let best: i32 = 0i32
     while lo <= hi {
         let mid: i32 = lo + (hi - lo) / 2i32
