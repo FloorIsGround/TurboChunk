@@ -6,7 +6,7 @@ Mod {
     license: "MIT"
     authors: ["FloorIsGround"]
     namespaces: ["chunk_turbo_mod"]
-    sdk: "^0.3.22"
+    sdk: "^0.3.23"
     side: .Server
     mc: ["26.4.1"]
     caps: [.Gen, .WorldRead, .WorldWrite, .Save, .Assets]

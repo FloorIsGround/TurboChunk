@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
-# End-to-end verification of ChunkTurbo (pure-Blood library, Marrow v0.3.20 mod with
+# End-to-end verification of ChunkTurbo (pure-Blood library, Marrow v0.3.23 mod with
 # parallel_terrain workers, .clot fuse, fuzzing, and optional native GPU backends) using
 # self-cleaning temporary directories.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
-# Auto-select newest local Marrow runtime (0.3.23 -> git-8391aaed4b -> git-2988e34415 -> 0.3.22 -> 0.3.20 -> 0.3.17) + Blood 0.0.25.
+# Auto-select newest local Marrow runtime (0.3.23 -> git-8391aaed4b -> git-2988e34415 -> 0.3.22 -> 0.3.20 -> 0.3.17) + matching Blood toolchain.
 if [[ -z "${MARROW_BIN:-}" ]]; then
     for cand in \
         "$HOME/.local/share/marrow/runtimes/0.3.23" \
@@ -19,9 +19,14 @@ if [[ -z "${MARROW_BIN:-}" ]]; then
             MARROW_BIN="$cand/bin/marrow"
             export MARROW_SDK="${MARROW_SDK:-$cand/sdk}"
             export MARROW_LIB="${MARROW_LIB:-$cand/lib/libmarrow.so}"
-            if [[ -z "${MARROW_BLOOD:-}" && -x "$HOME/.blood/toolchains/v0.0.25/blood" ]]; then
-                export MARROW_BLOOD="$HOME/.blood/toolchains/v0.0.25/blood"
-                export BLOOD_TOOLCHAIN="${BLOOD_TOOLCHAIN:-0.0.25}"
+            if [[ -z "${MARROW_BLOOD:-}" ]]; then
+                if [[ "$cand" == */0.3.23 && -x "$HOME/.blood/toolchains/v0.0.26/blood" ]]; then
+                    export MARROW_BLOOD="$HOME/.blood/toolchains/v0.0.26/blood"
+                    export BLOOD_TOOLCHAIN="${BLOOD_TOOLCHAIN:-0.0.26}"
+                elif [[ -x "$HOME/.blood/toolchains/v0.0.25/blood" ]]; then
+                    export MARROW_BLOOD="$HOME/.blood/toolchains/v0.0.25/blood"
+                    export BLOOD_TOOLCHAIN="${BLOOD_TOOLCHAIN:-0.0.25}"
+                fi
             fi
             break
         fi
@@ -79,4 +84,4 @@ echo "==> 5. Inspect .clot"
 echo "==> 6. Black-box fuzzing compiled .clot"
 "$MARROW_BIN" fuzz --clot "$TMP/chunk-turbo.clot" --dll "$MARROW_LIB" --runs 40 --steps 40 --fault-rate 0.1
 
-echo "==> All Marrow v0.3.20 & Blood verification gates passed (temp files auto-cleaned)."
+echo "==> All Marrow v0.3.23 & Blood verification gates passed (temp files auto-cleaned)."
